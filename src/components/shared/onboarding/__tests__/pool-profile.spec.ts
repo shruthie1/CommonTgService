@@ -5,7 +5,7 @@ describe('pool profiles (M4)', () => {
     test('hold today\'s exact per-pool values', () => {
         expect(BUFFER_PROFILE).toEqual({
             kind: 'buffer', collection: 'bufferClients', label: 'Buffer', operationalFloor: 200, legacyHealthyCap: 20,
-            minTotalClients: 10, maxNewClientsPerTrigger: 10, channelTarget: 350,
+            minTotalClients: 10, maxNewClientsPerTrigger: 10, channelTarget: 350, channelSupply: false,
             excludePrimaryMobiles: true, setAsRequiresClientId: true, terminalPhasesInWarmupRun: [WarmupPhase.SESSION_ROTATED],
             setAs: {
                 entityName: 'BufferClient', userNotFoundMessage: 'user not found', alreadyExistsMessage: 'BufferClient already exist',
@@ -22,7 +22,7 @@ describe('pool profiles (M4)', () => {
         });
         expect(PROMOTE_PROFILE).toEqual({
             kind: 'promote', collection: 'promoteClients', label: 'Promote', operationalFloor: 230, legacyHealthyCap: 30,
-            minTotalClients: 12, maxNewClientsPerTrigger: 10, channelTarget: 350,
+            minTotalClients: 12, maxNewClientsPerTrigger: 10, channelTarget: 350, channelSupply: true,
             excludePrimaryMobiles: false, setAsRequiresClientId: false, terminalPhasesInWarmupRun: [WarmupPhase.SESSION_ROTATED], // Q2 2026-10-27
             setAs: {
                 entityName: 'PromoteClient', userNotFoundMessage: 'User not found', alreadyExistsMessage: 'PromoteClient already exists',

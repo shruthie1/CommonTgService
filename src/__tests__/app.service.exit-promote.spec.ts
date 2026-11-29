@@ -85,8 +85,12 @@ describe('AppService client channel join contract', () => {
       },
       joinChannelMap: new Map(),
       joinClientIds: new Map(),
+      mainSupplyToday: new Map(),
+      mainSupplyQueued: new Map(),
+      mainFloodUntil: new Map(),
       joinChannelQueue: jest.fn(),
       logger: {
+        log: jest.fn(),
         warn: jest.fn(),
       },
       ...overrides,

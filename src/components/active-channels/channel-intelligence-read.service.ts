@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, PipelineStage } from 'mongoose';
+import { CHANNEL_SUPPLY, isLowTryDoc, SUPPLY_INTEL_PROJECTION, SupplyIntelDoc, v2DecayFactor } from '../shared/channel-supply';
 
 /** Shape returned by {@link ChannelIntelligenceReadService.getOutcomeAnalytics}. */
 export interface ChannelIntelligenceOutcomeAnalytics {
@@ -397,6 +398,17 @@ export class ChannelIntelligenceReadService {
    * and `$add`/`$divide` then throw. `$convert ... onError/onNull: 0` never throws and yields a
    * finite number, so a malformed doc degrades to the neutral prior instead of breaking the query.
    */
+  /** A finite positive number, else 0: the same values shared/channel-supply `positive` accepts (no string/bool coercion). */
+  private positiveNumFromCi(fieldRef: string): Record<string, unknown> {
+    return {
+      $cond: [
+        { $and: [{ $isNumber: fieldRef }, { $gt: [fieldRef, 0] }, { $lt: [fieldRef, Infinity] }] },
+        { $toDouble: fieldRef },
+        0,
+      ],
+    };
+  }
+
   private numFromCi(fieldRef: string): Record<string, unknown> {
     return { $convert: { input: fieldRef, to: 'double', onError: 0, onNull: 0 } };
   }
@@ -526,6 +538,85 @@ export class ChannelIntelligenceReadService {
           },
         },
       },
+      { $project: { _ci: 0, _ciExcluded: 0 } },
+    ];
+  }
+
+  /**
+   * Low-try channels among `channelIds` (a mobile's sendable pool): no channelIntelligence doc, or fewer
+   * than CHANNEL_SUPPLY.LOW_TRY_DELIVERED delivered sends, and not blocked (shared/channel-supply isLowTryDoc).
+   * Throws on a read error: the caller decides (supply skips the mobile this run).
+   */
+  async countLowTryChannels(channelIds: string[], nowMs: number = Date.now()): Promise<number> {
+    const ids = [...new Set((channelIds ?? []).map(String).filter(Boolean))];
+    if (ids.length === 0) return 0;
+    const docs = await this.model
+      .find({ channelId: { $in: ids } }, SUPPLY_INTEL_PROJECTION)
+      .lean()
+      .exec();
+    const byId = new Map((docs as SupplyIntelDoc[]).map((doc) => [String(doc.channelId), doc]));
+    return ids.filter((id) => isLowTryDoc(byId.get(id), nowMs, getJoinDeleteRatioLimit())).length;
+  }
+
+  /**
+   * Stages that tag each source channel with `_supplyTier` (0 = idle strong channel to rejoin, 1 = untried
+   * or low-try) and drop every other channel, including the ones the join query always excludes. The same
+   * rules as shared/channel-supply isStrongIdleDoc / isLowTryDoc, in aggregation form.
+   */
+  buildSupplyTierStages(nowMs: number): PipelineStage[] {
+    const lowTryLimit = CHANNEL_SUPPLY.LOW_TRY_DELIVERED;
+    return [
+      { $lookup: { from: 'channelIntelligence', localField: 'channelId', foreignField: 'channelId', as: '_ci' } },
+      { $addFields: { _ciExcluded: this.buildChannelIntelligenceExclusionFlag() } },
+      { $match: { _ciExcluded: { $ne: true } } },
+      {
+        $addFields: {
+          _supplyTier: {
+            $let: {
+              vars: { ci: { $ifNull: [{ $arrayElemAt: ['$_ci', 0] }, {}] } },
+              in: {
+                $let: {
+                  vars: {
+                    attempted: this.positiveNumFromCi('$$ci.outcomes.attempted'),
+                    credited: this.positiveNumFromCi('$$ci.DMs.credited'),
+                    delivered: {
+                      $max: [
+                        this.positiveNumFromCi('$$ci.outcomes.attempted'),
+                        this.positiveNumFromCi('$$ci.v2.n2'),
+                        { $multiply: [this.positiveNumFromCi('$$ci.v2.dl'), v2DecayFactor(nowMs)] },
+                      ],
+                    },
+                    lastPromotionAtMs: this.positiveNumFromCi('$$ci.timestamps.lastPromotionAtMs'),
+                    hb: this.positiveNumFromCi('$$ci.v2.hb'),
+                  },
+                  in: {
+                    $switch: {
+                      branches: [
+                        // Explore-exited (tg-platform picker isExploreExited): promote no longer sends there.
+                        { case: { $gte: ['$$hb', 3] }, then: 2 },
+                        {
+                          case: {
+                            $and: [
+                              { $gte: ['$$attempted', CHANNEL_SUPPLY.STRONG_MIN_RESOLVED] },
+                              // $divide like the pure rule (30 * 0.1 is 3.0000000000000004 in floating point).
+                              { $gte: [{ $divide: ['$$credited', { $max: ['$$attempted', 1] }] }, CHANNEL_SUPPLY.STRONG_MIN_RATE] },
+                              { $lt: ['$$lastPromotionAtMs', nowMs - CHANNEL_SUPPLY.STRONG_IDLE_MS] },
+                            ],
+                          },
+                          then: 0,
+                        },
+                        { case: { $lt: ['$$delivered', lowTryLimit] }, then: 1 },
+                      ],
+                      default: 2,
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+      { $match: { _supplyTier: { $lt: 2 } } },
       { $project: { _ci: 0, _ciExcluded: 0 } },
     ];
   }

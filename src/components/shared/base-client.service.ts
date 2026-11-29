@@ -61,7 +61,17 @@ import { canonicalizeMobile, mobilesEqual } from './mobile-utils';
 import { checkParkedSession, describeParkedVerdict, PARKED_SESSION_BUSY, type ParkedGuardDb, type ParkedSessionVerdict } from '../clients/parked-session-guard';
 import { maskMobile } from '../monitor/monitor-util';
 import { accountRoleEventsCollectionOf, classifyRoleEventReason, recordAccountRoleEventSoon, type AccountRoleEventInput } from '../clients/account-role-events';
-import type { AccountHealthView } from './account-facet-read';
+import { accountFacetReadCollectionOf, type AccountHealthView } from './account-facet-read';
+import { ACCOUNT_HEALTH_COLLECTION } from './account-health';
+import {
+    CHANNEL_SUPPLY,
+    claimRejoins,
+    formatSupplyLine,
+    readJoinHealthSkips,
+    saturatedRejoinIds,
+    supplyMobileKey,
+    supplyNeed,
+} from './channel-supply';
 
 /**
  * Configuration constants that differ between buffer and promote clients.
@@ -502,37 +512,46 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
 
     /**
      * Which accounts the join sweep and refill may pick (owner 2026-11-21): growing accounts (the
-     * phase that exists to join; the query also requires channels < channelTarget), and later phases
-     * (maturing / ready / session_rotated) only while below the pool's operational floor.
+     * phase that exists to join, below channelTarget), and later phases (maturing / ready /
+     * session_rotated) only while below the pool's operational floor. Pools with channelSupply also
+     * pick runtime senders (session_rotated at or above the floor): channelTarget does not cap them.
+     * The chat ceiling is checked on the live chat count (queueChannelSupply), which backs a full sender off.
      * Enrolled / settling / identity never join: before 11-21 they filled the 100 map slots and
      * 39 of 43 growing buffer accounts sat at 0 channels for 21-32 days.
      */
     protected getJoinCapacityEligibilityFilter(): MongoQuery {
         return {
             $or: [
-                { warmupPhase: WarmupPhase.GROWING },
+                { warmupPhase: WarmupPhase.GROWING, channels: { $lt: this.config.channelTarget } },
                 {
                     warmupPhase: { $in: [WarmupPhase.MATURING, WarmupPhase.READY, WarmupPhase.SESSION_ROTATED] },
-                    channels: { $lt: this.config.operationalChannelThreshold ?? MIN_CHANNELS_FOR_MATURING },
+                    channels: { $lt: this.operationalFloor },
                 },
+                // Channel supply: runtime senders keep their pools stocked (isChannelSupplyDoc).
+                ...(this.poolProfile.channelSupply
+                    ? [{ warmupPhase: WarmupPhase.SESSION_ROTATED, channels: { $gte: this.operationalFloor } }]
+                    : []),
             ],
         };
+    }
+
+    /** A runtime sender of a pool with channel supply: session_rotated at or above the floor (tg-platform's runtime filter). */
+    protected isChannelSupplyDoc(doc: Pick<BaseClientDocument, 'warmupPhase' | 'channels'>): boolean {
+        return this.poolProfile.channelSupply
+            && doc.warmupPhase === WarmupPhase.SESSION_ROTATED
+            && (doc.channels || 0) >= this.operationalFloor;
     }
 
     protected isTerminalOperationalAfterRefresh(doc: Pick<BaseClientDocument, 'warmupPhase'>, channels: number): boolean {
         const phase = doc.warmupPhase;
         return (phase === WarmupPhase.READY || phase === WarmupPhase.SESSION_ROTATED)
-            && channels >= (this.config.operationalChannelThreshold ?? MIN_CHANNELS_FOR_MATURING);
+            && channels >= this.operationalFloor;
     }
 
     protected getJoinedChannelIdsFromInfo(channels: { ids?: string[]; canSendFalseChats?: string[] } | null | undefined): string[] {
         return [...new Set([...(channels?.ids ?? []), ...(channels?.canSendFalseChats ?? [])].map(String).filter(Boolean))];
     }
 
-    /**
-     * A terminal account is eligible for selection or session work only after it
-     * meets the consuming pool's runtime channel floor.
-     */
     /**
      * The pool's operational channel floor — the count at which an account is usable supply.
      *
@@ -547,7 +566,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
 
     protected getOperationalChannelEligibilityFilter(): MongoQuery {
         return {
-            channels: { $gte: this.config.operationalChannelThreshold ?? MIN_CHANNELS_FOR_MATURING },
+            channels: { $gte: this.operationalFloor },
         };
     }
 
@@ -1344,6 +1363,153 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
 
     /** Share of each selection's free slots reserved for recovery accounts (ready/session_rotated below the floor). */
     protected readonly JOIN_RECOVERY_SHARE_PCT = 50;
+    /** Share of each selection's free slots reserved for channel-supply senders (isChannelSupplyDoc). */
+    protected readonly JOIN_SUPPLY_SHARE_PCT = 25;
+    /**
+     * Supply senders backed off after a skip (in-memory, mobile -> until ms): not selected or connected
+     * again before then. STOCKED_RECHECK_MS after stocked / daily_cap / chat_ceiling / no_candidates,
+     * SKIP_RETRY_MS after a transient failure.
+     */
+    protected supplyBackoffUntil: Map<string, number> = new Map();
+    /** Mobiles whose queued joins are channel supply (per-mobile `[channel-supply] kind=joined` round lines). */
+    protected supplyMobiles: Set<string> = new Set();
+    /** Channel-supply decisions of the current selection (refill or sweep), for the summary line. */
+    protected supplyRound = { join: 0, channels: 0, rejoin: 0, skips: {} as Record<string, number>, rejoinUse: new Map<string, number>() };
+
+    private static readonly SUPPLY_TRANSIENT_SKIPS = new Set(['candidates_failed', 'queue_full', 'error']);
+
+    /** Log a supply skip for a sender that was connected, and back it off so it neither hogs the share nor reconnects every run. */
+    protected backOffSupply(mobile: string, reason: string, extra: Record<string, unknown> = {}): false {
+        const ms = BaseClientService.SUPPLY_TRANSIENT_SKIPS.has(reason) ? CHANNEL_SUPPLY.SKIP_RETRY_MS : CHANNEL_SUPPLY.STOCKED_RECHECK_MS;
+        this.supplyBackoffUntil.set(mobile, Date.now() + ms);
+        this.logSupplySkip(mobile, reason, extra);
+        return false;
+    }
+
+    protected logSupplySkip(mobile: string, reason: string, extra: Record<string, unknown> = {}): void {
+        this.supplyRound.skips[reason] = (this.supplyRound.skips[reason] || 0) + 1;
+        this.logger.log(formatSupplyLine('skip', { pool: this.clientType, mobile, reason, ...extra }));
+    }
+
+    protected logSupplySummary(source: 'refill' | 'sweep'): void {
+        if (!this.poolProfile.channelSupply) return;
+        const r = this.supplyRound;
+        const skip = Object.keys(r.skips).sort().map((k) => `${k}:${r.skips[k]}`).join(',') || 'none';
+        this.logger.log(formatSupplyLine('summary', { pool: this.clientType, source, join: r.join, channels: r.channels, rejoin: r.rejoin, skip }));
+    }
+
+    /**
+     * Supply senders that may connect now: not backed off (supplyBackoffUntil), and healthy by
+     * accountHealth (shared/channel-supply joinHealthSkipReason; the rule promote selection uses). This gates
+     * JOINING only: nothing here pauses a sender. An unreadable accountHealth skips every supply sender this
+     * run (fail closed); warming and recovery accounts are not affected.
+     */
+    protected async filterSupplyCandidates(docs: TDoc[]): Promise<TDoc[]> {
+        if (docs.length === 0) return docs;
+        const now = Date.now();
+        const due = docs.filter((doc) => {
+            const until = this.supplyBackoffUntil.get(doc.mobile);
+            if (until !== undefined && until > now) {
+                this.supplyRound.skips.backoff = (this.supplyRound.skips.backoff || 0) + 1;
+                return false;
+            }
+            return true;
+        });
+        if (due.length === 0) return due;
+        let skips: Map<string, string>;
+        try {
+            skips = await readJoinHealthSkips(accountFacetReadCollectionOf(this.model, ACCOUNT_HEALTH_COLLECTION), due.map((doc) => doc.mobile), now);
+        } catch (error) {
+            for (const doc of due) this.logSupplySkip(doc.mobile, 'health_unreadable');
+            this.logger.warn(`[channel-supply] accountHealth read failed: ${this.getErrorText(error)}`);
+            return [];
+        }
+        return due.filter((doc) => {
+            const reason = skips.get(supplyMobileKey(doc.mobile));
+            if (reason) this.logSupplySkip(doc.mobile, reason);
+            return !reason;
+        });
+    }
+
+    /**
+     * Health recheck for queued supply at round start (queues outlive the selection that made them):
+     * mobile -> skip reason for supply mobiles that must not join now; every supply mobile when
+     * accountHealth is unreadable (fail closed). Non-supply queues are never affected.
+     */
+    protected async readRoundSupplyHealth(keys: string[]): Promise<Map<string, string>> {
+        const supply = keys.filter((mobile) => this.supplyMobiles.has(mobile));
+        const out = new Map<string, string>();
+        if (supply.length === 0) return out;
+        try {
+            const skips = await readJoinHealthSkips(accountFacetReadCollectionOf(this.model, ACCOUNT_HEALTH_COLLECTION), supply, Date.now());
+            for (const mobile of supply) {
+                const reason = skips.get(supplyMobileKey(mobile));
+                if (reason) out.set(mobile, reason);
+            }
+        } catch (error) {
+            this.logger.warn(`[channel-supply] accountHealth read failed at round start: ${this.getErrorText(error)}`);
+            for (const mobile of supply) out.set(mobile, 'health_unreadable');
+        }
+        return out;
+    }
+
+    /**
+     * Queue channel-supply joins for a runtime sender after its live channelInfo read: tops its pool up to
+     * CHANNEL_SUPPLY.TARGET_LOW_TRY low-try channels when it holds fewer than MIN_LOW_TRY, idle strong
+     * channels first (ActiveChannelsService.getChannelSupplyCandidates). Inside the daily join cap; the
+     * per-round cap and pacing are processJoinChannelSequentially's. Never throws.
+     */
+    protected async queueChannelSupply(
+        mobile: string,
+        channels: { ids?: string[]; canSendFalseChats?: string[]; chatsArrayLength?: number },
+    ): Promise<boolean> {
+        try {
+            // Promote uses only the RUNTIME_SHORTLIST largest channels: only those count as stock.
+            const ids = channels.ids ?? [];
+            const stockIds = ids.length > CHANNEL_SUPPLY.RUNTIME_SHORTLIST
+                ? (await this.activeChannelsService.runtimeShortlist(ids, CHANNEL_SUPPLY.RUNTIME_SHORTLIST)).ids
+                : ids;
+            const lowTry = await this.activeChannelsService.countLowTryChannels(stockIds);
+            const { need, reason } = supplyNeed({
+                lowTry,
+                remainingToday: this.config.maxChannelJoinsPerDay - this.getDailyJoinCount(mobile),
+                chatCount: channels.chatsArrayLength ?? (channels.ids?.length ?? 0) + (channels.canSendFalseChats?.length ?? 0),
+            });
+            if (reason) return this.backOffSupply(mobile, reason, { lowTry });
+            this.supplyBackoffUntil.delete(mobile);
+            // When the top-up can push the pool past the shortlist, supply must beat the pool channel at
+            // rank (RUNTIME_SHORTLIST - need), or it would fall outside what promote uses.
+            const floor = ids.length + need > CHANNEL_SUPPLY.RUNTIME_SHORTLIST
+                ? (await this.activeChannelsService.runtimeShortlist(ids, CHANNEL_SUPPLY.RUNTIME_SHORTLIST - need)).floor
+                : 0;
+            const pending = await this.getPendingJoinRequestChannelIds(mobile);
+            const notIds = [...new Set([...this.getJoinedChannelIdsFromInfo(channels), ...pending, ...saturatedRejoinIds(this.supplyRound.rejoinUse)])];
+            let picked: { channels: ActiveChannel[]; rejoin: number; untried: number };
+            try {
+                picked = floor > 0
+                    ? await this.activeChannelsService.getChannelSupplyCandidates(need, notIds, Date.now(), floor + 1)
+                    : await this.activeChannelsService.getChannelSupplyCandidates(need, notIds);
+            } catch (error) {
+                return this.backOffSupply(mobile, 'candidates_failed', { error: this.getErrorText(error) });
+            }
+            picked = claimRejoins(picked, this.supplyRound.rejoinUse);
+            if (picked.channels.length === 0) return this.backOffSupply(mobile, 'no_candidates', { lowTry });
+            if (!this.safeSetJoinChannelMap(mobile, this.orderInstantJoinFirst(picked.channels))) {
+                return this.backOffSupply(mobile, 'queue_full', { lowTry });
+            }
+            const queued = this.joinChannelMap.get(mobile)?.length ?? 0;
+            this.supplyMobiles.add(mobile);
+            this.supplyRound.join++;
+            this.supplyRound.channels += queued;
+            this.supplyRound.rejoin += picked.rejoin;
+            this.logger.log(formatSupplyLine('join', {
+                pool: this.clientType, mobile, lowTry, need, rejoin: picked.rejoin, untried: picked.untried, queued,
+            }));
+            return true;
+        } catch (error) {
+            return this.backOffSupply(mobile, 'error', { error: this.getErrorText(error) });
+        }
+    }
 
     /**
      * Join candidates (owner 2026-11-21, review 2026-11-22), in two tiers:
@@ -1352,6 +1518,9 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
      *      `slots`; any extra recovery accounts go after tier 2.
      *   2. warming (growing, maturing): never-served / longest-since-served first, then fewest
      *      channels, then oldest enrolment.
+     *   supply (2026-11-29, pools with channelSupply): runtime senders, healthy and not backed off
+     *      (filterSupplyCandidates), up to JOIN_SUPPLY_SHARE_PCT of `slots` after warming; any extra
+     *      supply senders go last.
      * Before 11-21 the order was channels DESC with a limit of 100, so 0-channel growing accounts
      * were never picked. Eligibility is the query (getJoinCapacityEligibilityFilter); per-account
      * caps and the free-slot bound are applied by callers.
@@ -1371,8 +1540,16 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
             if (!this.joinChannelMap.has(mobile)) this.joinCandidatePhase.delete(mobile);
         }
         const served = (mobile: string) => this.lastJoinServedAt.get(mobile) ?? 0;
-        const isRecovery = (doc: TDoc) => doc.warmupPhase === WarmupPhase.READY || doc.warmupPhase === WarmupPhase.SESSION_ROTATED;
-        const ranked = docs.map((doc, rank) => ({ doc, rank }));
+        const isSupply = (doc: TDoc) => this.isChannelSupplyDoc(doc);
+        const isRecovery = (doc: TDoc) => !isSupply(doc) && (doc.warmupPhase === WarmupPhase.READY || doc.warmupPhase === WarmupPhase.SESSION_ROTATED);
+        this.supplyRound = { join: 0, channels: 0, rejoin: 0, skips: {}, rejoinUse: new Map() };
+        const lastUsed = (doc: TDoc) => ClientHelperUtils.getTimestamp((doc as { lastUsed?: Date | string | null }).lastUsed);
+        // Supply senders: healthy and due only; never-served first, then the most recently used (live) senders.
+        const supply = (await this.filterSupplyCandidates(docs.filter(isSupply)))
+            .map((doc, rank) => ({ doc, rank }))
+            .sort((a, b) => (served(a.doc.mobile) - served(b.doc.mobile)) || (lastUsed(b.doc) - lastUsed(a.doc)) || (a.rank - b.rank))
+            .map((entry) => entry.doc);
+        const ranked = docs.filter((doc) => !isSupply(doc)).map((doc, rank) => ({ doc, rank }));
         const recovery = ranked
             .filter((entry) => isRecovery(entry.doc))
             .sort((a, b) => (served(a.doc.mobile) - served(b.doc.mobile))
@@ -1384,7 +1561,15 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
             .sort((a, b) => (served(a.doc.mobile) - served(b.doc.mobile)) || (a.rank - b.rank))
             .map((entry) => entry.doc);
         const reserve = Math.ceil((Math.max(0, slots) * this.JOIN_RECOVERY_SHARE_PCT) / 100);
-        const ordered = [...recovery.slice(0, reserve), ...warming, ...recovery.slice(reserve)].slice(0, limit);
+        const supplyReserve = Math.ceil((Math.max(0, slots) * this.JOIN_SUPPLY_SHARE_PCT) / 100);
+        // Warming keeps its old place right after the recovery reserve; supply takes its share after it.
+        const ordered = [
+            ...recovery.slice(0, reserve),
+            ...warming,
+            ...supply.slice(0, supplyReserve),
+            ...recovery.slice(reserve),
+            ...supply.slice(supplyReserve),
+        ].slice(0, limit);
         for (const doc of ordered) this.joinCandidatePhase.set(doc.mobile, doc.warmupPhase || WarmupPhase.ENROLLED);
         return ordered;
     }
@@ -1424,7 +1609,6 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
 
         const query: Record<string, unknown> = {
             status: 'active',
-            channels: { $lt: this.config.channelTarget },
             mobile: { $nin: Array.from(excludedMobiles) },
             ...this.getJoinCapacityEligibilityFilter(),
         };
@@ -1463,7 +1647,13 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
                 client = await connectionManager.getClient(doc.mobile, { autoDisconnect: false, handler: false });
                 const channels = await channelInfo(client.client, true);
                 await this.update(doc.mobile, { channels: channels.ids.length });
-                if (this.isTerminalOperationalAfterRefresh(doc, channels.ids.length)) continue;
+                if (this.isTerminalOperationalAfterRefresh(doc, channels.ids.length)) {
+                    if (this.isChannelSupplyDoc(doc) && await this.queueChannelSupply(doc.mobile, channels)) {
+                        added++;
+                        addedMobiles.push(doc.mobile);
+                    }
+                    continue;
+                }
 
                 if (channels.canSendFalseCount < 10) {
                     const remaining = this.config.maxChannelJoinsPerDay - this.getDailyJoinCount(doc.mobile);
@@ -1497,6 +1687,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
             `join-sweep kind=select source=refill pool=${this.clientType} free=${Math.max(0, freeSlots)} candidates=${eligible.length} connects=${connects} picked=${added} ` +
             `byPhase=${this.formatJoinByPhase(addedMobiles)} capped=${capped} leave=${leaveAdded} pendingSkipped=${this.joinPendingSkipped}`,
         );
+        this.logSupplySummary('refill');
         if (leaveAdded > 0 && !this.leaveChannelIntervalId) {
             this.createTimeout(() => this.leaveChannelQueue(), this.drawPacing(ONBOARDING_PACING.joinSweep.refillLeaveQueueStart));
         }
@@ -1602,7 +1793,6 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
         const cfg = this.poolProfile.joinSweep;
         const pacing = ONBOARDING_PACING.joinSweep;
         const query: Record<string, unknown> = {
-            channels: { $lt: this.config.channelTarget },
             mobile: { $nin: Array.from(new Set([...preservedMobiles, ...primaryClientMobiles])) },
             status: 'active',
             ...this.getJoinCapacityEligibilityFilter(),
@@ -1644,6 +1834,9 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
                 await this.pace(pacing.afterChannelInfo);
                 await this.update(mobile, { channels: channels.ids.length });
                 if (this.isTerminalOperationalAfterRefresh(document, channels.ids.length)) {
+                    if (this.isChannelSupplyDoc(document) && !this.joinChannelMap.has(mobile) && await this.queueChannelSupply(mobile, channels)) {
+                        joinSet.add(mobile);
+                    }
                     continue;
                 }
 
@@ -1689,6 +1882,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
             `join-sweep kind=select source=sweep pool=${this.clientType} free=${Math.max(0, freeSlots)} candidates=${clients.length} connects=${connects} picked=${joinSet.size} ` +
             `byPhase=${this.formatJoinByPhase(joinSet)} capped=${capped} leave=${leaveSet.size} preserved=${preservedMobiles.size} pendingSkipped=${this.joinPendingSkipped}`,
         );
+        this.logSupplySummary('sweep');
 
         if (joinSet.size > 0) {
             this.createTimeout(() => this.joinChannelQueue(), this.drawPacing(pacing.joinQueueStart));
@@ -1725,6 +1919,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
             this.clearJoinChannelInterval();
             this.clearLeaveChannelInterval();
             this.joinChannelMap.clear();
+            this.supplyMobiles.clear();
             this.dailyJoinCounts.clear();
             this.joinFailureCounts.clear();
             this.joinScopeClientId = null;
@@ -1987,6 +2182,8 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
         if (dropped > 0) {
             this.logger.debug(`Dropped ${dropped}/${channels.length} unsafe join candidates for ${maskMobile(mobile)}`);
         }
+        // An ordinary (re)queue is not supply; queueChannelSupply marks its own queue after this.
+        this.supplyMobiles.delete(mobile);
         if (joinableChannels.length === 0) {
             this.joinChannelMap.delete(mobile);
             return false;
@@ -2030,6 +2227,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
 
     removeFromJoinMap(key: string) {
         this.joinChannelMap.delete(key);
+        this.supplyMobiles.delete(key);
     }
 
     removeFromLeaveMap(key: string) {
@@ -2051,6 +2249,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
     clearJoinMap() {
         const mapSize = this.joinChannelMap.size;
         this.joinChannelMap.clear();
+        this.supplyMobiles.clear();
         this.joinFailureCounts.clear();
         this.joinScopeClientId = null;
         this.clearJoinChannelInterval();
@@ -2077,6 +2276,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
         for (const key of this.joinChannelMap.keys()) {
             if (!preservedMobiles.has(key)) {
                 this.joinChannelMap.delete(key);
+                this.supplyMobiles.delete(key);
             }
         }
 
@@ -3149,8 +3349,8 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
 
     /**
      * Round-robin channel joining with human-like pacing:
-     * - Each mobile gets joinsPerMobilePerRound (3) joins before rotating to the next
-     * - Daily cap of maxChannelJoinsPerDay (20) per mobile
+     * - Each mobile gets joinsPerMobilePerRound joins before rotating to the next
+     * - Daily cap of maxChannelJoinsPerDay per mobile
      * - 90-180s between joins (Gaussian)
      * - Organic activity interleaved every 2-3 joins
      */
@@ -3162,6 +3362,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
         const roundStart = Date.now();
         const processed: string[] = [];
         const round = { joined: 0, requested: 0, failed: 0, capped: 0, budgetStop: false };
+        const supplyHealth = await this.readRoundSupplyHealth(keys);
 
         for (let i = 0; i < keys.length; i++) {
             const mobile = keys[i];
@@ -3182,8 +3383,14 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
                 round.capped++;
                 continue;
             }
+            if (supplyHealth.has(mobile)) {
+                this.logSupplySkip(mobile, supplyHealth.get(mobile)!, { stage: 'round' });
+                this.removeFromJoinMap(mobile);
+                continue;
+            }
             processed.push(mobile);
             this.lastJoinServedAt.set(mobile, Date.now());
+            const isSupplyTurn = this.supplyMobiles.has(mobile);
 
             try {
                 const channels = this.joinChannelMap.get(mobile);
@@ -3370,6 +3577,11 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
                 }
             } finally {
                 await this.safeUnregisterClient(mobile);
+                if (isSupplyTurn) {
+                    const left = this.joinChannelMap.get(mobile)?.length ?? 0;
+                    this.logger.log(formatSupplyLine('joined', { pool: this.clientType, mobile, joined: joinCount, left }));
+                    if (!this.joinChannelMap.has(mobile)) this.supplyMobiles.delete(mobile);
+                }
 
                 if (i < keys.length - 1) {
                     await sleep(this.config.clientProcessingDelay + Math.random() * 5000);

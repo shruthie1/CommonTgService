@@ -20,12 +20,28 @@ import {
 } from '../../utils/telegram-utils/durable-channel-upsert';
 import { normalizeTelegramChannelId } from '../../utils/telegram-utils/channel-live-facts';
 import { ChannelIntelligenceReadService } from './channel-intelligence-read.service';
+import { CHANNEL_SUPPLY } from '../shared/channel-supply';
 
 @Injectable()
 export class ActiveChannelsService {
   private readonly DEFAULT_LIMIT = 50;
   private readonly DEFAULT_SKIP = 0;
   private readonly MIN_PARTICIPANTS_COUNT = 600;
+  /** Title/username words that mark a channel off-topic for joins (case-insensitive substrings). */
+  private static readonly JOIN_NEGATIVE_KEYWORDS: readonly string[] = [
+    'online', 'realestat', 'propert', 'freefire', 'bgmi', 'promo', 'agent', 'board', 'design',
+    'realt', 'clas', 'PROFIT', 'wholesale', 'retail', 'topper', 'exam', 'motivat', 'medico',
+    'shop', 'follower', 'insta', 'traini', 'cms', 'cma', 'subject', 'currency', 'color', 'amity',
+    'game', 'gamin', 'like', 'earn', 'popcorn', 'TANISHUV', 'bitcoin', 'crypto', 'mall', 'work',
+    'folio', 'health', 'civil', 'win', 'casino', 'promot', 'english', 'invest', 'fix', 'money',
+    'book', 'anim', 'angime', 'support', 'cinema', 'bet', 'predic', 'study', 'youtube', 'sub',
+    'open', 'trad', 'cric', 'quot', 'exch', 'movie', 'search', 'film', 'offer', 'ott', 'deal',
+    'quiz', 'academ', 'insti', 'talkies', 'screen', 'series', 'webser', 'business', 'market',
+    'trade', 'news', 'tech', 'education', 'learn', 'course', 'job', 'career', 'finance', 'stock',
+    'shopify', 'ecommerce', 'advert', 'marketing', 'blog', 'vlog', 'tutorial', 'fitness', 'gym',
+    'diet', 'travel', 'tour', 'hotel', 'food', 'recipe', 'fashion', 'style', 'beauty', 'music',
+    'art', 'craft', 'event', 'party', 'ticket'
+  ];
   private readonly logger = new Logger(ActiveChannelsService.name);
   private readonly writableFields = new Set([
     'title', 'username', 'participantsCount', 'accessHash', 'broadcast',
@@ -412,69 +428,7 @@ export class ActiveChannelsService {
       if (limit <= 0) return [];
       const queryLimit = Math.min(Math.max(limit * 3, limit), 100);
 
-      // Positive keywords disabled — negative filter + quality filters are sufficient for channel selection
-      // const positiveKeywords = [
-      //   'wife', 'adult', 'lanj', 'lesb', 'paid', 'coupl', 'cpl', 'randi', 'bhab', 'boy', 'girl',
-      //   'friend', 'frnd', 'boob', 'pussy', 'dating', 'swap', 'gay', 'sex', 'bitch', 'love', 'video',
-      //   'service', 'real', 'call', 'desi', 'partner', 'hook', 'romance', 'flirt', 'single', 'chat',
-      //   'meet', 'intimate', 'escort', 'night', 'fun', 'hot', 'sexy', 'lovers', 'connect', 'relationship'
-      // ];
-
-      const negativeKeywords = [
-        'online', 'realestat', 'propert', 'freefire', 'bgmi', 'promo', 'agent', 'board', 'design',
-        'realt', 'clas', 'PROFIT', 'wholesale', 'retail', 'topper', 'exam', 'motivat', 'medico',
-        'shop', 'follower', 'insta', 'traini', 'cms', 'cma', 'subject', 'currency', 'color', 'amity',
-        'game', 'gamin', 'like', 'earn', 'popcorn', 'TANISHUV', 'bitcoin', 'crypto', 'mall', 'work',
-        'folio', 'health', 'civil', 'win', 'casino', 'promot', 'english', 'invest', 'fix', 'money',
-        'book', 'anim', 'angime', 'support', 'cinema', 'bet', 'predic', 'study', 'youtube', 'sub',
-        'open', 'trad', 'cric', 'quot', 'exch', 'movie', 'search', 'film', 'offer', 'ott', 'deal',
-        'quiz', 'academ', 'insti', 'talkies', 'screen', 'series', 'webser', 'business', 'market',
-        'trade', 'news', 'tech', 'education', 'learn', 'course', 'job', 'career', 'finance', 'stock',
-        'shopify', 'ecommerce', 'advert', 'marketing', 'blog', 'vlog', 'tutorial', 'fitness', 'gym',
-        'diet', 'travel', 'tour', 'hotel', 'food', 'recipe', 'fashion', 'style', 'beauty', 'music',
-        'art', 'craft', 'event', 'party', 'ticket'
-      ];
-
-      const negativePattern = negativeKeywords.join('|');
-
-      // Positive keyword match — disabled, negative filter + quality filters are sufficient
-      // const positivePattern = positiveKeywords.join('|');
-      // const positiveFilter = {
-      //   $or: [
-      //     { title: { $regex: positivePattern, $options: 'i' } },
-      //     { username: { $regex: positivePattern, $options: 'i' } },
-      //   ],
-      // };
-
-      const query = {
-        $and: [
-          // positiveFilter,
-          {
-            title: {
-              $exists: true,
-              $type: 'string',
-              $not: { $regex: negativePattern, $options: 'i' },
-            },
-          },
-          {
-            username: {
-              $exists: true,
-              $type: 'string',
-              $ne: '',
-              $not: { $regex: negativePattern, $options: 'i' },
-            },
-          },
-          {
-            channelId: { $nin: notIds },
-            participantsCount: { $gt: this.MIN_PARTICIPANTS_COUNT },
-            canSendMsgs: true,
-            banned: { $ne: true },
-            forbidden: { $ne: true },
-            private: { $ne: true },
-            broadcast: { $ne: true },
-          },
-        ],
-      };
+      const query = this.buildJoinBaseQuery(notIds);
 
       const prior = await this.channelIntelligenceReadService.getFleetPrior();
 
@@ -538,6 +492,98 @@ export class ActiveChannelsService {
     } catch (error) {
       throw this.handleError(error, 'Failed to fetch active channels');
     }
+  }
+
+  /** The joinable-channel filter shared by every join selection (getActiveChannels, getChannelSupplyCandidates). */
+  private buildJoinBaseQuery(notIds: string[]): Record<string, unknown> {
+    const negativePattern = ActiveChannelsService.JOIN_NEGATIVE_KEYWORDS.join('|');
+    return {
+      $and: [
+        {
+          title: {
+            $exists: true,
+            $type: 'string',
+            $not: { $regex: negativePattern, $options: 'i' },
+          },
+        },
+        {
+          username: {
+            $exists: true,
+            $type: 'string',
+            $ne: '',
+            $not: { $regex: negativePattern, $options: 'i' },
+          },
+        },
+        {
+          channelId: { $nin: notIds },
+          participantsCount: { $gt: this.MIN_PARTICIPANTS_COUNT },
+          canSendMsgs: true,
+          banned: { $ne: true },
+          forbidden: { $ne: true },
+          private: { $ne: true },
+          broadcast: { $ne: true },
+        },
+      ],
+    };
+  }
+
+  /**
+   * Channel supply join candidates (shared/channel-supply): idle strong channels to rejoin first, at most
+   * CHANNEL_SUPPLY.REJOIN_PER_BATCH of them, then untried / low-try channels, random within each tier,
+   * `limit` in all. Same joinable filter as getActiveChannels. Throws on a query error (no random
+   * fallback: the caller skips supply for that mobile this run).
+   */
+  async getChannelSupplyCandidates(
+    limit: number,
+    notIds: string[] = [],
+    nowMs: number = Date.now(),
+    minParticipants = 0,
+  ): Promise<{ channels: ActiveChannel[]; rejoin: number; untried: number }> {
+    const size = Math.max(0, Math.floor(limit));
+    if (size === 0) return { channels: [], rejoin: 0, untried: 0 };
+    const rejoinCap = Math.min(CHANNEL_SUPPLY.REJOIN_PER_BATCH, size);
+    const tier = (value: 0 | 1, max: number): PipelineStage.FacetPipelineStage[] => [
+      { $match: { _supplyTier: value } },
+      { $addFields: { _r: { $rand: {} } } },
+      { $sort: { _r: 1 } },
+      { $limit: max },
+      { $project: { _r: 0, _supplyTier: 0 } },
+    ];
+    const [row] = await this.activeChannelModel.aggregate<{ rejoin: ActiveChannel[]; untried: ActiveChannel[] }>([
+      { $match: this.buildJoinBaseQuery(notIds) },
+      ...(minParticipants > 0 ? [{ $match: { participantsCount: { $gte: minParticipants } } }] : []),
+      ...this.channelIntelligenceReadService.buildSupplyTierStages(nowMs),
+      { $facet: { rejoin: tier(0, rejoinCap), untried: tier(1, size) } },
+    ], { allowDiskUse: true }).exec();
+    const rejoin = (row?.rejoin ?? []).slice(0, rejoinCap);
+    const untried = (row?.untried ?? []).slice(0, size - rejoin.length);
+    return { channels: [...rejoin, ...untried], rejoin: rejoin.length, untried: untried.length };
+  }
+
+  /**
+   * The part of a pool promote actually uses: the `size` largest channels by participantsCount (MIRROR of
+   * tg-platform selectParticipantShortlist, which reads live counts; this reads the stored ones, missing =
+   * 0), and `floor`, the participants of the smallest one kept (0 when the whole pool fits). Throws on read error.
+   */
+  async runtimeShortlist(ids: string[], size: number = CHANNEL_SUPPLY.RUNTIME_SHORTLIST): Promise<{ ids: string[]; floor: number }> {
+    if (ids.length <= size) return { ids, floor: 0 };
+    const rows = await this.activeChannelModel
+      .find({ channelId: { $in: ids } }, { channelId: 1, participantsCount: 1, _id: 0 })
+      .read('secondaryPreferred')
+      .lean()
+      .exec();
+    const count = new Map<string, number>();
+    for (const row of rows as Array<{ channelId?: unknown; participantsCount?: unknown }>) {
+      const n = Number(row.participantsCount);
+      count.set(String(row.channelId), Number.isFinite(n) ? n : 0);
+    }
+    const kept = [...ids].sort((a, b) => (count.get(b) ?? 0) - (count.get(a) ?? 0)).slice(0, size);
+    return { ids: kept, floor: count.get(kept[kept.length - 1]) ?? 0 };
+  }
+
+  /** Low-try channels in a mobile's pool (ChannelIntelligenceReadService.countLowTryChannels). */
+  async countLowTryChannels(channelIds: string[], nowMs: number = Date.now()): Promise<number> {
+    return this.channelIntelligenceReadService.countLowTryChannels(channelIds, nowMs);
   }
 
   private copyDefinedFields(

@@ -99,6 +99,13 @@ export interface PoolProfile {
     channelTarget: number;
     /** Live main mobiles are kept out of joins/maintenance (a promote doc is never a main). */
     excludePrimaryMobiles: boolean;
+    /**
+     * Channel supply (shared/channel-supply, 2026-11-29): the join sweep also picks this pool's runtime
+     * senders (session_rotated at or above the floor) and keeps their pools stocked with low-try channels.
+     * Promote only: buffer accounts do not send until they become a client's main, and the live mains
+     * (tg-aut) get supply from the UMS join cycle (AppService.joinchannelForClients).
+     */
+    channelSupply: boolean;
     /** setAs* needs an explicit clientId (promote auto-assigns the client with the fewest). */
     setAsRequiresClientId: boolean;
     /** Terminal phases the warmup run still processes (health check first). Both session_rotated since Q2 (2026-10-27). */
@@ -136,6 +143,7 @@ export const BUFFER_PROFILE: Readonly<PoolProfile> = Object.freeze({
     maxNewClientsPerTrigger: 10,
     channelTarget: 350,
     excludePrimaryMobiles: true,
+    channelSupply: false,
     setAsRequiresClientId: true,
     terminalPhasesInWarmupRun: [WarmupPhase.SESSION_ROTATED],
     setAs: Object.freeze({
@@ -169,6 +177,7 @@ export const PROMOTE_PROFILE: Readonly<PoolProfile> = Object.freeze({
     maxNewClientsPerTrigger: 10,
     channelTarget: 350,
     excludePrimaryMobiles: false,
+    channelSupply: true,
     setAsRequiresClientId: false,
     terminalPhasesInWarmupRun: [WarmupPhase.SESSION_ROTATED],
     setAs: Object.freeze({

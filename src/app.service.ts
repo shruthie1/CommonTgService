@@ -32,6 +32,17 @@ import { fetchWithTimeout, parseError } from './utils';
 import { sendBotNotice } from './utils/bot-notice';
 import { sendNoticeBatched } from './utils/notice-batch';
 import { joinRowFromResponse } from './utils/channel-cycle';
+import { accountFacetReadCollectionOf } from './components/shared/account-facet-read';
+import { ACCOUNT_HEALTH_COLLECTION } from './components/shared/account-health';
+import {
+  CHANNEL_SUPPLY,
+  claimRejoins,
+  formatSupplyLine,
+  saturatedRejoinIds,
+  readJoinHealthSkips,
+  supplyNeed,
+  type JoinHealthSkipReason,
+} from './components/shared/channel-supply';
 import { mergeByClient, NoticeDigestFlusher, pushDigestEntries } from './utils/notice-digest';
 import { RedisClient } from './utils/redisClient';
 import { telemetryToRich, textToRichInput } from './utils/rich-message';
@@ -60,8 +71,20 @@ export class AppService implements OnModuleInit, OnModuleDestroy {
   private joinChannelIntervalId: NodeJS.Timeout;
   private joinChannelMap: Map<string, Channel[] | ActiveChannel[]> = new Map();
   private joinChannelQueueRunning = false;
+  /** One join cycle at a time (scheduled and API runs share the queue and the day supply allowance). */
+  private joinCycleRunning = false;
   /** repl -> clientId for the join-results rows. */
   private joinClientIds: Map<string, string> = new Map();
+  /** Channel-supply channels queued per main mobile this IST day (in-memory; resets on restart). */
+  private mainSupplyToday: Map<string, { day: string; count: number }> = new Map();
+  /**
+   * Supply channel ids queued per main mobile, with the time (in-memory). tg-aut /channelinfo lists sendable
+   * ids only and CMS keeps no join requests for mains, so this stops a joined-but-unsendable or pending
+   * channel from being picked again for MAIN_SUPPLY_REPICK_MS.
+   */
+  private mainSupplyQueued: Map<string, Map<string, number>> = new Map();
+  /** tg-aut base url -> until ms: a join answered FLOOD_WAIT; that main gets no joins before then (in-memory). */
+  private mainFloodUntil: Map<string, number> = new Map();
   private digestFlusher?: NoticeDigestFlusher;
   private digestTimers: NodeJS.Timeout[] = [];
   private readonly scheduledJobs: Array<{ cancel: () => unknown }> = [];
@@ -591,12 +614,27 @@ export class AppService implements OnModuleInit, OnModuleDestroy {
     return { client, upis };
   }
   async joinchannelForClients(): Promise<string> {
+    if (this.joinCycleRunning) {
+      this.logger.warn('Join cycle already running; this run is skipped');
+      return 'Join cycle already running';
+    }
+    this.joinCycleRunning = true;
+    try {
+      return await this.runJoinCycle();
+    } finally {
+      this.joinCycleRunning = false;
+    }
+  }
+
+  private async runJoinCycle(): Promise<string> {
     console.log('Joining Channel Started');
     await sleep(2000);
     const clients = await this.clientService.findAll();
     // One row per client; the cycle reports ONCE (the scan below is the whole run: the joins it
     // queues are paced by joinChannelQueue, whose results are reported once when the queue drains).
     const rows: Array<[string, unknown, unknown, string]> = clients.map((c) => [c.clientId, '-', '-', 'pending']);
+    const round = { join: 0, channels: 0, rejoin: 0, skips: {} as Record<string, number>, rejoinUse: new Map<string, number>() };
+    const health = await this.readMainJoinHealth(clients);
     try {
       await Promise.all(
         clients.map(async (document, index) => {
@@ -612,32 +650,198 @@ export class AppService implements OnModuleInit, OnModuleDestroy {
             }
             row[1] = resp.data?.canSendTrueCount ?? '-';
             row[3] = 'ok';
+            // A main inside a FLOOD_WAIT gets no joins at all (supply or fill) until the wait ends.
+            const skipFlooded = (): boolean => {
+              if (!this.isMainFlooded(document.repl)) return false;
+              round.skips.flood_wait = (round.skips.flood_wait || 0) + 1;
+              this.logger.log(formatSupplyLine('skip', { pool: 'main', client: document.clientId, mobile: document.mobile, reason: 'flood_wait' }));
+              row[2] = '-';
+              row[3] = 'flood wait';
+              return true;
+            };
+            if (skipFlooded()) return;
+            const excludedIds = this.getJoinedChannelIdsFromInfo(resp.data);
+            // Channel supply first (any size), then the old random fill below 350, 25 channels per cycle in all.
+            const supply = await this.pickMainChannelSupply(document, resp.data, excludedIds, health, round);
+            let fill: Array<Channel | ActiveChannel> = [];
+            let fillError: unknown = null;
+            // Supply plus fill stay under the chat ceiling (Telegram refuses at 500) when tg-aut reports it.
+            const chats = Number(resp.data?.chatsArrayLength);
+            const headroom = Number.isFinite(chats) ? Math.max(0, CHANNEL_SUPPLY.CHAT_CEILING - chats) : Infinity;
+            const fillLimit = Math.min(AppService.MAIN_JOINS_PER_CYCLE, headroom) - supply.length;
             if (
               resp?.data?.canSendTrueCount &&
-              resp?.data?.canSendTrueCount < 350
+              resp?.data?.canSendTrueCount < 350 &&
+              fillLimit > 0
             ) {
-              const excludedIds = this.getJoinedChannelIdsFromInfo(resp.data);
-              const result = await this.activeChannelsService.getActiveChannels(
-                25,
-                0,
-                excludedIds,
-              );
+              try {
+                fill = await this.activeChannelsService.getActiveChannels(
+                  fillLimit,
+                  0,
+                  this.mainFillExclusions(document.mobile, excludedIds, supply),
+                );
+              } catch (error) {
+                // Without supply this is the old per-client error row; with supply, the supply still queues.
+                if (!supply.length) throw error;
+                fillError = error;
+              }
+            }
+            const result = (supply.length ? [...supply, ...fill] : fill) as Channel[] | ActiveChannel[];
+            // Recheck right before publishing: the join tick may have hit FLOOD_WAIT while this cycle awaited.
+            if (result.length > 0 && skipFlooded()) return;
+            if (result.length > 0) {
               row[2] = result.length;
-              row[3] = 'joining';
+              row[3] = fillError
+                ? `joining (fill error: ${String((fillError as Error)?.message ?? fillError).slice(0, 60)})`
+                : 'joining';
               this.joinChannelMap.set(document.repl, result);
               this.joinClientIds.set(document.repl, document.clientId);
+              if (supply.length) this.recordMainSupplyQueued(document.mobile, supply);
             }
           } catch (error) {
             row[3] = `error: ${String(parseError(error, `joinchannelForClients ${document.clientId}`, false)?.message ?? 'unknown').slice(0, 80)}`;
           }
         }),
       );
+      if (clients.length) {
+        const skip = Object.keys(round.skips).sort().map((k) => `${k}:${round.skips[k]}`).join(',') || 'none';
+        this.logger.log(formatSupplyLine('summary', { pool: 'main', join: round.join, channels: round.channels, rejoin: round.rejoin, skip }));
+      }
       this.joinChannelQueue();
       console.log('Joining Channel Triggered Succesfully for ', clients.length);
     } finally {
       if (rows.length) await this.sendJoinCycleSummary(rows);
     }
     return 'Initiated Joining channels';
+  }
+
+  /** Channels queued per main per join cycle (supply plus the old random fill). */
+  private static readonly MAIN_JOINS_PER_CYCLE = 25;
+  /** Channel-supply channels per main per IST day (same as the promote pool's maxChannelJoinsPerDay). */
+  private static readonly MAIN_SUPPLY_PER_DAY = 25;
+  /** Channel-supply channels per main per join cycle. */
+  private static readonly MAIN_SUPPLY_PER_CYCLE = 5;
+  /** FLOOD_WAIT with no readable wait: hold that main's joins this long. */
+  private static readonly MAIN_FLOOD_DEFAULT_WAIT_SEC = 3600;
+
+  /** True while a tg-aut url is inside a FLOOD_WAIT recorded by the join queue. */
+  private isMainFlooded(url: string): boolean {
+    return (this.mainFloodUntil?.get(url) ?? 0) > Date.now();
+  }
+
+  /** A FLOOD_WAIT join answer from tg-aut (batchNotice result), with its wait in seconds. */
+  private static floodWaitSeconds(response: { data?: any } | undefined): number | null {
+    const result = response?.data?.result;
+    if (!result || typeof result !== 'object' || result.ok === true) return null;
+    const error = String(result.error ?? '');
+    if (result.floodWait !== true && !/FLOOD_WAIT|floodWait|A wait of \d+ seconds/i.test(error)) return null;
+    const match = error.match(/FLOOD_WAIT_(\d+)/i) ?? error.match(/wait of (\d+) seconds?/i);
+    const seconds = match ? Number(match[1]) : NaN;
+    return Number.isFinite(seconds) && seconds > 0 ? seconds : AppService.MAIN_FLOOD_DEFAULT_WAIT_SEC;
+  }
+  /** A supply channel queued for a main is not picked again for that main for this long. */
+  private static readonly MAIN_SUPPLY_REPICK_MS = 7 * 24 * 60 * 60 * 1000;
+
+  private static istDay(nowMs: number): string {
+    return new Date(nowMs + 330 * 60 * 1000).toISOString().slice(0, 10);
+  }
+
+  /** Supply ids queued for this main within MAIN_SUPPLY_REPICK_MS. */
+  private recentMainSupplyIds(mobile: string | undefined, nowMs = Date.now()): string[] {
+    const queued = this.mainSupplyQueued.get(String(mobile ?? '').trim());
+    if (!queued) return [];
+    return [...queued].filter(([, at]) => nowMs - at < AppService.MAIN_SUPPLY_REPICK_MS).map(([id]) => id);
+  }
+
+  /** The old fill skips joined ids, this cycle's supply and recently queued supply. Same array when nothing is added. */
+  private mainFillExclusions(mobile: string | undefined, excludedIds: string[], supply: Array<{ channelId?: unknown }>): string[] {
+    const extra = [...supply.map((c) => String(c.channelId)), ...this.recentMainSupplyIds(mobile)];
+    return extra.length ? [...new Set([...excludedIds, ...extra])] : excludedIds;
+  }
+
+  /** Charge the day allowance and remember the ids, once the supply channels are actually queued. */
+  private recordMainSupplyQueued(mobile: string | undefined, channels: Array<{ channelId?: unknown }>): void {
+    const key = String(mobile ?? '').trim();
+    if (!key) return;
+    const now = Date.now();
+    const day = AppService.istDay(now);
+    const today = this.mainSupplyToday.get(key);
+    this.mainSupplyToday.set(key, { day, count: (today?.day === day ? today.count : 0) + channels.length });
+    const queued = this.mainSupplyQueued.get(key) ?? new Map<string, number>();
+    for (const [id, at] of queued) if (now - at >= AppService.MAIN_SUPPLY_REPICK_MS) queued.delete(id);
+    for (const c of channels) if (c.channelId != null) queued.set(String(c.channelId), now);
+    this.mainSupplyQueued.set(key, queued);
+  }
+
+  /** accountHealth verdicts of the mains, or null when unreadable (supply then fails closed). */
+  private async readMainJoinHealth(clients: Array<{ mobile?: string }>): Promise<Map<string, JoinHealthSkipReason> | null> {
+    const mobiles = clients.map((c) => c.mobile).filter(Boolean);
+    if (mobiles.length === 0) return new Map();
+    try {
+      return await readJoinHealthSkips(
+        accountFacetReadCollectionOf(this.bufferClientService?.model, ACCOUNT_HEALTH_COLLECTION),
+        mobiles,
+        Date.now(),
+      );
+    } catch (error) {
+      this.logger.warn(`[channel-supply] accountHealth read failed: ${String((error as Error)?.message ?? error).slice(0, 120)}`);
+      return null;
+    }
+  }
+
+  /**
+   * Channel supply for a tg-aut main (the mobile that sends): when its pool holds fewer than
+   * CHANNEL_SUPPLY.MIN_LOW_TRY low-try channels, idle strong channels and then untried ones, up to
+   * TARGET_LOW_TRY, inside MAIN_SUPPLY_PER_DAY and the chat ceiling. Joins only: a harsh or limited
+   * main (accountHealth) gets no supply but still sends. Never throws; [] means no supply.
+   */
+  private async pickMainChannelSupply(
+    client: { clientId: string; mobile?: string },
+    info: { ids?: string[]; canSendFalseChats?: string[]; chatsArrayLength?: number },
+    excludedIds: string[],
+    health: Map<string, JoinHealthSkipReason> | null,
+    round: { join: number; channels: number; rejoin: number; skips: Record<string, number>; rejoinUse: Map<string, number> },
+  ): Promise<ActiveChannel[]> {
+    const mobile = String(client.mobile ?? '').trim();
+    const skip = (reason: string, extra: Record<string, unknown> = {}) => {
+      round.skips[reason] = (round.skips[reason] || 0) + 1;
+      if (mobile) this.logger.log(formatSupplyLine('skip', { pool: 'main', client: client.clientId, mobile, reason, ...extra }));
+      return [];
+    };
+    if (!mobile) return skip('no_mobile');
+    try {
+      const now = Date.now();
+      const day = AppService.istDay(now);
+      const today = this.mainSupplyToday.get(mobile);
+      const usedToday = today?.day === day ? today.count : 0;
+      const lowTry = await this.activeChannelsService.countLowTryChannels(info.ids ?? []);
+      const { need, reason } = supplyNeed({
+        lowTry,
+        remainingToday: AppService.MAIN_SUPPLY_PER_DAY - usedToday,
+        chatCount: info.chatsArrayLength ?? (info.ids?.length ?? 0) + (info.canSendFalseChats?.length ?? 0),
+      });
+      if (reason) return skip(reason, { lowTry });
+      if (!health) return skip('health_unreadable');
+      const unhealthy = health.get(mobile.replace(/^\+/, ''));
+      if (unhealthy) return skip(unhealthy);
+      const extra = [...this.recentMainSupplyIds(mobile, now), ...saturatedRejoinIds(round.rejoinUse)];
+      const raw = await this.activeChannelsService.getChannelSupplyCandidates(
+        Math.min(need, AppService.MAIN_SUPPLY_PER_CYCLE),
+        extra.length ? [...new Set([...excludedIds, ...extra])] : excludedIds,
+      );
+      // Clients run in parallel: the claim (synchronous) is what caps each rejoin channel per cycle.
+      const picked = claimRejoins(raw, round.rejoinUse);
+      if (picked.channels.length === 0) return skip('no_candidates', { lowTry });
+      round.join++;
+      round.channels += picked.channels.length;
+      round.rejoin += picked.rejoin;
+      this.logger.log(formatSupplyLine('join', {
+        pool: 'main', client: client.clientId, mobile, lowTry, need, rejoin: picked.rejoin, untried: picked.untried, queued: picked.channels.length,
+      }));
+      return picked.channels;
+    } catch (error) {
+      return skip('error', { error: String((error as Error)?.message ?? error).slice(0, 120) });
+    }
   }
 
   private async sendJoinCycleSummary(rows: Array<[string, unknown, unknown, string]>): Promise<void> {
@@ -671,6 +875,11 @@ export class AppService implements OnModuleInit, OnModuleDestroy {
             console.log('In JOIN CHANNEL interval: ', new Date().toISOString());
             const tickRows: Array<{ clientId: string; row: Record<string, string | number> }> = [];
             const promises = keys.map(async (url) => {
+              if (this.isMainFlooded(url)) {
+                // Inside a FLOOD_WAIT (a cycle may have re-queued it): drop the queue, join nothing.
+                this.joinChannelMap.delete(url);
+                return;
+              }
               const channels = this.joinChannelMap.get(url);
               if (channels && channels.length > 0) {
                 const channel = channels.shift();
@@ -694,6 +903,16 @@ export class AppService implements OnModuleInit, OnModuleDestroy {
                     clientId: this.joinClientIds.get(url) ?? url,
                     row: joinRowFromResponse(this.describeJoinableChannel(channel as JoinableChannel), response),
                   });
+                  const waitSec = AppService.floodWaitSeconds(response);
+                  if (waitSec !== null) {
+                    // Respect the wait: drop this main's remaining joins; the next cycle skips it until then.
+                    const dropped = this.joinChannelMap.get(url)?.length ?? 0;
+                    this.joinChannelMap.delete(url);
+                    this.mainFloodUntil.set(url, Date.now() + waitSec * 1000);
+                    this.logger.log(formatSupplyLine('skip', {
+                      pool: 'main', client: this.joinClientIds.get(url) ?? url, reason: 'flood_wait', waitSec, dropped,
+                    }));
+                  }
                   console.log(url, ' Trying to join :', this.describeJoinableChannel(channel as JoinableChannel));
                 } catch (error) {
                   parseError(error, 'Outer Err: ');

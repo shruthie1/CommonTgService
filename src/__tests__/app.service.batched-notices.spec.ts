@@ -30,8 +30,11 @@ describe('AppService batched notices', () => {
       activeChannelsService: { getActiveChannels: jest.fn().mockResolvedValue([{ username: 'chan_one' }, { username: 'chan_two' }]) },
       joinChannelMap: new Map(),
       joinClientIds: new Map(),
+      mainSupplyToday: new Map(),
+      mainSupplyQueued: new Map(),
+      mainFloodUntil: new Map(),
       joinChannelQueue: jest.fn(),
-      logger: { warn: jest.fn(), error: jest.fn() },
+      logger: { log: jest.fn(), warn: jest.fn(), error: jest.fn() },
       ...overrides,
     });
   }
