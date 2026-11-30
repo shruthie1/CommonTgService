@@ -1376,6 +1376,8 @@ export class BufferClientService extends BaseClientService<BufferClientDocument>
         // The live client mobiles are excluded in the query (not counted toward the 25).
         const primaryClientMobiles = await this.getPrimaryClientMobiles();
         await this.runPeriodicHealthChecks(primaryClientMobiles);
+        // Mains are skipped above: a failed cutover backup is retried here, only while the main's key is free.
+        await this.repairInUseMainBackups();
     }
 
     // ---- Buffer-specific: Channel joining entry point ----

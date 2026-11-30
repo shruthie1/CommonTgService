@@ -26,6 +26,12 @@ export interface SpamProbeResult {
   sendFailed?: boolean;
   /** Not probed: another flow is building or holds an unhealthy connection for this mobile; touching it would tear that down. */
   busy?: boolean;
+  /**
+   * Connect timed out but the connect is still pending (hotfix 2026-11-30). Resolves (never rejects) once it settled and,
+   * if it landed, was disconnected. A caller holding the CMS lease must keep it until then: releasing earlier lets
+   * tg-platform connect the same key while this late connect lands (AUTH_KEY_DUPLICATED).
+   */
+  settled?: Promise<void>;
 }
 
 export const SPAMBOT_USERNAME = '@SpamBot';
@@ -227,14 +233,15 @@ export async function probeSpamBot(mobile: string, options: ProbeOptions = {}): 
   try {
     manager = await withDeadline(connecting, 'connect');
   } catch (error) {
+    let settled: Promise<void> | undefined;
     if (openedByProbe) {
       // The connect may still succeed after we gave up. Disconnect it as soon as it lands rather than
       // leaving a live session for idle cleanup. The candidate was rejected, so no swap will use it.
-      connecting.then(
-        () => {
+      settled = connecting.then(
+        async () => {
           // grep "late connection disconnected" for reports on slow connects.
           logger.warn(mobile, 'SpamBot probe: late connection disconnected after connect timeout', { totalTimeoutMs });
-          return connectionManager.unregisterClient(mobile).catch(() => undefined);
+          await connectionManager.unregisterClient(mobile).catch(() => undefined);
         },
         () => undefined,
       );
@@ -242,6 +249,7 @@ export async function probeSpamBot(mobile: string, options: ProbeOptions = {}): 
     return {
       status: 'unknown', limitedUntil: null, connectFailed: true,
       error: error instanceof Error ? error.message : String(error),
+      ...(settled ? { settled } : {}),
     };
   }
   acquired = true;

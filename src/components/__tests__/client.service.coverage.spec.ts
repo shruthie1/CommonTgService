@@ -1218,7 +1218,7 @@ describe('ClientService coverage', () => {
             usersService.expireAccount.mockRejectedValueOnce(new Error('expire blew up'));
             await expect(
                 (service as any).retireReplacedMobile('15554442001', 'reason text'),
-            ).resolves.toBeUndefined();
+            ).resolves.toBe(false);
         });
     });
 

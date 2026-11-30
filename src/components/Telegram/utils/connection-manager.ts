@@ -9,9 +9,11 @@ import { sleep } from 'telegram/Helpers';
 import { getBotsServiceInstance } from '../../../utils';
 import { ChannelCategory } from '../../bots/channel-category.enum';
 import isPermanentError from '../../../utils/isPermanentError';
+import type { CmsPoolLease } from '../../shared/cms-pool-lease';
 
 /** Error prefix: a default connect refused because users[0].session is the pool key (never a session verdict). */
 export const POOL_KEY_DEFAULT_CONNECT_REFUSED = 'POOL_KEY_DEFAULT_CONNECT_REFUSED';
+export const CMS_LEASE_LOST_DURING_CONNECT = 'CMS_LEASE_LOST_DURING_CONNECT';
 
 interface User {
     mobile: string;
@@ -30,6 +32,8 @@ interface ClientInfo {
     session?: string;
     /** Set when the caller asked for a specific session (e.g. the pool session). Default callers never reuse it. */
     explicitSession?: boolean;
+    /** CMS lease on the pool key a default connect resolved to (yal-a0 re-review): held for this client's life. */
+    lease?: CmsPoolLease;
 }
 
 /** The session the last default (users-session) connect for a mobile used. Evidence for the retire guard. */
@@ -206,6 +210,7 @@ class ConnectionManager {
 
         let session: string;
         let sessionMobile: string;
+        let lease: CmsPoolLease | undefined;
         if (options.session) {
             // Explicit session (pool session): no users lookup, no users-session fallback.
             session = options.session;
@@ -227,6 +232,8 @@ class ConnectionManager {
                 this.logger.warn(mobile, `Default connect refused: the users session is the pool key and it is held (${verdict.why})`);
                 throw new Error(`${POOL_KEY_DEFAULT_CONNECT_REFUSED}: pool key of ${mobile.slice(-4).padStart(8, '*')} is held (${verdict.why})`);
             }
+            // Free pool key: the verdict took the CMS lease for this connect; it lives and dies with this client.
+            lease = verdict.lease;
             this.lastSessionUse.set(mobile, { session, at: Date.now() });
         }
 
@@ -241,9 +248,21 @@ class ConnectionManager {
             connectionAttempts: 1,
             session,
             explicitSession: !!options.session,
+            ...(lease ? { lease } : {}),
         };
 
         this.clients.set(mobile, clientInfo);
+        // Lease lost (renewal failed or the M2 lifetime cap): off the key before another holder takes it.
+        lease?.onLost(() => {
+            // Still building (codex b2-r4): close the socket now, since a build can outlast the lease TTL. The build
+            // then fails or sees lease.lost, destroys again, and releases only after that teardown is verified.
+            if (clientInfo.state === 'connecting') {
+                this.logger.warn(mobile, 'cms lease lost while connecting: closing the pending client now');
+                void Promise.resolve().then(() => telegramManager.destroy()).catch(() => undefined);
+                return;
+            }
+            if (this.clients.get(mobile) === clientInfo) void this.unregisterClient(mobile);
+        });
 
         try {
             // Create client with timeout
@@ -259,6 +278,7 @@ class ConnectionManager {
             
             // Validate connection
             await this.validateConnection(mobile, telegramManager);
+            if (lease?.lost) throw new Error(`${CMS_LEASE_LOST_DURING_CONNECT}: ${mobile.slice(-4).padStart(8, '*')}`);
 
             // Update client state
             clientInfo.state = 'connected';
@@ -267,6 +287,17 @@ class ConnectionManager {
             this.clients.set(mobile, clientInfo);
             return telegramManager;
         } catch (error) {
+            if (lease?.lost) {
+                // Not a Telegram verdict: the key may now be someone else's. Off it, never re-registered; release only
+                // after a verified teardown.
+                this.logger.warn(mobile, 'Client creation stopped: cms lease lost during connect');
+                clientInfo.state = 'disconnected';
+                if (this.clients.get(mobile) === clientInfo) this.clients.delete(mobile);
+                let closed = false;
+                try { await telegramManager.destroy(); closed = (telegramManager as { lastDestroyOk?: boolean }).lastDestroyOk !== false; } catch { /* not verified */ }
+                if (closed) await lease.release(); else lease.abandon();
+                throw error;
+            }
             this.logger.error(mobile, 'Client creation failed', error);
             await this.handleConnectionError(mobile, clientInfo, error as Error, session);
             await this.unregisterClient(mobile);
@@ -349,12 +380,34 @@ class ConnectionManager {
         }
     }
 
+    private readonly teardownFailures = new Map<string, number>();
+
+    /**
+     * True (once) when the last unregister of `mobile` could not verify the socket closed. A caller holding a CMS lease
+     * on that key must then abandon it (TTL), not release it: another holder could connect next to ours.
+     */
+    public takeTeardownFailure(mobile: string): boolean {
+        const failed = this.teardownFailures.has(mobile);
+        this.teardownFailures.delete(mobile);
+        return failed;
+    }
+
+    /** Destroy and forget the client (see disconnectClient). */
     public async unregisterClient(mobile: string): Promise<void> {
+        await this.disconnectClient(mobile);
+    }
+
+    /**
+     * Destroy and forget the client. False = the destroy failed or timed out, so the connection may still be up
+     * (L3: callers holding a pool-key lease must not release it then). True = destroyed, or nothing registered.
+     */
+    public async disconnectClient(mobile: string): Promise<boolean> {
         const clientInfo = this.clients.get(mobile);
-        if (!clientInfo) return;
+        if (!clientInfo) return true;
 
         // this.logger.info(mobile, 'Removing client', { state: clientInfo.state });
 
+        let destroyed = false;
         try {
             clientInfo.state = 'disconnected';
 
@@ -362,12 +415,22 @@ class ConnectionManager {
                 timeout: 30000,
                 errorMessage: "Client destroy timeout"
             });
+            // Codex b2-r3: TelegramManager.destroy() swallows teardown failures; it records whether the socket closed.
+            destroyed = (clientInfo.client as { lastDestroyOk?: boolean }).lastDestroyOk !== false;
+            if (!destroyed) this.logger.error(mobile, 'Client teardown not verified', new Error('destroy and sender fallback both failed'));
         } catch (error) {
             this.logger.error(mobile, 'Error destroying client', error);
         } finally {
-            this.clients.delete(mobile);
+            if (!destroyed) this.teardownFailures.set(mobile, Date.now());
+            if (this.clients.get(mobile) === clientInfo) this.clients.delete(mobile);
             // this.logger.info(mobile, 'Client removed from registry');
+            // A default connect's pool-key lease: released only after a clean destroy; otherwise left to its TTL.
+            if (clientInfo.lease) {
+                if (destroyed) await clientInfo.lease.release();
+                else clientInfo.lease.abandon();
+            }
         }
+        return destroyed;
     }
 
     private updateLastUsed(mobile: string): void {

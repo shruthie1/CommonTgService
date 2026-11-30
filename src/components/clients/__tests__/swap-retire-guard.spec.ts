@@ -56,6 +56,7 @@ function makeService(opts: { buffer?: any; users?: any; telegram?: any; clientMo
 
 beforeEach(() => {
     jest.spyOn(connectionManager, 'unregisterClient').mockResolvedValue(undefined as any);
+    jest.spyOn(connectionManager, 'takeTeardownFailure').mockReturnValue(false);
 });
 afterEach(() => jest.restoreAllMocks());
 
@@ -105,8 +106,75 @@ describe('old main return', () => {
     it('a tg-aut swap reason names the main session as the failed one', async () => {
         const users = makeUsers({ live: [{ mobile: OLD, tgId: 'tg-old', session: 'backup' }] });
         const svc = makeService({ users });
-        await (svc as any).handleReplacedClient(existingClient, OLD, false, false, 0, 'AUTH_KEY_DUPLICATED');
-        expect(users.expireAccount).toHaveBeenCalledWith(OLD, 'AUTH_KEY_DUPLICATED', undefined, { failedSession: 'main-session' });
+        await (svc as any).handleReplacedClient(existingClient, OLD, false, false, 0, 'AUTH_KEY_UNREGISTERED');
+        expect(users.expireAccount).toHaveBeenCalledWith(OLD, 'AUTH_KEY_UNREGISTERED', undefined, { failedSession: 'main-session' });
+    });
+});
+
+// yal-a0 re-review 2026-11-30: hotfix C made expireAccount a silent no-op for AUTH_KEY_DUPLICATED, but the swap still
+// logged "Replaced account retired", posted "Inactivated", set no cooldown and left the old main pickable on the key
+// Telegram treats as unusable.
+describe('old main swapped out on AUTH_KEY_DUPLICATED', () => {
+    function notices(svc: any) { return (svc.notify as jest.Mock).mock.calls.map((c) => c[0].title); }
+
+    it('fresh pool key from the live backup: not retired, returned on the FRESH key with the normal cooldown', async () => {
+        const buffer = makeBuffer();
+        const users = makeUsers({ live: [{ mobile: OLD, tgId: 'tg-old', session: 'backup' }] });
+        const telegram = makeTelegram({ createNewSession: jest.fn().mockResolvedValue('fresh-K') });
+        const svc = makeService({ buffer, users, telegram });
+        await (svc as any).handleReplacedClient(existingClient, OLD, false, true, 2, 'AUTH_KEY_DUPLICATED');
+        expect(users.expireAccount).not.toHaveBeenCalled();
+        expect(telegram.createNewSession).toHaveBeenCalledWith(OLD);
+        const [, dto] = buffer.createOrUpdate.mock.calls[0];
+        expect(dto).toMatchObject({ session: 'fresh-K', inUse: false, status: 'active' });
+        expect(dto.availableDate).toEqual(expect.any(String));
+        expect(notices(svc)).toContain('Key collision');
+        expect(notices(svc)).not.toContain('Inactivated');
+    });
+
+    it('the users backup IS the duplicated key: no login, buffer row inactive with the reason, users rows untouched', async () => {
+        const buffer = makeBuffer();
+        const users = makeUsers({ live: [{ mobile: OLD, tgId: 'tg-old', session: 'main-session' }] });
+        const telegram = makeTelegram({ createNewSession: jest.fn() });
+        const svc = makeService({ buffer, users, telegram });
+        await (svc as any).handleReplacedClient(existingClient, OLD, false, true, 2, 'AUTH_KEY_DUPLICATED');
+        expect(telegram.createNewSession).not.toHaveBeenCalled();
+        expect(users.expireAccount).not.toHaveBeenCalled();
+        expect(buffer.createOrUpdate).not.toHaveBeenCalled();
+        expect(buffer.update).toHaveBeenCalledWith(OLD, expect.objectContaining({ inUse: false, status: 'inactive', message: expect.stringContaining('AUTH_KEY_DUPLICATED') }));
+        expect(notices(svc)).toEqual(['Key collision']);
+    });
+
+    it('the new login fails: never retired, never re-pickable on the duplicated key', async () => {
+        const buffer = makeBuffer();
+        const users = makeUsers({ live: [{ mobile: OLD, tgId: 'tg-old', session: 'backup' }] });
+        const telegram = makeTelegram({ createNewSession: jest.fn().mockRejectedValue(new Error('Session creation timed out after 60 s')) });
+        const svc = makeService({ buffer, users, telegram });
+        await (svc as any).handleReplacedClient(existingClient, OLD, false, true, 2, 'AUTH_KEY_DUPLICATED');
+        expect(users.expireAccount).not.toHaveBeenCalled();
+        expect(buffer.update).toHaveBeenCalledWith(OLD, expect.objectContaining({ status: 'inactive', inUse: false }));
+        expect(buffer.createOrUpdate).not.toHaveBeenCalled();
+    });
+
+    it('rescue pass of a duplicated-key main: the rescue reason is not an account verdict, nothing retired', async () => {
+        const users = makeUsers({ live: [{ mobile: OLD, tgId: 'tg-old', session: 'backup' }] });
+        const svc = makeService({ users });
+        const reason = 'DEAD_MAIN_RESCUE: AUTH_KEY_DUPLICATED';
+        const evidence = (svc as any).replacedMainEvidence(reason, 'main-session');
+        expect(evidence).toEqual({ failedSession: 'main-session' });
+        await expect((svc as any).retireReplacedMobile(OLD, reason, undefined, evidence)).resolves.toBe(false);
+        expect(users.expireAccount).not.toHaveBeenCalled();
+        expect(notices(svc)).toEqual(['Key collision']);
+        // A real dead-main rescue keeps its account-level verdict.
+        expect((svc as any).replacedMainEvidence('DEAD_MAIN_RESCUE: USER_DEACTIVATED_BAN', 'main-session')).toEqual({ accountWide: true });
+    });
+
+    it('no candidate on a duplicate reason: retireReplacedMobile says "not retired", no Inactivated alert', async () => {
+        const users = makeUsers({ live: [{ mobile: OLD, tgId: 'tg-old', session: 'backup' }] });
+        const svc = makeService({ users });
+        await expect((svc as any).retireReplacedMobile(OLD, 'AUTH_KEY_DUPLICATED', undefined, { failedSession: 'main-session' })).resolves.toBe(false);
+        expect(users.expireAccount).not.toHaveBeenCalled();
+        expect(notices(svc)).toEqual(['Key collision']);
     });
 });
 
@@ -214,6 +282,31 @@ describe('cutover connect with a live users doc', () => {
         expect(order.slice(0, 5)).toEqual(['acquire', 'connect', 'unregister', 'release', 'commit']);
     });
 
+    it('L3: the destroy timed out -> the cms lease is NOT released (left to its TTL); the cutover goes on', async () => {
+        const order: string[] = [];
+        const leases = {
+            findOne: jest.fn(async () => null),
+            updateOne: jest.fn(async (_f: unknown, u: any) => { if (Array.isArray(u) && u[0].$set.holder === null) order.push('release'); return { matchedCount: 1 }; }),
+            findOneAndUpdate: jest.fn(async (..._a: any[]) => { order.push('acquire'); return { _id: NEW, holder: null, fence: 0 }; }),
+        };
+        const clientModel = { findOne: jest.fn().mockReturnValue({ exec: jest.fn().mockResolvedValue(existingClient) }), db: { collection: jest.fn(() => leases) } };
+        const telegram = makeTelegram({
+            getActiveClientSetup: jest.fn().mockReturnValue({
+                clientId: 'c1', existingMobile: OLD, newMobile: NEW, archiveOld: true, formalities: false, days: 1, candidateSession: 'candidate-pool',
+            }),
+        });
+        const svc = makeService({ users: makeUsers({ live: [{ mobile: NEW, tgId: 't', session: 'backup-B' }] }), telegram, clientModel });
+        jest.spyOn(connectionManager, 'getClient').mockImplementation(async () => { order.push('connect'); return { getMe: jest.fn(async () => ({ username: 'nu' })) } as any; });
+        (connectionManager.unregisterClient as jest.Mock).mockImplementation(async () => { order.push('unregister'); });
+        (connectionManager.takeTeardownFailure as jest.Mock).mockReturnValue(true);
+        jest.spyOn(svc, 'findOne').mockResolvedValue(existingClient as any);
+        jest.spyOn(svc as any, 'commitClientCutover').mockImplementation(async () => { order.push('commit'); throw new Error('stop'); });
+
+        await expect(svc.updateClientSession('candidate-pool', NEW, 'c1')).rejects.toThrow('stop');
+        expect(order.slice(0, 4)).toEqual(['acquire', 'connect', 'unregister', 'commit']);
+        expect(order).not.toContain('release');
+    });
+
     it('pool key held by another holder: no connect, the cutover stops', async () => {
         const leases = {
             findOne: jest.fn(async () => ({ holder: { kind: 'live', app: 'tg-aut' } })),
@@ -263,7 +356,7 @@ describe('cutover makes the backup, never waits on it', () => {
         const { svc, order, buffer, poolClient } = cutover(repair);
         repair.mockImplementation(async () => { order.push('backup'); return 'repaired'; });
         await expect(svc.updateClientSession('candidate-pool', NEW, 'c1')).rejects.toThrow('stop');
-        expect(buffer.repairExpiredBackup).toHaveBeenCalledWith(NEW, 'candidate-pool', poolClient);
+        expect(buffer.repairExpiredBackup).toHaveBeenCalledWith(NEW, 'candidate-pool', poolClient, { attempts: 1, timeoutMs: 30_000 }); // M4
         expect(order).toEqual(['backup', 'unregister', 'release', 'commit']);
     });
 

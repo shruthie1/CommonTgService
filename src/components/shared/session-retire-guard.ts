@@ -62,14 +62,19 @@ export function isSessionScopedReason(reason: string | null | undefined): boolea
     return SESSION_SCOPED_ERRORS.some((t) => containsToken(reason, t));
 }
 
-/** Auth-key identity of a session string (`dc:authKeyHex`), or the trimmed string when it does not parse. */
+/**
+ * Auth-key identity of a session string (`key:authKeyHex`), or the trimmed string when it does not parse.
+ * The constructor decodes the key bytes into `_key`; `authKey` is only set by the async load(), so it is always
+ * empty here (yal-a0 re-review 2026-11-30). DC and server address are not part of the identity: one auth key is
+ * one Telegram authorization, whatever address string carries it.
+ */
 export function sessionKey(session: string | null | undefined): string | null {
     const s = typeof session === 'string' ? session.trim() : '';
     if (!s) return null;
     try {
-        const parsed = new StringSession(s);
-        const key = parsed.authKey?.getKey();
-        if (key && key.length) return `${parsed.dcId}:${Buffer.from(key).toString('hex')}`;
+        const parsed = new StringSession(s) as StringSession & { _key?: Buffer };
+        const key = parsed._key ?? parsed.authKey?.getKey();
+        if (key && key.length) return `key:${Buffer.from(key).toString('hex')}`;
     } catch {
         // Not a StringSession: compare the raw string.
     }

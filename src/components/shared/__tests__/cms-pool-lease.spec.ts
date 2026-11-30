@@ -124,6 +124,34 @@ describe('lease loss', () => {
         expect(late).toHaveBeenCalledTimes(1);
         await r.lease!.release();
     });
+
+    it('M2: never renewed past the 5 min lifetime cap; then lost and the caller disconnects', async () => {
+        jest.useFakeTimers();
+        const { db, updateOne } = makeColl();
+        const r = await acquireCmsPoolLease(db, '919876543210');
+        const disconnect = jest.fn();
+        r.lease!.onLost(disconnect);
+        await tick(4 * 60_000);
+        expect(disconnect).not.toHaveBeenCalled();
+        const renewsBefore = updateOne.mock.calls.length;
+        await tick(60_000);
+        expect(r.lease!.lost).toBe(true);
+        expect(disconnect).toHaveBeenCalledTimes(1);
+        await tick(5 * 60_000);
+        expect(updateOne.mock.calls.length).toBe(renewsBefore); // no renewal at or after the cap
+        await r.lease!.release();
+    });
+
+    it('L3: abandon stops renewing and writes nothing (the TTL ends the lease)', async () => {
+        jest.useFakeTimers();
+        const { db, updateOne } = makeColl();
+        const r = await acquireCmsPoolLease(db, '919876543210', { ttlMs: 120_000, renewMs: 60_000 });
+        const writes = updateOne.mock.calls.length;
+        r.lease!.abandon();
+        await tick(180_000);
+        await r.lease!.release();
+        expect(updateOne.mock.calls.length).toBe(writes);
+    });
 });
 
 // Fixture copied from tg-platform 135ccc3a: packages/tg-core/src/account-lease/types.ts (LeaseHolder, LeaseRecord)

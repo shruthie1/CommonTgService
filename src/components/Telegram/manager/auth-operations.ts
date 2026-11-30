@@ -252,18 +252,26 @@ export async function set2fa(ctx: TgContext): Promise<{ email: string; hint: str
     }
 }
 
-export async function createNewSession(ctx: TgContext): Promise<string> {
+/** Codex b2-r6 P2: longest wait for the new login's client teardown after createNewSession ends. */
+export const NEW_SESSION_TEARDOWN_WAIT_MS = 10_000;
+
+export async function createNewSession(ctx: TgContext, opts: { timeoutMs?: number } = {}): Promise<string> {
+    const timeoutMs = opts.timeoutMs ?? 60 * 1000;
     let timeoutId: NodeJS.Timeout | undefined;
     const timeoutPromise = new Promise<string>((_, reject) => {
-        timeoutId = setTimeout(() => reject(new Error('Session creation timed out after 1 minute')), 1 * 60 * 1000);
+        timeoutId = setTimeout(() => reject(new Error(`Session creation timed out after ${Math.round(timeoutMs / 1000)} s`)), timeoutMs);
         timeoutId.unref?.();
     });
 
+    // M4 (review 2026-11-30): the new login's client is destroyed on timeout or error too, not left connected.
+    let newClient: TelegramClient | null = null;
+    let done = false;
     const sessionPromise = (async () => {
         const me = <Api.User>await ctx.client.getMe();
         const { apiId, apiHash, params: tgParams } = await generateTGConfig(ctx.phoneNumber);
+        if (done) throw new Error('Session creation abandoned (timed out)');
 
-        const newClient = new TelegramClient(
+        newClient = new TelegramClient(
             new StringSession(''),
             apiId,
             apiHash,
@@ -278,15 +286,35 @@ export async function createNewSession(ctx: TgContext): Promise<string> {
         });
 
         const session = <string><unknown>newClient.session.save();
-        await newClient.destroy();
         return session;
     })();
+    sessionPromise.catch(() => undefined); // a late failure after the timeout is not an unhandled rejection
 
+    let session: string | undefined;
+    let failure: unknown;
+    let failed = false;
     try {
-        return await Promise.race([sessionPromise, timeoutPromise]);
-    } finally {
-        if (timeoutId) clearTimeout(timeoutId);
+        session = await Promise.race([sessionPromise, timeoutPromise]);
+    } catch (error) {
+        failure = error;
+        failed = true;
     }
+    done = true;
+    if (timeoutId) clearTimeout(timeoutId);
+    const created = newClient as TelegramClient | null;
+    let teardownOk = true;
+    if (created) {
+        // Codex b2-r6 P2: a hung teardown must not hold the caller past its deadline (bounded wait).
+        let t: NodeJS.Timeout | undefined;
+        const teardown = created.destroy().then(() => true, () => false);
+        teardownOk = await Promise.race([teardown, new Promise<boolean>((r) => { t = setTimeout(() => r(false), NEW_SESSION_TEARDOWN_WAIT_MS); t.unref?.(); })]);
+        if (t) clearTimeout(t);
+    }
+    if (failed) throw failure;
+    // Codex b2-r7: the new key's login connection may still be up. Returning it would let a caller connect the same
+    // key a second time (AUTH_KEY_DUPLICATED), so an unverified teardown fails the creation instead.
+    if (!teardownOk) throw new Error('Session created but its login client could not be verified closed; not used');
+    return session as string;
 }
 
 export async function waitForOtp(ctx: TgContext): Promise<string> {

@@ -347,8 +347,13 @@ export class BufferClientController {
     description: 'Iterates all active buffer clients (skipping inUse), tests each session, creates new session from backup if dead, or marks inactive. Fire-and-forget — returns immediately.'
   })
   @ApiAcceptedResponse({ schema: { type: 'string' } })
-  async healDeadSessions(): Promise<string> {
-    this.clientService.healDeadSessions().catch((error) => this.logger.error(`healDeadSessions failed: ${error?.message || error}`));
+  @ApiQuery({ name: 'limit', required: false, description: 'Max accounts connected this run (default 50)' })
+  @ApiQuery({ name: 'dryRun', required: false, description: 'true: connect and write nothing, return what a run would check' })
+  async healDeadSessions(@Query('limit') limit?: string, @Query('dryRun') dryRun?: string): Promise<unknown> {
+    const n = limit !== undefined && limit !== '' ? Number(limit) : undefined;
+    const opts = { ...(n !== undefined && Number.isFinite(n) ? { limit: n } : {}), dryRun: dryRun === 'true' };
+    if (opts.dryRun) return this.clientService.healDeadSessions(opts);
+    this.clientService.healDeadSessions(opts).catch((error) => this.logger.error(`healDeadSessions failed: ${error?.message || error}`));
     return 'Session healing initiated for buffer clients';
   }
 

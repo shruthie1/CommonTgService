@@ -199,7 +199,7 @@ class TestBaseService extends BaseClientService<BaseClientDocument> {
         maxDateString: (...a: any[]) => (this as any).maxDateString(...a),
         getProjectedReadyDateString: (d: any) => (this as any).getProjectedReadyDateString(d),
         getOperationalAvailabilityDateString: (d: any, n: number) => (this as any).getOperationalAvailabilityDateString(d, n),
-        createVerifiedSessionClient: (m: string, s: string) => (this as any).createVerifiedSessionClient(m, s),
+        createVerifiedSessionClient: (m: string, s: string, o?: any) => (this as any).createVerifiedSessionClient(m, s, o),
         verifySessionLive: (m: string, s: string) => (this as any).verifySessionLive(m, s),
         verifySessionAuthorizations: (m: string, s: string, c?: any) => (this as any).verifySessionAuthorizations(m, s, c),
         resolveActiveSessionForRotation: (m: string) => (this as any).resolveActiveSessionForRotation(m),
@@ -251,7 +251,7 @@ afterAll(async () => {
 // The CMS accountLeases lease (2026-11-30) is covered in retire-guard-holes / cms-pool-lease specs; free here.
 beforeEach(() => {
     jest.spyOn(BaseClientService.prototype as any, 'acquirePoolLease')
-        .mockResolvedValue({ ok: true, lease: { mobile: '', fence: 1, lost: false, onLost: () => undefined, release: async () => undefined } });
+        .mockResolvedValue({ ok: true, lease: { mobile: '', fence: 1, lost: false, onLost: () => undefined, release: async () => undefined, abandon: () => undefined } });
 });
 
 describe('lifecycle & map helpers', () => {
@@ -1190,6 +1190,10 @@ describe('session helpers', () => {
         });
         service.usersServiceMock.findByMobileAnyStatus.mockResolvedValueOnce([]);
         service.usersServiceMock.backfillFromPool.mockResolvedValueOnce(null);
+        // MEDIUM-4: a new backup is logged in on the pool client, under the CMS lease (no sourceless createNewSession).
+        jest.spyOn(service as any, 'acquirePoolLease').mockResolvedValue({ ok: true, lease: { onLost: jest.fn(), release: jest.fn(async () => undefined), lost: false } });
+        jest.spyOn(service as any, 'createVerifiedSessionClient').mockResolvedValue({ destroy: jest.fn(async () => undefined) });
+        jest.spyOn(service as any, 'createSessionFromClient').mockResolvedValueOnce('fresh-backup');
         await expect(service.pub.getOrEnsureDistinctUsersBackupSession('m1', 'active')).rejects.toThrow(/User not found/);
     });
 
@@ -1204,9 +1208,14 @@ describe('session helpers', () => {
     test('getOrEnsureDistinctUsersBackupSession creates a new backup when needed', async () => {
         const service = new TestBaseService();
         service.usersServiceMock.findByMobileAnyStatus.mockResolvedValueOnce([{ tgId: 'tg-1', session: 'active' }]);
-        service.telegramServiceMock.createNewSession.mockResolvedValueOnce('fresh-backup');
+        // MEDIUM-4: a new backup is logged in on the pool client, under the CMS lease (no sourceless createNewSession).
+        jest.spyOn(service as any, 'acquirePoolLease').mockResolvedValue({ ok: true, lease: { onLost: jest.fn(), release: jest.fn(async () => undefined), lost: false } });
+        jest.spyOn(service as any, 'createVerifiedSessionClient').mockResolvedValue({ destroy: jest.fn(async () => undefined) });
+        const fromClient = jest.spyOn(service as any, 'createSessionFromClient').mockResolvedValueOnce('fresh-backup');
         const user = await service.pub.getOrEnsureDistinctUsersBackupSession('m1', 'active');
         expect(user?.session).toBe('fresh-backup');
+        expect(fromClient).toHaveBeenCalledTimes(1);
+        expect(service.telegramServiceMock.createNewSession).not.toHaveBeenCalled();
         // Writes the row it read (named by its current session), never "the first doc of the tgId".
         expect(service.usersServiceMock.replaceSessionOfRow).toHaveBeenCalledWith('m1', 'active', 'fresh-backup', 'tg-1');
         expect(service.usersServiceMock.update).not.toHaveBeenCalled();
@@ -1273,6 +1282,21 @@ describe('verified session client', () => {
         expect(destroy).toHaveBeenCalled();
     });
 
+    test('codex b2-r4: cleanup destroy fails inside verification: endPoolLease abandons, never releases', async () => {
+        const service = new TestBaseService();
+        telegramClientFactory.mockReturnValue({
+            connect: jest.fn(async () => undefined),
+            getMe: jest.fn(async () => ({ phone: '910000000000' })), // wrong account: cleanup path
+            destroy: jest.fn(async () => { throw new Error('destroy failed'); }),
+        });
+        const lease: any = { lost: false, onLost: jest.fn(), release: jest.fn(async () => undefined), abandon: jest.fn() };
+        const c = await service.pub.createVerifiedSessionClient('919990000001', 'sess', { lease });
+        expect(c).toBeNull();
+        await (service as any).endPoolLease(lease, await (service as any).destroyVerified(c), '919990000001');
+        expect(lease.release).not.toHaveBeenCalled();
+        expect(lease.abandon).toHaveBeenCalledTimes(1);
+    });
+
     test('transient connect error returns null', async () => {
         const service = new TestBaseService();
         telegramClientFactory.mockReturnValue({
@@ -1282,6 +1306,32 @@ describe('verified session client', () => {
         });
         const c = await service.pub.createVerifiedSessionClient('919990000001', 'sess');
         expect(c).toBeNull();
+    });
+
+    test('cms lease lost while connect is in flight: the connection is torn down, no client returned (codex b2-r2 P1)', async () => {
+        const service = new TestBaseService();
+        const destroy = jest.fn(async () => undefined);
+        const handlers: Array<() => unknown> = [];
+        const lease: any = { lost: false, onLost: jest.fn((fn: () => unknown) => { handlers.push(fn); }) };
+        const connect = jest.fn(async () => {
+            // The handler must already be registered when the connect starts.
+            expect(lease.onLost).toHaveBeenCalledTimes(1);
+            lease.lost = true;
+            handlers.forEach((fn) => fn());
+        });
+        telegramClientFactory.mockReturnValue({ connect, getMe: jest.fn(async () => ({ phone: '919990000001' })), destroy });
+        const c = await service.pub.createVerifiedSessionClient('919990000001', 'sess', { lease });
+        expect(c).toBeNull();
+        expect(destroy).toHaveBeenCalled();
+    });
+
+    test('cms lease already lost: no connect at all', async () => {
+        const service = new TestBaseService();
+        const connect = jest.fn(async () => undefined);
+        const lease: any = { lost: true, onLost: jest.fn() };
+        telegramClientFactory.mockReturnValue({ connect, getMe: jest.fn(), destroy: jest.fn(async () => undefined) });
+        expect(await service.pub.createVerifiedSessionClient('919990000001', 'sess', { lease })).toBeNull();
+        expect(connect).not.toHaveBeenCalled();
     });
 
     test('permanent connect error re-throws', async () => {
@@ -1592,6 +1642,56 @@ describe('healDeadSessions', () => {
             find: jest.fn(() => ({ select: jest.fn(() => ({ exec: jest.fn(async () => docs) })) })),
         };
     }
+
+    test('M5: dryRun connects and writes nothing, reports how many accounts a run would check', async () => {
+        const service = new TestBaseService(makeHealModel([{ mobile: '919000000041', session: 'a' }, { mobile: '919000000042', session: 'b' }]));
+        const connect = jest.spyOn(service as any, 'createVerifiedSessionClient');
+        const lease = jest.spyOn(service as any, 'acquirePoolLease');
+        const r = await service.healDeadSessions({ dryRun: true });
+        expect(r).toMatchObject({ total: 2, dryRun: true, wouldCheck: 2, healthy: 0, deactivated: 0 });
+        expect(connect).not.toHaveBeenCalled();
+        expect(lease).not.toHaveBeenCalled();
+        expect(service.sessionServiceMock.createSession).not.toHaveBeenCalled();
+    });
+
+    test('M5: limit caps the accounts connected in one run', async () => {
+        const service = new TestBaseService(makeHealModel([{ mobile: '919000000043', session: 'a' }, { mobile: '919000000044', session: 'b' }, { mobile: '919000000045', session: 'c' }]));
+        const connect = jest.spyOn(service as any, 'createVerifiedSessionClient').mockResolvedValue({ destroy: jest.fn() });
+        jest.spyOn(service, 'repairExpiredBackup').mockResolvedValue('none_needed');
+        const r = await service.healDeadSessions({ limit: 2 });
+        expect(connect).toHaveBeenCalledTimes(2);
+        expect(r).toMatchObject({ healthy: 2, limitReached: true });
+    });
+
+    test('codex b2-r3 P2: capped runs advance through the pool (wrap), a dry run does not move the cursor', async () => {
+        const docs = ['919000000065', '919000000061', '919000000063', '919000000062', '919000000064'].map((m) => ({ mobile: m, session: `s${m}` }));
+        const service = new TestBaseService(makeHealModel(docs));
+        const seen: string[][] = [];
+        let run: string[] = [];
+        jest.spyOn(service as any, 'createVerifiedSessionClient').mockImplementation(async (m: any) => { run.push(String(m).slice(-1)); return { destroy: jest.fn() }; });
+        jest.spyOn(service, 'repairExpiredBackup').mockResolvedValue('none_needed');
+        const go = async (o: any) => { run = []; await service.healDeadSessions(o); seen.push(run); };
+        await go({ limit: 2 });
+        await go({ limit: 2, dryRun: true });
+        await go({ limit: 2 });
+        await go({ limit: 2 });
+        await go({});
+        await go({ limit: 2 });
+        expect(seen).toEqual([['1', '2'], [], ['3', '4'], ['5', '1'], ['2', '3', '4', '5', '1'], ['1', '2']]);
+    });
+
+    test('M5: at most 5 new backup logins per heal run; the rest are deferred, not logged in', async () => {
+        const docs = Array.from({ length: 7 }, (_, i) => ({ mobile: `91900000005${i}`, session: `pool-${i}` }));
+        const service = new TestBaseService(makeHealModel(docs));
+        jest.spyOn(service as any, 'createVerifiedSessionClient').mockResolvedValue({ destroy: jest.fn() });
+        service.usersServiceMock.findByMobileAnyStatus.mockImplementation(async (m: string) => [{ mobile: m, tgId: 't', session: 'dead', expired: true }]);
+        service.usersServiceMock.replaceSessionOfRow.mockResolvedValue(true);
+        const login = jest.spyOn(service as any, 'createDistinctSessionString').mockResolvedValue('fresh');
+        const r = await service.healDeadSessions();
+        expect(login).toHaveBeenCalledTimes(5);
+        expect(r.backupsRepaired).toBe(5);
+        expect(r.errors.filter((e) => e.error === 'deferred')).toHaveLength(2);
+    });
 
     test('counts healthy sessions', async () => {
         const service = new TestBaseService(makeHealModel([{ mobile: 'm1', session: 'live-session' }]));
@@ -2966,18 +3066,22 @@ describe('P4 re-review: heal and orphan backfill around the parked guard', () =>
         const create = jest.spyOn(service as any, 'createDistinctSessionString');
         const warn = jest.spyOn((service as any).logger, 'warn');
         await expect(service.getOrEnsureDistinctUsersBackupSession('919000000015', 'active-key')).resolves.toBeNull();
-        expect(warn.mock.calls.map((c) => c[0])).toContain('Orphaned pool record ••••0015: users backfill skipped, parked responder guard: open_episode');
+        expect(warn.mock.calls.map((c) => c[0])).toContain('users-session kind=backup_skipped mobile=••••0015: parked responder guard: open_episode');
         expect(service.usersServiceMock.backfillFromPool).not.toHaveBeenCalled();
         expect(create).not.toHaveBeenCalled();
         expect(service.parkedChecks).toEqual(['919000000015']);
     });
 
-    test('L4: guard free → the orphan backfill proceeds as before (backfillFromPool with the pool session)', async () => {
+    test('L4: guard free → the orphan backfill is seeded with a FRESH key, never the pool key (MEDIUM-4)', async () => {
         const service = new TestBaseService({ findOne: jest.fn(() => ({ lean: () => ({ exec: async () => ({ tgId: '43', session: 'pool-key' }) }) })) });
         service.usersServiceMock.findByMobileAnyStatus.mockResolvedValueOnce([]);
         service.usersServiceMock.backfillFromPool.mockResolvedValueOnce({ tgId: '43', mobile: '919000000016', session: 'distinct-backup' });
+        // MEDIUM-4: a new backup is logged in on the pool client, under the CMS lease (no sourceless createNewSession).
+        jest.spyOn(service as any, 'acquirePoolLease').mockResolvedValue({ ok: true, lease: { onLost: jest.fn(), release: jest.fn(async () => undefined), lost: false } });
+        jest.spyOn(service as any, 'createVerifiedSessionClient').mockResolvedValue({ destroy: jest.fn(async () => undefined) });
+        jest.spyOn(service as any, 'createSessionFromClient').mockResolvedValueOnce('distinct-backup');
         await expect(service.getOrEnsureDistinctUsersBackupSession('919000000016', 'active-key')).resolves.toMatchObject({ session: 'distinct-backup' });
-        expect(service.usersServiceMock.backfillFromPool).toHaveBeenCalledWith({ mobile: '919000000016', tgId: '43', session: 'pool-key' });
+        expect(service.usersServiceMock.backfillFromPool).toHaveBeenCalledWith({ mobile: '919000000016', tgId: '43', session: 'distinct-backup' });
     });
 });
 
@@ -3066,7 +3170,10 @@ describe('foreign 2FA drops the mobile (owner rule)', () => {
         const service = new TestBaseService();
         const warn = jest.spyOn((service as any).logger, 'warn');
         service.usersServiceMock.findByMobileAnyStatus.mockResolvedValueOnce([{ tgId: 't', mobile: '919990000506', session: 'active' }]);
-        service.telegramServiceMock.createNewSession.mockRejectedValueOnce(rpc('PASSWORD_HASH_INVALID'));
+        // MEDIUM-4: a new backup is logged in on the pool client, under the CMS lease (no sourceless createNewSession).
+        jest.spyOn(service as any, 'acquirePoolLease').mockResolvedValue({ ok: true, lease: { onLost: jest.fn(), release: jest.fn(async () => undefined), lost: false } });
+        jest.spyOn(service as any, 'createVerifiedSessionClient').mockResolvedValue({ destroy: jest.fn(async () => undefined) });
+        jest.spyOn(service as any, 'createSessionFromClient').mockRejectedValueOnce(rpc('PASSWORD_HASH_INVALID'));
         await expect(service.pub.getOrEnsureDistinctUsersBackupSession('919990000506', 'active')).rejects.toThrow();
         expect(service.updateStatusMock).toHaveBeenCalledWith('919990000506', 'inactive', expect.stringContaining('foreign_2fa'));
         expect(dropLines(warn)).toEqual(['mobile-drop reason=foreign_2fa mobile=••••0506 pool=buffer path=backup_session']);

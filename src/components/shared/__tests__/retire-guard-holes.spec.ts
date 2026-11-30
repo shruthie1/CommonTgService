@@ -399,13 +399,35 @@ describe('8. backup is kept alive and recreated, never a dependency', () => {
         return svc;
     }
 
+    it('M5: inside a periodic health-check run at most 5 new backup logins; the 6th is deferred', async () => {
+        const svc = svcWith([{ mobile: M, session: 'dead-backup-X', tgId: '77', expired: true }]);
+        const login = jest.spyOn(svc as any, 'createDistinctSessionString').mockResolvedValue('fresh-Z');
+        (svc as any).usersService.replaceSessionOfRow = jest.fn(async () => true);
+        (svc as any).healthCheckBackupBudget = { left: 5 };
+        const results: string[] = [];
+        for (let i = 0; i < 6; i++) results.push(await svc.repairExpiredBackup(M, POOL, fakeClient() as any, { budget: (svc as any).healthCheckBackupBudget }));
+        expect(login).toHaveBeenCalledTimes(5);
+        expect(results.slice(-1)).toEqual(['deferred']);
+    });
+
+    it('M5: runPeriodicHealthChecks sets a budget of 5 for the run and clears it after', async () => {
+        const svc = svcWith([]);
+        const seen: unknown[] = [];
+        jest.spyOn(svc as any, 'selectHealthCheckCandidates').mockResolvedValue([{ mobile: M }]);
+        jest.spyOn(svc as any, 'getHealthCheckBusyMobiles').mockReturnValue(new Set());
+        jest.spyOn(svc as any, 'performHealthCheck').mockImplementation(async () => { seen.push({ ...(svc as any).healthCheckBackupBudget }); return { passed: true, performed: true }; });
+        await (svc as any).runPeriodicHealthChecks();
+        expect(seen).toEqual([{ left: 5 }]);
+        expect((svc as any).healthCheckBackupBudget).toBeUndefined();
+    });
+
     it('pool check: no live backup -> a fresh one on the open pool client; the backup key is never connected', async () => {
         const svc = svcWith([{ mobile: M, session: 'dead-backup-X', tgId: '77', expired: true }]);
         const verify = jest.spyOn(svc as any, 'createVerifiedSessionClient');
         const repair = jest.spyOn(svc, 'repairExpiredBackup').mockResolvedValue('repaired');
         const poolClient = fakeClient();
         await (svc as any).ensureBackupOnPoolClient(M, POOL, poolClient);
-        expect(repair).toHaveBeenCalledWith(M, POOL, poolClient);
+        expect(repair).toHaveBeenCalledWith(M, POOL, poolClient, {}); // outside a periodic run: no M5 budget
         expect(verify).not.toHaveBeenCalled();
         expect(statusWrites(svc)).toHaveLength(0);
     });
@@ -517,5 +539,124 @@ describe('HIGH-1: rotation always logs the new backup in on the open pool client
         expect(failedSessionOf(err)).toBe(NEW_LOGIN_SESSION);
         expect(svc.tg.createNewSession).not.toHaveBeenCalled();
         expect(statusWrites(svc).filter(([, d]) => d.status === 'inactive')).toHaveLength(0);
+    });
+});
+
+// MEDIUM-4 (2026-11-30): pool-return (assertDistinctUserBackupSession) backfilled users.session with the POOL key and
+// connected it with no lease. Owner rule: never copy the pool key into users.session; the backup is a fresh key from
+// the pool client, connected only under the CMS lease.
+describe('MEDIUM-4: getOrEnsureDistinctUsersBackupSession makes a fresh key under the lease', () => {
+    function setup(rows: any[], opts: { leaseFree?: boolean } = {}) {
+        const { db, leases } = makeDb({ leaseFree: opts.leaseFree });
+        const model = { db, findOne: jest.fn(() => ({ lean: () => ({ exec: async () => ({ session: POOL, tgId: 77 }) }) })) };
+        const svc = new HoleService(model, { mobile: M, status: 'active', session: POOL });
+        svc.users.findByMobileAnyStatus.mockResolvedValue(rows);
+        (svc.users as any).backfillFromPool = jest.fn(async (u: any) => ({ mobile: M, tgId: '77', session: u.session }));
+        const pool = fakeClient();
+        const verify = jest.spyOn(svc as any, 'createVerifiedSessionClient').mockResolvedValue(pool);
+        const fromClient = jest.spyOn(svc as any, 'createSessionFromClient').mockResolvedValue('fresh-backup-C');
+        const released = () => leases.updateOne.mock.calls.some(([, u]: any[]) => Array.isArray(u) && u[0].$set.holder === null);
+        return { svc, leases, pool, verify, fromClient, released };
+    }
+
+    it('users row holds the pool key: fresh key on the pool client, written over that row, lease released', async () => {
+        const { svc, leases, pool, verify, fromClient, released } = setup([{ mobile: M, tgId: '77', session: POOL }]);
+        const got = await svc.getOrEnsureDistinctUsersBackupSession(M, POOL);
+        expect(got?.session).toBe('fresh-backup-C');
+        expect(leases.findOneAndUpdate).toHaveBeenCalledTimes(1);
+        expect(verify).toHaveBeenCalledWith(M, POOL, expect.objectContaining({ lease: expect.anything() }));
+        expect(fromClient).toHaveBeenCalledWith(M, pool);
+        expect(svc.tg.createNewSession).not.toHaveBeenCalled();
+        expect(svc.users.replaceSessionOfRow).toHaveBeenCalledWith(M, POOL, 'fresh-backup-C', '77');
+        expect(pool.destroy).toHaveBeenCalled();
+        expect(released()).toBe(true);
+    });
+
+    it('orphan pool record: backfilled with the FRESH key, never the pool key', async () => {
+        const { svc } = setup([]);
+        const got = await svc.getOrEnsureDistinctUsersBackupSession(M, POOL);
+        expect(got?.session).toBe('fresh-backup-C');
+        const backfill = (svc.users as any).backfillFromPool as jest.Mock;
+        expect(backfill).toHaveBeenCalledTimes(1);
+        expect(backfill.mock.calls[0][0].session).toBe('fresh-backup-C');
+        expect(svc.tg.createNewSession).not.toHaveBeenCalled();
+    });
+
+    it('orphan backfill raced by another writer: the existing row gets the fresh key; never reported unstored', async () => {
+        const { svc } = setup([]);
+        (svc.users as any).backfillFromPool = jest.fn(async () => ({ mobile: M, tgId: '77', session: POOL }));
+        const got = await svc.getOrEnsureDistinctUsersBackupSession(M, POOL);
+        expect(svc.users.replaceSessionOfRow).toHaveBeenCalledWith(M, POOL, 'fresh-backup-C', '77');
+        expect(got?.session).toBe('fresh-backup-C');
+        svc.users.replaceSessionOfRow.mockResolvedValueOnce(false);
+        await expect(svc.getOrEnsureDistinctUsersBackupSession(M, POOL)).resolves.toBeNull();
+    });
+
+    it('lease held: nothing connected, nothing written', async () => {
+        const { svc, verify } = setup([], { leaseFree: false });
+        await expect(svc.getOrEnsureDistinctUsersBackupSession(M, POOL)).resolves.toBeNull();
+        expect(verify).not.toHaveBeenCalled();
+        expect((svc.users as any).backfillFromPool).not.toHaveBeenCalled();
+        expect(svc.users.replaceSessionOfRow).not.toHaveBeenCalled();
+    });
+
+    it('a live distinct backup: returned as is, no connect, no lease', async () => {
+        const { svc, leases, verify } = setup([{ mobile: M, tgId: '77', session: USERS }]);
+        await expect(svc.getOrEnsureDistinctUsersBackupSession(M, POOL)).resolves.toMatchObject({ session: USERS });
+        expect(verify).not.toHaveBeenCalled();
+        expect(leases.findOneAndUpdate).not.toHaveBeenCalled();
+    });
+});
+
+// MEDIUM-6 (2026-11-30): a failed cutover backup was only logged; the pool health check skips inUse mains.
+describe('MEDIUM-6: failed main backups are retried under the CMS lease', () => {
+    function setup(mains: any[], rows: any[], opts: { leaseFree?: boolean } = {}) {
+        const { db, leases } = makeDb({ leaseFree: opts.leaseFree });
+        const model = { db, find: jest.fn(() => ({ select: () => ({ lean: () => ({ exec: async () => mains }) }) })) };
+        const svc = new HoleService(model, { mobile: M, status: 'active', session: POOL, inUse: true });
+        svc.users.findByMobileAnyStatus.mockResolvedValue(rows);
+        return { svc, leases, model };
+    }
+
+    it('a main with only the pool key in users: retried with allowInUse', async () => {
+        const { svc } = setup([{ mobile: M, session: POOL }], [{ mobile: M, tgId: '77', session: POOL }]);
+        const repair = jest.spyOn(svc, 'repairBackupForMobile').mockResolvedValue({ mobile: M, result: 'repaired' });
+        await expect(svc.repairInUseMainBackups()).resolves.toEqual({ checked: 1, attempted: 1, repaired: 1 });
+        expect(repair).toHaveBeenCalledWith(M, { allowInUse: true });
+    });
+
+    it('a main with a live distinct backup: nothing to do', async () => {
+        const { svc } = setup([{ mobile: M, session: POOL }], [{ mobile: M, tgId: '77', session: USERS }]);
+        const repair = jest.spyOn(svc, 'repairBackupForMobile');
+        await svc.repairInUseMainBackups();
+        expect(repair).not.toHaveBeenCalled();
+    });
+
+    it('at most `limit` connects per run; lease-held skips do not count', async () => {
+        const mains = [1, 2, 3, 4].map((i) => ({ mobile: `91900000020${i}`, session: POOL }));
+        const { svc } = setup(mains, []);
+        const repair = jest.spyOn(svc, 'repairBackupForMobile')
+            .mockResolvedValueOnce({ mobile: 'x', result: 'skipped', detail: 'cms lease held' })
+            .mockResolvedValue({ mobile: 'x', result: 'failed' });
+        await expect(svc.repairInUseMainBackups(2)).resolves.toMatchObject({ attempted: 2, repaired: 0 });
+        expect(repair).toHaveBeenCalledTimes(3);
+    });
+
+    it('codex b2-r5 P2: rows that keep failing do not starve later mains; capped runs advance and wrap', async () => {
+        const mains = ['919000000215', '919000000211', '919000000213', '919000000212', '919000000214'].map((m) => ({ mobile: m, session: POOL }));
+        const { svc } = setup(mains, []);
+        const seen: string[][] = [];
+        let run: string[] = [];
+        jest.spyOn(svc, 'repairBackupForMobile').mockImplementation(async (m: string) => { run.push(m.slice(-1)); return { mobile: m, result: 'failed' }; });
+        for (let i = 0; i < 3; i++) { run = []; await svc.repairInUseMainBackups(2); seen.push(run); }
+        expect(seen).toEqual([['1', '2'], ['3', '4'], ['5', '1']]);
+    });
+
+    it('repairBackupForMobile: an inUse main is skipped unless allowInUse; with it, nothing connects while the lease is held', async () => {
+        const { svc } = setup([], [], { leaseFree: false });
+        const verify = jest.spyOn(svc as any, 'createVerifiedSessionClient');
+        await expect(svc.repairBackupForMobile(M)).resolves.toMatchObject({ result: 'skipped', detail: 'not an active, idle pool row' });
+        await expect(svc.repairBackupForMobile(M, { allowInUse: true })).resolves.toMatchObject({ result: 'skipped', detail: expect.stringContaining('cms lease held') });
+        expect(verify).not.toHaveBeenCalled();
     });
 });

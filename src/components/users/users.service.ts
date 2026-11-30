@@ -29,6 +29,7 @@ import { PromoteClientService } from '../promote-clients/promote-client.service'
 import { escapeTelegramHtml } from '../../utils/rich-message';
 import { maskMobile } from '../monitor/monitor-util';
 import { checkPoolSessionInUse } from '../shared/pool-session-in-use';
+import { acquireCmsPoolLease, type CmsLeaseAcquire, type CmsPoolLease, type LeaseDb } from '../shared/cms-pool-lease';
 import type { ParkedGuardDb } from '../clients/parked-session-guard';
 import { isAccountWideReason, isDuplicateKeyCollision, isSessionScopedReason, RetireEvidence, retireEvidenceFor, sameSessionKey } from '../shared/session-retire-guard';
 
@@ -169,9 +170,11 @@ export class UsersService {
    * May a DEFAULT (users-session) connect use `session` for `mobile` (hotfix 2026-11-30)? When `session` is a pool doc's
    * own key (enrolment copies it until rotation), a connect is a second holder whenever someone else holds that key:
    * the doc is inUse, accountLeases has a holder (live tg-aut / promote, parked, or a CMS lease), or the parked guard
-   * says busy. Busy, or any read error: refused (fail closed). Not the pool key: allowed.
+   * says busy. Busy, or any read error: refused (fail closed). Not the pool key: allowed, no lease.
+   * Free pool key (yal-a0 re-review 2026-11-30): the connect takes the CMS lease and the caller holds it for the life
+   * of its client, so rotation / heal / tg see the key as held. Lease not taken: refused.
    */
-  async defaultConnectVerdict(mobile: string, session: string): Promise<{ allow: boolean; why?: string }> {
+  async defaultConnectVerdict(mobile: string, session: string): Promise<{ allow: boolean; why?: string; lease?: CmsPoolLease }> {
     const docs = await Promise.all([
       this.bufferClientService.findOne(mobile, false),
       this.promoteClientService.findOne(mobile, false),
@@ -179,7 +182,15 @@ export class UsersService {
     const pool = docs.find((d) => typeof d?.session === 'string' && sameSessionKey(d.session, session));
     if (!pool) return { allow: true };
     const use = await checkPoolSessionInUse((this.userModel as unknown as { db?: ParkedGuardDb })?.db, mobile, pool);
-    return use.busy ? { allow: false, why: `${use.reason}${use.detail ? ` ${use.detail}` : ''}` } : { allow: true };
+    if (use.busy) return { allow: false, why: `${use.reason}${use.detail ? ` ${use.detail}` : ''}` };
+    const acquired = await this.acquireDefaultConnectLease(mobile);
+    if (!acquired.ok || !acquired.lease) return { allow: false, why: `cms_lease_${acquired.reason ?? 'unknown'}${acquired.detail ? ` ${acquired.detail}` : ''}` };
+    return { allow: true, lease: acquired.lease };
+  }
+
+  /** CMS lease on the pool key for a default connect (cms-pool-lease.ts). */
+  protected acquireDefaultConnectLease(mobile: string): Promise<CmsLeaseAcquire> {
+    return acquireCmsPoolLease((this.userModel as unknown as { db?: LeaseDb })?.db, mobile, { logger: this.logger });
   }
 
   /**

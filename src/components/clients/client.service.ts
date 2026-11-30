@@ -105,7 +105,7 @@ import {
   SwapProbeAcceptance,
   swapRetryReadFilter,
 } from './degraded-swap';
-import { isAccountWideReason, isSessionScopedReason, type RetireEvidence } from '../shared/session-retire-guard';
+import { isAccountWideReason, isDuplicateKeyCollision, isSessionScopedReason, sameSessionKey, type RetireEvidence } from '../shared/session-retire-guard';
 import { acquireCmsPoolLease, type CmsLeaseAcquire, type LeaseDb } from '../shared/cms-pool-lease';
 
 // Configuration constants
@@ -133,6 +133,8 @@ const SPAM_FREE_FRESH_MS = 6 * 60 * 60 * 1000;
  * setupInFlightMap). One probe is hard-capped at 25s (connect + <=15s reply poll), so we allow at
  * most 3 probes and stop starting new ones once 45s of probing has been spent.
  */
+/** M4: the cutover's backup login: one attempt, at most 30 s (it runs while the cutover holds the pool key). */
+const CUTOVER_BACKUP_OPTS = { attempts: 1, timeoutMs: 30_000 } as const;
 const MAX_SETUP_PROBES = 3;
 /**
  * Rows per tier scan that may run assertDistinctUserBackupSession (it may connect and create a backup session). The
@@ -1227,8 +1229,7 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
           reason: setupClientQueryDto.reason,
         });
         // Idempotent: an already retired main is not retired (or announced) again.
-        await this.retireReplacedMobile(existingClientMobile, setupClientQueryDto.reason, undefined, this.replacedMainEvidence(setupClientQueryDto.reason, existingClient.session));
-        existingRetired = true;
+        existingRetired = await this.retireReplacedMobile(existingClientMobile, setupClientQueryDto.reason, undefined, this.replacedMainEvidence(setupClientQueryDto.reason, existingClient.session));
       }
       // An inconclusive-probe rejection (clean-only swap) is not a pool miss: SpamBot may be down, so tg-aut retries
       // on its short pending backoff, and a job pass does not count it toward the hard stop.
@@ -1477,7 +1478,14 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
           // Off the pool key before the commit and the deploy restart: tg-aut connects it next.
           await connectionManager.unregisterClient(newMobile);
           cmsConnectionClosed = true;
-          await poolLease.lease?.release();
+          if (!connectionManager.takeTeardownFailure?.(newMobile)) {
+            await poolLease.lease?.release();
+          } else {
+            // L3: the destroy timed out, the connection may still be up. Keep the key held until the TTL ends the
+            // lease, so tg-aut does not connect it next to ours (AUTH_KEY_DUPLICATED).
+            this.logger.warn(`[${clientId}] cutover: destroy of ${maskMobile(newMobile)} did not finish; cms lease left to expire`);
+            poolLease.lease?.abandon();
+          }
         }
       }
       // Fetch buffer doc to get persona assignment
@@ -1681,7 +1689,37 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
     // accountRoleEvents: the old main's return / retirement is part of the cutover operation (same opId).
     const roleOpId = this.cutoverRoleEventOpId(existingClient.clientId, swap?.swappedAt);
     try {
-      if (this.isPermanentReplacementReason(reason)) {
+      if (isDuplicateKeyCollision(reason) && !returnOldToPool) {
+        // No pool return asked: the normal "return skipped" path below sets the row inactive (never retired).
+        this.logger.warn(`Replaced main ${maskMobile(existingMobile)}: AUTH_KEY_DUPLICATED, not retired; pool return not requested`);
+      } else if (isDuplicateKeyCollision(reason)) {
+        // Hotfix C side effect (yal-a0 re-review 2026-11-30): AUTH_KEY_DUPLICATED retires nothing, but Telegram treats
+        // the old main's key as unusable. Log in a FRESH pool key from the live users backup, then return the old main
+        // on it with the normal cooldown. No fresh key: the buffer row goes inactive with the reason (users rows kept,
+        // not expired) so it is never re-picked on the duplicated key.
+        const fresh = await this.freshPoolKeyAfterCollision(existingClient, existingMobile);
+        if (!fresh.session) {
+          const message = `AUTH_KEY_DUPLICATED on main: pool key unusable, fresh session needed (${fresh.why}); not retired`;
+          this.logger.warn(`Replaced main ${maskMobile(existingMobile)}: ${message}`);
+          try {
+            await this.bufferClientService.update(existingMobile, { inUse: false, lastUsed: new Date(), status: 'inactive', message });
+          } catch (error) {
+            this.logger.warn(`Replaced main ${maskMobile(existingMobile)}: buffer row not updated (${error instanceof Error ? error.message : String(error)})`);
+          }
+          this.recordRoleEvent({
+            mobile: existingMobile, clientId: existingClient.clientId, event: 'retired', pool: 'buffer', by: 'cms:key-collision',
+            reason: message, opId: roleOpId, details: { permanent: false },
+          });
+          await this.notify({ severity: 'warning', title: 'Key collision', summary: 'Old main parked inactive (not retired): pool key needs a fresh session', fields: [{ label: 'Mobile', value: existingMobile }, { label: 'Why', value: fresh.why, code: false }] });
+          return;
+        }
+        this.logger.warn(`Replaced main ${maskMobile(existingMobile)}: AUTH_KEY_DUPLICATED, not retired; returned on a fresh pool key`);
+        await this.notify({ severity: 'warning', title: 'Key collision', summary: 'Old main not retired: fresh pool key logged in, returned to pool with cooldown', fields: [{ label: 'Mobile', value: existingMobile }] });
+        const plain = typeof (existingClient as { toObject?: () => Client }).toObject === 'function'
+          ? (existingClient as unknown as { toObject: () => Client }).toObject()
+          : existingClient;
+        existingClient = { ...plain, session: fresh.session } as Client;
+      } else if (this.isPermanentReplacementReason(reason)) {
         await this.retireReplacedMobile(existingMobile, reason, roleOpId, this.replacedMainEvidence(reason, existingClient.session));
         return;
       }
@@ -1865,10 +1903,16 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
    * `roleOpId` (cutover callers only): the cutover's accountRoleEvents opId, passed through expireAccount to the
    * pool `retired` events so the old main's retirement links to the swap. Omitted = the call is unchanged.
    */
-  private async retireReplacedMobile(mobile: string, reason: string, roleOpId?: string | null, evidence?: RetireEvidence): Promise<void> {
+  private async retireReplacedMobile(mobile: string, reason: string, roleOpId?: string | null, evidence?: RetireEvidence): Promise<boolean> {
+    if (!evidence?.accountWide && !evidence?.operator && isDuplicateKeyCollision(reason)) {
+      // Hotfix C: expireAccount retires nothing for a key collision. Say so; never log or announce a retire.
+      this.logger.warn(`Replaced account ${maskMobile(mobile)} not retired: AUTH_KEY_DUPLICATED is a key collision, not a dead account`);
+      await this.notify({ severity: 'warning', title: 'Key collision', summary: 'Not retired: AUTH_KEY_DUPLICATED', fields: [{ label: 'Mobile', value: mobile }] });
+      return false;
+    }
     if (await this.isAlreadyRetired(mobile)) {
       this.logger.log(`Replaced account ${maskMobile(mobile)} is already retired; not retired or announced again`);
-      return;
+      return true;
     }
     try {
       if (evidence) await this.usersService.expireAccount(mobile, reason, roleOpId ? { opId: roleOpId } : undefined, evidence);
@@ -1876,10 +1920,33 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
       else await this.usersService.expireAccount(mobile, reason);
       this.logger.warn(`Replaced account retired (expired + pools deactivated)`, { mobile: maskMobile(mobile), reason: reason.substring(0, 160) });
       await this.notify({ severity: 'warning', title: 'Inactivated', fields: [{ label: 'Mobile', value: mobile }, { label: 'Reason', value: reason.substring(0, 120), code: false }] });
+      return true;
     } catch (error) {
       const errorDetails = parseError(error, `Failed to retire replaced account: ${mobile}`, false);
       this.logger.error(`Failed to retire replaced account ${maskMobile(mobile)}: ${errorDetails.message}`);
       await this.notify({ severity: 'error', title: 'Inactivate fail', fields: [{ label: 'Mobile', value: mobile }, { label: 'Reason', value: reason.substring(0, 100), code: false }], details: errorDetails.message.substring(0, 500), detailsTitle: 'Error message' });
+      return false;
+    }
+  }
+
+  /**
+   * A NEW pool key for an old main whose key hit AUTH_KEY_DUPLICATED: a login (code read on the live users backup, a
+   * default connect) whose result differs from the duplicated key. The backup must itself be a different key.
+   * Never throws: { session } or { why }.
+   */
+  private async freshPoolKeyAfterCollision(existingClient: Client, mobile: string): Promise<{ session?: string; why: string }> {
+    const dupKey = existingClient.session?.trim() ?? '';
+    try {
+      const live = ((await this.usersService.search({ mobile })) ?? []) as User[];
+      const backup = live[0]?.session?.trim();
+      if (!backup) return { why: 'no live users backup' };
+      if (dupKey && sameSessionKey(backup, dupKey)) return { why: 'the users backup is the duplicated key itself' };
+      const fresh = (await this.telegramService.createNewSession(mobile))?.trim();
+      if (!fresh) return { why: 'new login returned no session' };
+      if (sameSessionKey(fresh, dupKey) || sameSessionKey(fresh, backup)) return { why: 'new login returned an existing key' };
+      return { session: fresh, why: 'fresh' };
+    } catch (error) {
+      return { why: `new login failed: ${parseError(error, `keyCollision:${maskMobile(mobile)}`, false).message.split('\n')[0].replace(/\d{7,}/g, '#').slice(0, 120)}` };
     }
   }
 
@@ -1888,7 +1955,8 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
    * key, clients.session). The rescue pass reason (main already found retired) is an account-level verdict.
    */
   private replacedMainEvidence(reason: string | undefined, mainSession: string | null | undefined): RetireEvidence | undefined {
-    if (reason && reason.startsWith(DEAD_MAIN_RESCUE_REASON)) return { accountWide: true };
+    // A rescue of a main tg-aut reported as AUTH_KEY_DUPLICATED is still a key collision, not an account verdict.
+    if (reason && reason.startsWith(DEAD_MAIN_RESCUE_REASON) && !isDuplicateKeyCollision(reason)) return { accountWide: true };
     return mainSession?.trim() ? { failedSession: mainSession.trim() } : undefined;
   }
 
@@ -1900,7 +1968,8 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
   private async ensureCutoverBackup(mobile: string, poolSession: string, manager: TelegramManager): Promise<void> {
     try {
       if (!manager?.client || !poolSession.trim()) throw new Error('no pool client');
-      const result = await this.bufferClientService.repairExpiredBackup(mobile, poolSession.trim(), manager.client);
+      // M4 (review 2026-11-30): one login attempt, 30 s cap. The cutover holds the new main's pool key meanwhile.
+      const result = await this.bufferClientService.repairExpiredBackup(mobile, poolSession.trim(), manager.client, CUTOVER_BACKUP_OPTS);
       if (result === 'repaired' || result === 'none_needed') return;
       this.logger.warn(`users-session kind=backup_retry_needed mobile=${maskMobile(mobile)} reason=${result}: cutover continues on the pool session`);
     } catch (error) {
@@ -2272,6 +2341,9 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
     try {
       if (poolProbeSession?.trim()) {
         probeLease = await acquireCmsPoolLease((this.clientModel as unknown as { db?: LeaseDb })?.db, candidate.mobile, { logger: this.logger as unknown as { warn(m: string): void } });
+        // Lease lost (renewal failed) while connecting or while a timed-out connect is still pending (codex review
+        // 2026-11-30): tear the connection down at once; another holder may take the key next.
+        probeLease.lease?.onLost(() => connectionManager.unregisterClient(candidate.mobile));
         result = probeLease.ok
           ? await probeSpamBot(candidate.mobile, { totalTimeoutMs: probeTimeoutMs, session: poolProbeSession.trim() })
           : { status: 'unknown', limitedUntil: null, busy: true, error: `pool key busy (cms lease ${probeLease.reason})` };
@@ -2281,7 +2353,25 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
     } catch (error) {
       result = { status: 'unknown', limitedUntil: null, error: error instanceof Error ? error.message : String(error) };
     } finally {
-      await probeLease?.lease?.release();
+      // A timed-out connect may still land (hotfix 2026-11-30): keep the lease (it renews) until that connect settled
+      // and was disconnected, then release. Released at once, tg-platform could connect the key under it.
+      const lease = probeLease?.lease;
+      const pending = (result as SpamProbeResult | undefined)?.settled;
+      // Codex b2-r4: release only after a verified teardown; an unverified one abandons the lease (the TTL ends it).
+      const end = async () => {
+        if (!lease) return;
+        if (connectionManager.takeTeardownFailure?.(candidate.mobile)) {
+          this.logger.warn(`cms-lease kind=teardown_unverified mobile=${maskMobile(candidate.mobile)}: lease abandoned, not released`);
+          lease.abandon();
+        } else {
+          await lease.release();
+        }
+      };
+      if (lease && pending) {
+        void pending.then(end, end);
+      } else {
+        await end();
+      }
     }
     budget.spentMs += Date.now() - startedAt;
 

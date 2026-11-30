@@ -92,17 +92,41 @@ import { Dialog } from 'telegram/tl/custom/dialog';
         }
 
         async createClient(handler: boolean = true, handlerFn?: (event: NewMessageEvent) => Promise<void>): Promise<TelegramClient> {
-            const { client, apiId, apiHash } = await clientOps.createClient(this.ctx, this.session, handler, handlerFn);
+            this.destroyRequested = false;
+            const { client, apiId, apiHash } = await clientOps.createClient(
+                this.ctx, this.session, handler, handlerFn,
+                (c) => { this.pendingClient = c; },
+                () => this.destroyRequested,
+            );
+            // On failure pendingClient is kept (codex b2-r6): createClient's own cleanup may have failed, and destroy()
+            // must still try that client and report the real verdict.
+            this.pendingClient = null;
             this.apiId = apiId;
             this.apiHash = apiHash;
             this.client = client;
             return this.client;
         }
 
+        /** Codex b2-r6: destroy() was called before the client existed; createClient must not construct or connect. */
+        private destroyRequested = false;
+
+        /** Codex b2-r5: the raw client while createClient() is still connecting (this.client is null until it returns). */
+        private pendingClient: TelegramClient | null = null;
+
+        /** False after a destroy whose teardown could not be verified (the socket may still be up). */
+        lastDestroyOk: boolean | undefined;
+
         async destroy(): Promise<void> {
             this.clearTimeoutErr();
-            await clientOps.destroyClient(this.ctx, this.session);
+            // A destroy during connect closes the in-flight raw client (codex b2-r5): this.client is still null then.
+            if (!this.client) this.destroyRequested = true;
+            const target = this.client ?? this.pendingClient;
+            const ctx = target && target !== this.client ? { ...this.ctx, client: target } : this.ctx;
+            this.lastDestroyOk = (await clientOps.destroyClient(ctx, this.session)) !== false;
             this.client = null;
+            // Codex b2-r7: a client whose teardown failed stays referenced, so the next destroy() retries it and
+            // reports the real verdict instead of "nothing to close".
+            this.pendingClient = this.lastDestroyOk ? null : target;
         }
 
         connected(): boolean {

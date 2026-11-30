@@ -131,12 +131,12 @@ describe('Client Pool Return', () => {
                 false,   // formalities
                 false,   // archiveOld
                 0,       // days
-                'AUTH_KEY_DUPLICATED',  // reason from tg-aut
+                'AUTH_KEY_UNREGISTERED',  // reason from tg-aut (AUTH_KEY_DUPLICATED retires nothing since hotfix C)
             );
 
             expect(usersService.expireAccount).toHaveBeenCalledWith(
                 '80001',
-                'AUTH_KEY_DUPLICATED', undefined, { failedSession: 'old-session' },
+                'AUTH_KEY_UNREGISTERED', undefined, { failedSession: 'old-session' },
             );
             expect(bufferService.update).not.toHaveBeenCalled();
             expect(bufferService.createOrUpdate).not.toHaveBeenCalled();
@@ -243,12 +243,12 @@ describe('Client Pool Return', () => {
             const service = makeService({ bufferClientService: bufferService, usersService });
 
             await (service as any).handleReplacedClient(
-                existingClient, '80001', false, false, 0, 'AUTH_KEY_DUPLICATED',
+                existingClient, '80001', false, false, 0, 'AUTH_KEY_UNREGISTERED',
             );
 
             expect(usersService.expireAccount).toHaveBeenCalledWith(
                 '80001',
-                'AUTH_KEY_DUPLICATED', undefined, { failedSession: 'old-session' },
+                'AUTH_KEY_UNREGISTERED', undefined, { failedSession: 'old-session' },
             );
             expect(usersService.search).not.toHaveBeenCalled();
             expect(bufferService.update).not.toHaveBeenCalled();
@@ -565,7 +565,7 @@ describe('Client Pool Return', () => {
 
     describe('Real-world scenarios', () => {
 
-        it('AUTH_KEY_DUPLICATED from tg-aut → buffer deactivated with exact error', async () => {
+        it('AUTH_KEY_DUPLICATED from tg-aut (no pool return) → NOT retired; buffer row inactive with the exact error', async () => {
             const bufferService = makeBufferClientService();
             const usersService = makeUsersService([existingUser]);
             const service = makeService({ bufferClientService: bufferService, usersService });
@@ -574,11 +574,9 @@ describe('Client Pool Return', () => {
                 existingClient, '80001', false, false, 0, 'AUTH_KEY_DUPLICATED',
             );
 
-            expect(usersService.expireAccount).toHaveBeenCalledWith(
-                '80001',
-                'AUTH_KEY_DUPLICATED', undefined, { failedSession: 'old-session' },
-            );
-            expect(bufferService.update).not.toHaveBeenCalled();
+            // Hotfix C (2026-11-30): a key collision is not a dead account; the users rows stay, the row is not pickable.
+            expect(usersService.expireAccount).not.toHaveBeenCalled();
+            expect(bufferService.update).toHaveBeenCalledWith('80001', expect.objectContaining({ status: 'inactive', inUse: false, message: 'AUTH_KEY_DUPLICATED' }));
         });
 
         it('SpamBot ban from tg-aut → buffer deactivated with FLOOD_WAIT reason', async () => {

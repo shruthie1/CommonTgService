@@ -397,6 +397,50 @@ describe('createNewSession', () => {
         await createNewSession(ctx);
         expect(ctx.client.getMessages).toHaveBeenCalledWith('777000', { limit: 1 });
     });
+
+    test('M4: on the caller timeout the new login client is destroyed, not left connected', async () => {
+        jest.useFakeTimers();
+        try {
+            const ctx = makeCtx({ getMe: jest.fn().mockResolvedValue({ phone: '900' }) });
+            mockNewSessionClient.start.mockImplementationOnce(() => new Promise(() => undefined)); // code never arrives
+            const p = createNewSession(ctx, { timeoutMs: 30_000 });
+            const settled = expect(p).rejects.toThrow('timed out after 30 s');
+            await jest.advanceTimersByTimeAsync(30_000);
+            await settled;
+            expect(mockNewSessionClient.destroy).toHaveBeenCalledTimes(1);
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    test('codex b2-r6 P2: a hung teardown after the timeout does not hold the caller past the deadline', async () => {
+        jest.useFakeTimers();
+        try {
+            const ctx = makeCtx({ getMe: jest.fn().mockResolvedValue({ phone: '900' }) });
+            mockNewSessionClient.start.mockImplementationOnce(() => new Promise(() => undefined));
+            mockNewSessionClient.destroy.mockImplementationOnce(() => new Promise(() => undefined)); // teardown hangs
+            const p = createNewSession(ctx, { timeoutMs: 30_000 });
+            const settled = expect(p).rejects.toThrow('timed out after 30 s');
+            await jest.advanceTimersByTimeAsync(30_000 + 10_000);
+            await settled;
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    test('codex b2-r7: login succeeds but its teardown fails: the session is not returned', async () => {
+        const ctx = makeCtx({ getMe: jest.fn().mockResolvedValue({ phone: '900' }) });
+        mockNewSessionClient.start.mockResolvedValueOnce(undefined);
+        mockNewSessionClient.destroy.mockRejectedValueOnce(new Error('destroy failed'));
+        await expect(createNewSession(ctx)).rejects.toThrow('could not be verified closed');
+    });
+
+    test('M4: a failed login destroys the new client too', async () => {
+        const ctx = makeCtx({ getMe: jest.fn().mockResolvedValue({ phone: '900' }) });
+        mockNewSessionClient.start.mockRejectedValueOnce(new Error('PHONE_CODE_INVALID'));
+        await expect(createNewSession(ctx)).rejects.toThrow('PHONE_CODE_INVALID');
+        expect(mockNewSessionClient.destroy).toHaveBeenCalledTimes(1);
+    });
 });
 
 describe('waitForOtp', () => {

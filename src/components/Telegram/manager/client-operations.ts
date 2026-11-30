@@ -16,9 +16,14 @@ export async function createClient(
     ctx: TgContext,
     session: StringSession,
     handler: boolean = true,
-    handlerFn?: (event: NewMessageEvent) => Promise<void>
+    handlerFn?: (event: NewMessageEvent) => Promise<void>,
+    /** Codex b2-r5: called with the raw client before connect(), so a teardown during connect can reach it. */
+    onConstructed?: (client: TelegramClient) => void,
+    /** Codex b2-r6: true once the caller gave up (lease lost) while config was loading: never construct or connect. */
+    shouldAbort?: () => boolean,
 ): Promise<{ client: TelegramClient; apiId: number; apiHash: string }> {
     const { apiId, apiHash, params: tgConfiguration } = await generateTGConfig(ctx.phoneNumber);
+    if (shouldAbort?.()) throw new Error(`[Tg Manager]\n${ctx.phoneNumber}: client creation aborted before connect`);
 
     let client: TelegramClient | null = null;
 
@@ -32,6 +37,8 @@ export async function createClient(
             // client we just created — otherwise the timeout-reap can never see a live/dead
             // socket and never unregisters a timed-out client.
             (client as TelegramClient & { _errorHandler: (error: Error) => Promise<void> })._errorHandler = async (error: Error) => { handleClientError({ ...ctx, client: createdClient }, error); };
+            onConstructed?.(createdClient);
+            if (shouldAbort?.()) throw new Error(`[Tg Manager]\n${ctx.phoneNumber}: client creation aborted before connect`);
             await client.connect();
             ctx.logger.info(ctx.phoneNumber, 'Connected Client Succesfully');
         }, {
@@ -70,9 +77,10 @@ export async function createClient(
     }
 }
 
-export async function destroyClient(ctx: TgContext, session: StringSession): Promise<void> {
+/** True when the socket is verifiably closed (destroy() or the sender fallback succeeded), or there was no client. */
+export async function destroyClient(ctx: TgContext, session: StringSession): Promise<boolean> {
     const client = ctx.client;
-    if (!client) return;
+    if (!client) return true;
 
     // 1. Detach the error handler first so a late RPC error during teardown can't
     //    re-enter handleClientError.
@@ -104,6 +112,7 @@ export async function destroyClient(ctx: TgContext, session: StringSession): Pro
         try {
             if (client._sender && typeof client._sender.disconnect === 'function') {
                 await client._sender.disconnect();
+                destroyed = true;
             }
         } catch (senderError) {
             parseError(senderError, `${ctx.phoneNumber}: Error force-disconnecting sender`);
@@ -111,6 +120,7 @@ export async function destroyClient(ctx: TgContext, session: StringSession): Pro
     }
 
     try { await sleep(2000); } catch { /* best-effort */ }
+    return destroyed;
 }
 
 export function handleClientError(ctx: TgContext, error: Error): NodeJS.Timeout | null {

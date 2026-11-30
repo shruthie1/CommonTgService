@@ -75,6 +75,59 @@ describe('spam-aware setupClient swap', () => {
       expect(released).toBe(true);
     });
 
+    // HIGH-2 hotfix 2026-11-30: a timed-out connect may still land; the lease is kept until it settled.
+    test('connect timeout with a pending connect: lease released only after it settled', async () => {
+      usersService.findByMobileAnyStatus.mockResolvedValue([{ tgId: 't', mobile: '9190001004', session: 'dead', expired: true, twoFA: true }]);
+      let settle!: () => void;
+      const settled = new Promise<void>((r) => { settle = r; });
+      mockProbe.mockResolvedValueOnce({ status: 'unknown', limitedUntil: null, connectFailed: true, error: 'connect timed out', settled });
+      const released = () => leases.updateOne.mock.calls.some(([, u]: any[]) => Array.isArray(u) && u[0].$set.holder === null);
+      const got = await (makeService() as any).findSafeSetupBufferCandidate([cand('9190001004')], 'main-session');
+      expect(got).toBeNull();
+      expect(released()).toBe(false);
+      settle();
+      await settled;
+      await new Promise((r) => setImmediate(r));
+      expect(released()).toBe(true);
+    });
+
+    test('codex b2-r4: late connect settled but its teardown is unverified: lease abandoned, never released', async () => {
+      const { connectionManager } = jest.requireMock('../../Telegram/utils/connection-manager');
+      connectionManager.takeTeardownFailure = jest.fn(() => true);
+      try {
+        usersService.findByMobileAnyStatus.mockResolvedValue([{ tgId: 't', mobile: '9190001006', session: 'dead', expired: true, twoFA: true }]);
+        let settle!: () => void;
+        const settled = new Promise<void>((r) => { settle = r; });
+        mockProbe.mockResolvedValueOnce({ status: 'unknown', limitedUntil: null, connectFailed: true, error: 'connect timed out', settled });
+        const released = () => leases.updateOne.mock.calls.some(([, u]: any[]) => Array.isArray(u) && u[0].$set.holder === null);
+        await (makeService() as any).findSafeSetupBufferCandidate([cand('9190001006')], 'main-session');
+        settle();
+        await settled;
+        await new Promise((r) => setImmediate(r));
+        expect(connectionManager.takeTeardownFailure).toHaveBeenCalledWith('9190001006');
+        expect(released()).toBe(false);
+      } finally {
+        delete connectionManager.takeTeardownFailure;
+      }
+    });
+
+    test('lease lost while a timed-out connect is pending: the connection is torn down at once', async () => {
+      jest.useFakeTimers();
+      try {
+        const { connectionManager } = jest.requireMock('../../Telegram/utils/connection-manager');
+        usersService.findByMobileAnyStatus.mockResolvedValue([{ tgId: 't', mobile: '9190001005', session: 'dead', expired: true, twoFA: true }]);
+        leases.updateOne.mockResolvedValue({ matchedCount: 0 }); // every renewal matches nothing: lease lost
+        const settled = new Promise<void>(() => undefined); // the late connect never settles
+        mockProbe.mockResolvedValueOnce({ status: 'unknown', limitedUntil: null, connectFailed: true, error: 'connect timed out', settled });
+        await (makeService() as any).findSafeSetupBufferCandidate([cand('9190001005')], 'main-session');
+        expect(connectionManager.unregisterClient).not.toHaveBeenCalled();
+        await jest.advanceTimersByTimeAsync(61_000);
+        expect(connectionManager.unregisterClient).toHaveBeenCalledWith('9190001005');
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
     test('pool key held by another holder: not probed, not picked, retry flagged', async () => {
       usersService.findByMobileAnyStatus.mockResolvedValue([{ tgId: 't', mobile: '9190001002', session: 'dead', expired: true, twoFA: true }]);
       leases.findOneAndUpdate.mockResolvedValue(null);

@@ -19,6 +19,8 @@ import { parkedMobileForms, PARKED_GUARD_DEADLINE_MS, PARKED_GUARD_OP_MAX_TIME_M
 
 export const CMS_LEASE_TTL_MS = 2 * 60 * 1000;
 export const CMS_LEASE_RENEW_MS = 60 * 1000;
+/** M2 (review 2026-11-30): no CMS lease is renewed past this. Then it counts as lost (the caller disconnects) and expires by TTL. */
+export const CMS_LEASE_MAX_LIFETIME_MS = 5 * 60 * 1000;
 /**
  * A `live` holder (tg-aut / promote TelegramManager) renewed within this window is busy even when its `until` passed
  * (hotfix 2026-11-30): a stalled renewal does not mean the process dropped the key. CMS never takes it over.
@@ -77,6 +79,11 @@ export interface CmsPoolLease {
     fence: number;
     /** Stop renewing and give the lease back. Never throws; safe to call twice. */
     release(): Promise<void>;
+    /**
+     * Stop renewing WITHOUT giving the lease back: the TTL ends it. For a caller whose disconnect did not finish (destroy
+     * timed out): the key may still be connected, so no other holder may take it at once (L3).
+     */
+    abandon(): void;
     /** True once a renewal could not keep the lease (another holder may take the key): the caller must disconnect. */
     readonly lost: boolean;
     /** Run `fn` once when the lease is lost (at once if it already is). The caller disconnects its pool client there. */
@@ -119,12 +126,13 @@ function masked(mobile: string): string {
 export async function acquireCmsPoolLease(
     db: LeaseDb | null | undefined,
     mobile: string,
-    opts: { ttlMs?: number; renewMs?: number; logger?: Logger; holder?: CmsLeaseHolder } = {},
+    opts: { ttlMs?: number; renewMs?: number; maxLifetimeMs?: number; logger?: Logger; holder?: CmsLeaseHolder } = {},
 ): Promise<CmsLeaseAcquire> {
     const id = parkedMobileForms(mobile)[0];
     if (!id) return { ok: false, reason: 'not_a_phone' };
     const ttlMs = opts.ttlMs ?? CMS_LEASE_TTL_MS;
     const renewMs = opts.renewMs ?? CMS_LEASE_RENEW_MS;
+    const maxLifetimeMs = opts.maxLifetimeMs ?? CMS_LEASE_MAX_LIFETIME_MS;
     const holder = opts.holder ?? CMS_LEASE_HOLDER;
     let coll: LeaseCollection;
     try {
@@ -185,6 +193,7 @@ export async function acquireCmsPoolLease(
     let released = false;
     let lost = false;
     let lastRenewedAt = Date.now();
+    const acquiredLocalAt = lastRenewedAt;
     const lostHandlers: Array<() => unknown> = [];
     // Codex review 2026-11-30: a lease we can no longer prove we hold must stop the caller's connection before another
     // holder can take the key. Lost = a renewal matched nothing, or no renewal succeeded within ttl - renewMs.
@@ -198,6 +207,12 @@ export async function acquireCmsPoolLease(
     };
     const renewTimer = setInterval(() => {
         if (released || lost) return;
+        if (Date.now() - acquiredLocalAt >= maxLifetimeMs) {
+            // M2: never renewed past the cap. Lost: the caller disconnects; the TTL ends the lease.
+            markLost('max_lifetime');
+            clearInterval(renewTimer);
+            return;
+        }
         withDeadline(coll.updateOne(
             { _id: id, 'holder.owner': holder.owner, fence, $expr: { $gt: ['$until', '$$NOW'] } },
             [{ $set: { until: { $add: ['$$NOW', ttlMs] }, renewedAt: '$$NOW' } }, GC_STAGE],
@@ -221,6 +236,12 @@ export async function acquireCmsPoolLease(
             onLost: (fn: () => unknown) => {
                 if (lost) { try { Promise.resolve(fn()).catch(() => undefined); } catch { /* best effort */ } return; }
                 lostHandlers.push(fn);
+            },
+            abandon: () => {
+                if (released) return;
+                released = true;
+                clearInterval(renewTimer);
+                opts.logger?.warn(`cms-lease kind=abandoned mobile=${masked(id)}: not released, expires by TTL`);
             },
             release: async () => {
                 if (released) return;

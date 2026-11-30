@@ -81,6 +81,21 @@ describe('guard rule', () => {
         expect(decidePoolRetire({ reason: 'USER_DEACTIVATED_BAN', poolSession: POOL, evidence: { failedSession: USERS } }).allow).toBe(true);
         expect(sameSessionKey(' x ', 'x')).toBe(true);
     });
+    it('sameSessionKey compares the auth key, not the DC or address string (yal-a0 P2)', () => {
+        const enc = (dc: number, addr: string, key: Buffer) => {
+            const a = Buffer.from(addr);
+            const len = Buffer.alloc(2); len.writeInt16BE(a.length, 0);
+            const port = Buffer.alloc(2); port.writeInt16BE(443, 0);
+            return '1' + Buffer.concat([Buffer.from([dc]), len, a, port, key]).toString('base64');
+        };
+        const k1 = Buffer.alloc(256, 7);
+        const k2 = Buffer.alloc(256, 9);
+        // Same key, different DC and address: one authorization.
+        expect(sameSessionKey(enc(2, '149.154.167.51', k1), enc(4, '149.154.167.91', k1))).toBe(true);
+        expect(sameSessionKey(enc(2, '149.154.167.51', k1), enc(2, '[2001:67c:4e8:f002::a]', k1))).toBe(true);
+        // Different key, same address: two authorizations.
+        expect(sameSessionKey(enc(2, '149.154.167.51', k1), enc(2, '149.154.167.51', k2))).toBe(false);
+    });
     it('evidence falls back to the last default connect', () => {
         jest.spyOn(connectionManager, 'lastSessionUsed').mockReturnValue({ session: USERS, at: Date.now() });
         expect(retireEvidenceFor('919000000001')).toEqual({ failedSession: USERS });
@@ -279,8 +294,25 @@ describe('UsersService.defaultConnectVerdict', () => {
         expect(v).toMatchObject({ allow: false, why: 'in_use' });
     });
 
-    it('the pool key of an idle pre-rotation account: allowed (warmup keeps working)', async () => {
-        await expect(makeSvc({ session: POOL, inUse: false }).defaultConnectVerdict('919000000018', POOL)).resolves.toEqual({ allow: true });
+    it('the pool key of an idle pre-rotation account: allowed WITH the CMS lease (warmup keeps working, key held)', async () => {
+        const svc = makeSvc({ session: POOL, inUse: false });
+        const held = { mobile: '919000000018', fence: 1, lost: false, onLost: jest.fn(), release: jest.fn(), abandon: jest.fn() };
+        const acquire = jest.spyOn(svc as any, 'acquireDefaultConnectLease').mockResolvedValue({ ok: true, lease: held });
+        await expect(svc.defaultConnectVerdict('919000000018', POOL)).resolves.toEqual({ allow: true, lease: held });
+        expect(acquire).toHaveBeenCalledWith('919000000018');
+    });
+
+    it('the pool key, CMS lease not taken (race or store error): refused', async () => {
+        const svc = makeSvc({ session: POOL, inUse: false });
+        jest.spyOn(svc as any, 'acquireDefaultConnectLease').mockResolvedValue({ ok: false, reason: 'held', detail: 'holder=cms/cms' });
+        await expect(svc.defaultConnectVerdict('919000000018', POOL)).resolves.toEqual({ allow: false, why: 'cms_lease_held holder=cms/cms' });
+    });
+
+    it('a distinct backup never takes a lease', async () => {
+        const svc = makeSvc({ session: POOL });
+        const acquire = jest.spyOn(svc as any, 'acquireDefaultConnectLease');
+        await svc.defaultConnectVerdict('919000000015', USERS);
+        expect(acquire).not.toHaveBeenCalled();
     });
 
     it('a pool store read error throws (the caller refuses)', async () => {

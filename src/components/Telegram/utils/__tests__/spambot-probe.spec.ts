@@ -162,6 +162,22 @@ describe('probeSpamBot', () => {
     expect(mockUnregister).toHaveBeenCalledWith('9107'); // never left connected for idle cleanup
   });
 
+  // HIGH-2 hotfix 2026-11-30: the caller holds the CMS lease and must keep it until the late connect settled.
+  test('connect timeout -> `settled` resolves only after the late connect landed and was disconnected', async () => {
+    let resolveConnect!: (v: any) => void;
+    mockGetClient.mockReturnValue(new Promise((r) => { resolveConnect = r; }));
+    const r = await probeSpamBot('9115', { ...fast, totalTimeoutMs: 20 });
+    expect(r.settled).toBeInstanceOf(Promise);
+    let done = false;
+    r.settled!.then(() => { done = true; });
+    await new Promise((res) => setTimeout(res, 5));
+    expect(done).toBe(false);
+    resolveConnect({ client: tgWith([[]]) });
+    await r.settled;
+    expect(mockUnregister).toHaveBeenCalledWith('9115');
+    expect(done).toBe(true);
+  });
+
   test('a timed-out connect that later fails needs no disconnect', async () => {
     let rejectConnect!: (e: any) => void;
     mockGetClient.mockReturnValue(new Promise((_, rej) => { rejectConnect = rej; }));

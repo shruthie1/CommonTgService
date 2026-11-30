@@ -139,7 +139,7 @@ describe('destroyClient', () => {
     afterEach(() => jest.clearAllMocks());
 
     test('returns early when no client', async () => {
-        await expect(destroyClient(makeCtx(null), new StringSession(''))).resolves.toBeUndefined();
+        await expect(destroyClient(makeCtx(null), new StringSession(''))).resolves.toBe(true);
     });
 
     test('destroys client and performs cleanup', async () => {
@@ -174,7 +174,8 @@ describe('destroyClient', () => {
             destroy: jest.fn().mockRejectedValue(new Error('destroy fail')),
             _sender: { disconnect: jest.fn().mockRejectedValue(new Error('sender fail')) },
         };
-        await expect(destroyClient(makeCtx(client), new StringSession(''))).resolves.toBeUndefined();
+        // Codex b2-r3: both teardowns failed, so the socket is not verifiably closed.
+        await expect(destroyClient(makeCtx(client), new StringSession(''))).resolves.toBe(false);
     });
 });
 
@@ -258,5 +259,116 @@ describe('handleIncomingEvent', () => {
         const event = { isPrivate: true, message: { chatId: { toString: () => '999' }, text: 'hi', date: 1 } };
         await handleIncomingEvent(makeCtx(), event as any);
         expect(fetchWithTimeout).not.toHaveBeenCalled();
+    });
+});
+
+// Codex b2-r5 P1: a destroy while connect() is in flight must close the raw client, through the real wrapper.
+describe('TelegramManager.destroy during createClient', () => {
+    test('the in-flight raw client is destroyed and lastDestroyOk is true', async () => {
+        // eslint-disable-next-line @typescript-eslint/no-var-requires
+        const mod = require('../TelegramManager');
+        const TM = mod.default ?? mod.TelegramManager ?? mod;
+        const { TelegramClient } = jest.requireMock('telegram');
+        let finishConnect!: () => void;
+        (TelegramClient as jest.Mock).mockImplementationOnce(() => {
+            lastClient = {
+                connected: false,
+                setLogLevel: jest.fn(),
+                connect: jest.fn(() => new Promise<void>((r) => { finishConnect = r; })),
+                addEventHandler: jest.fn(),
+                destroy: jest.fn().mockResolvedValue(undefined),
+                _eventBuilders: [],
+                _sender: { disconnect: jest.fn().mockResolvedValue(undefined) },
+            };
+            return lastClient;
+        });
+        const mgr = new TM('', '900');
+        const building = mgr.createClient(false).catch((e: unknown) => e);
+        await new Promise((r) => setImmediate(r));
+        expect(mgr.client).toBeNull(); // still connecting
+        const raw = lastClient;
+        await mgr.destroy();
+        expect(raw.destroy).toHaveBeenCalled();
+        expect(mgr.lastDestroyOk).toBe(true);
+        finishConnect();
+        await building;
+    });
+});
+
+// Codex b2-r6 P1s, through the real TelegramManager wrapper.
+describe('TelegramManager teardown around a failed or cancelled build', () => {
+    const load = () => { const mod = require('../TelegramManager'); return mod.default ?? mod.TelegramManager ?? mod; };
+
+    test('build fails and its own cleanup fails: a later destroy() still tries that client and reports false', async () => {
+        const TM = load();
+        const { TelegramClient } = jest.requireMock('telegram');
+        (TelegramClient as jest.Mock).mockImplementationOnce(() => {
+            lastClient = {
+                connected: false,
+                setLogLevel: jest.fn(),
+                connect: jest.fn().mockRejectedValue(new Error('connect failed')),
+                addEventHandler: jest.fn(),
+                destroy: jest.fn().mockRejectedValue(new Error('destroy failed')),
+                _eventBuilders: [],
+                _sender: { disconnect: jest.fn().mockRejectedValue(new Error('sender failed')) },
+            };
+            return lastClient;
+        });
+        const mgr = new TM('', '900');
+        await expect(mgr.createClient(false)).rejects.toThrow('connect failed');
+        const raw = lastClient;
+        const callsBefore = raw.destroy.mock.calls.length;
+        await mgr.destroy();
+        expect(raw.destroy.mock.calls.length).toBeGreaterThan(callsBefore);
+        expect(mgr.lastDestroyOk).toBe(false);
+    });
+
+    test('destroy() while config is still loading: no client is constructed or connected', async () => {
+        const TM = load();
+        const { generateTGConfig } = jest.requireMock('../../utils/generateTGConfig');
+        const { TelegramClient } = jest.requireMock('telegram');
+        let finishConfig!: (v: unknown) => void;
+        (generateTGConfig as jest.Mock).mockImplementationOnce(() => new Promise((r) => { finishConfig = r; }));
+        (TelegramClient as jest.Mock).mockClear();
+        const mgr = new TM('', '900');
+        const building = mgr.createClient(false);
+        const settled = expect(building).rejects.toThrow('aborted before connect');
+        await new Promise((r) => setImmediate(r));
+        await mgr.destroy(); // lease lost during the config phase
+        finishConfig({ apiId: 1, apiHash: 'h', params: {} });
+        await settled;
+        expect(TelegramClient).not.toHaveBeenCalled();
+    });
+});
+
+describe('TelegramManager repeated destroy after a failed teardown (codex b2-r7)', () => {
+    test('the failed client stays referenced: a second destroy retries it and still reports false', async () => {
+        const mod = require('../TelegramManager'); const TM = mod.default ?? mod.TelegramManager ?? mod;
+        const { TelegramClient } = jest.requireMock('telegram');
+        let finishConnect!: () => void;
+        (TelegramClient as jest.Mock).mockImplementationOnce(() => {
+            lastClient = {
+                connected: false,
+                setLogLevel: jest.fn(),
+                connect: jest.fn(() => new Promise<void>((r) => { finishConnect = r; })),
+                addEventHandler: jest.fn(),
+                destroy: jest.fn().mockRejectedValue(new Error('destroy failed')),
+                _eventBuilders: [],
+                _sender: { disconnect: jest.fn().mockRejectedValue(new Error('sender failed')) },
+            };
+            return lastClient;
+        });
+        const mgr = new TM('', '900');
+        const building = mgr.createClient(false).catch((e: unknown) => e);
+        await new Promise((r) => setImmediate(r));
+        const raw = lastClient;
+        await mgr.destroy(); // lease lost mid-connect
+        expect(mgr.lastDestroyOk).toBe(false);
+        const n = raw.destroy.mock.calls.length;
+        await mgr.destroy(); // the connection manager's own teardown after the build
+        expect(raw.destroy.mock.calls.length).toBeGreaterThan(n);
+        expect(mgr.lastDestroyOk).toBe(false);
+        finishConnect();
+        await building;
     });
 });
