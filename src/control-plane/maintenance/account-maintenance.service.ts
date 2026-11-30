@@ -281,7 +281,9 @@ export class AccountMaintenanceService {
           'auth_key_unregistered',
         ])
       ) {
-        await this.usersService.delete(user.tgId);
+        // The error text goes with the delete: a session-scoped one (AUTH_KEY_UNREGISTERED, SESSION_REVOKED)
+        // expires only the users doc whose session failed, never a pool doc on another key (retire guard).
+        await this.usersService.delete(user.tgId, `User deleted: ${details.message.substring(0, 160)}`);
       } else {
         await this.recordMaintenanceFailure(user);
       }

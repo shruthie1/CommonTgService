@@ -8,7 +8,7 @@ import { ActiveChannelsService } from '../active-channels/active-channels.servic
 import { ClientService } from '../clients/client.service';
 import { ChannelsService } from '../channels/channels.service';
 import { parseError } from '../../utils/parseError';
-import { connectionManager } from '../Telegram/utils/connection-manager';
+import { CLIENT_BUSY_OTHER_SESSION, connectionManager } from '../Telegram/utils/connection-manager';
 import { SessionService } from '../session-manager';
 import { Logger } from '../../utils/logger';
 import { ActiveChannel } from '../active-channels';
@@ -63,6 +63,8 @@ import { maskMobile } from '../monitor/monitor-util';
 import { accountRoleEventsCollectionOf, classifyRoleEventReason, recordAccountRoleEventSoon, type AccountRoleEventInput } from '../clients/account-role-events';
 import { accountFacetReadCollectionOf, type AccountHealthView } from './account-facet-read';
 import { ACCOUNT_HEALTH_COLLECTION } from './account-health';
+import { checkPoolSessionInUse } from './pool-session-in-use';
+import { decidePoolRetire, isSessionScopedReason, retireEvidenceFor, retireGuardLine, type RetireEvidence } from './session-retire-guard';
 import {
     CHANNEL_SUPPLY,
     claimRejoins,
@@ -985,11 +987,18 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
         return this.updateStatus(mobile, 'active', message);
     }
 
-    /** Idempotent: no record, or already inactive -> no write and no duplicate notice (expireAccount cascade). */
-    async markAsInactive(mobile: string, reason: string, roleEvent?: { opId?: string | null }): Promise<TDoc | null> {
+    /**
+     * Idempotent: no record, or already inactive -> no write and no duplicate notice (expireAccount cascade).
+     * Retire guard (session-retire-guard.ts): a session-scoped reason retires this doc only when the failed
+     * session is this doc's own session. Refused -> no write, the doc is returned unchanged.
+     */
+    async markAsInactive(mobile: string, reason: string, roleEvent?: { opId?: string | null }, evidence?: RetireEvidence): Promise<TDoc | null> {
         try {
             const existing = await this.findOne(mobile, false);
             if (!existing || existing.status === 'inactive') {
+                return existing;
+            }
+            if (!this.retireAllowed('markAsInactive', mobile, reason, existing, evidence)) {
                 return existing;
             }
             this.logger.log(`Marking ${this.clientType} client ${maskMobile(mobile)} as inactive: ${reason}`);
@@ -2019,11 +2028,52 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
         return `[${tag}] ${text}`;
     }
 
+    /**
+     * The retire guard for this pool doc. Logs a greppable `retire-guard` line when it refuses. Evidence: the
+     * caller's, else the session the connection manager last used for this mobile (usersService.retireEvidence).
+     */
+    protected retireAllowed(
+        path: string,
+        mobile: string,
+        reason: string,
+        poolDoc: { session?: string | null } | null | undefined,
+        evidence?: RetireEvidence,
+    ): boolean {
+        const ev = retireEvidenceFor(mobile, evidence);
+        const decision = decidePoolRetire({ reason, poolSession: poolDoc?.session, evidence: ev });
+        if (!decision.allow) {
+            this.logger.warn(retireGuardLine(path, maskMobile(mobile), this.clientType, decision));
+        }
+        return decision.allow;
+    }
+
+    /**
+     * Retire guard applies first (session-retire-guard.ts): a session-scoped failure on a session other than
+     * this doc's own session expires only that users doc and returns false (not deactivated).
+     */
     protected async deactivateClient(
         mobile: string,
         reason: string,
-        options: { permanent?: boolean } = {},
+        options: { permanent?: boolean; evidence?: RetireEvidence } = {},
     ): Promise<boolean> {
+        if (isSessionScopedReason(reason) && !options.evidence?.operator) {
+            const poolDoc = await this.findOne(mobile, false).catch(() => undefined);
+            if (poolDoc === undefined) {
+                // Unreadable pool doc: we cannot prove which session failed. Fail closed.
+                this.logger.warn(`retire-guard kind=refused why=pool_doc_unreadable pool=${this.clientType} path=deactivateClient mobile=${maskMobile(mobile)}`);
+                return false;
+            }
+            if (!this.retireAllowed('deactivateClient', mobile, reason, poolDoc, options.evidence)) {
+                // The failed (users) session is dead: expire that users doc only. The guard inside
+                // expireAccount refuses the pool cascade for the same reason.
+                try {
+                    await this.usersService.expireAccount(mobile, reason, undefined, options.evidence);
+                } catch (error) {
+                    this.logger.error(`retire-guard: users expire failed for ${maskMobile(mobile)}: ${error instanceof Error ? error.message : String(error)}`);
+                }
+                return false;
+            }
+        }
         const taggedReason = this.classifyInactivationReason(reason, options.permanent);
         try {
             await this.updateStatus(mobile, 'inactive', taggedReason, { permanent: options.permanent === true });
@@ -2390,13 +2440,31 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
         }
 
         let telegramClient: TelegramManager | null = null;
+        // The health check tests the POOL session: the key the live process runs on and the only one whose
+        // death retires this doc (retire guard). The users session is a CMS backup; testing it said nothing
+        // about the pool (2026-11-30: 55 live accounts retired that way). No pool session: users session, as before.
+        let poolSession: string | undefined;
+        let skipUnregister = false;
         try {
             // Stamp every attempt (success or failure) so a never-checked account whose check keeps
             // failing does not stay at the head of the updateInfo selection forever.
             await this.update(mobile, { lastHealthCheckAttemptAt: new Date() });
+            const poolDoc = await this.findOne(mobile, false);
+            poolSession = typeof poolDoc?.session === 'string' && poolDoc.session.trim() ? poolDoc.session.trim() : undefined;
+            if (poolSession) {
+                // Never open a second connection on a key a live process holds (AUTH_KEY_DUPLICATED). Busy or
+                // unreadable: skip, no connect. A held live lease is itself the passive liveness signal.
+                const use = await checkPoolSessionInUse((this.model as unknown as { db?: ParkedGuardDb })?.db, mobile, poolDoc);
+                if (use.busy) {
+                    skipUnregister = true;
+                    this.logger.log(`health-check kind=skip reason=${use.reason}${use.detail ? ` detail=${use.detail}` : ''} pool=${this.clientType} mobile=${maskMobile(mobile)}`);
+                    return { passed: true, performed: false };
+                }
+            }
             telegramClient = await connectionManager.getClient(mobile, {
                 autoDisconnect: false,
                 handler: false,
+                ...(poolSession ? { session: poolSession } : {}),
             });
 
             // Organic activity instead of SetPrivacy
@@ -2412,16 +2480,23 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
             await sleep(5000);
             return { passed: true, performed: true };
         } catch (error) {
+            if (error instanceof Error && error.message.startsWith(CLIENT_BUSY_OTHER_SESSION)) {
+                // Another CMS flow holds a client on this mobile: not ours to tear down, not a verdict.
+                skipUnregister = true;
+                this.logger.log(`health-check kind=skip reason=client_busy pool=${this.clientType} mobile=${maskMobile(mobile)}`);
+                return { passed: true, performed: false };
+            }
             const errorDetails = this.handleError(error, 'Health check failed', mobile);
             this.logger.warn(`Health check failed for ${maskMobile(mobile)}: ${errorDetails.message}`);
             if (isPermanentError(errorDetails)) {
                 const reason = await this.buildPermanentAccountReason(`Health check failed: ${errorDetails.message}`, telegramClient);
-                await this.deactivateClient(mobile, reason, { permanent: true });
+                // Evidence: the session this check connected with. Pool session -> the guard allows the retire.
+                await this.deactivateClient(mobile, reason, { permanent: true, ...(poolSession ? { evidence: { failedSession: poolSession } } : {}) });
             }
             await sleep(5000);
             return { passed: false, performed: true };
         } finally {
-            await connectionManager.unregisterClient(mobile);
+            if (!skipUnregister) await connectionManager.unregisterClient(mobile);
         }
     }
 
@@ -4485,7 +4560,12 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
      * failed = fail closed) → the caller skips the mobile this run. MIRROR: clients/parked-session-guard.ts.
      */
     protected async parkedSessionVerdict(mobile: string): Promise<ParkedSessionVerdict> {
-        return checkParkedSession((this.model as unknown as { db?: ParkedGuardDb })?.db, mobile);
+        // Retire-guard batch (2026-11-30): a LIVE lease (tg-aut / promote running on the pool key) is busy too,
+        // not only a parked one. checkPoolSessionInUse runs the parked guard after the lease read.
+        const use = await checkPoolSessionInUse((this.model as unknown as { db?: ParkedGuardDb })?.db, mobile, null);
+        if (!use.busy) return { busy: false };
+        if (use.reason === 'parked') return use.parked;
+        return { busy: true, reason: use.reason === 'live_lease' ? 'parked_lease' : 'read_error', detail: `${use.reason}${use.detail ? ` ${use.detail}` : ''}` };
     }
 
     /**
@@ -4733,14 +4813,14 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
                     results.skipped++;
                 } else {
                     this.logger.warn(`[HealSessions] ${maskMobile(mobile)}: session creation failed — ${createResult.error}`);
-                    const deactivated = await this.deactivateClient(mobile, `Session heal: creation failed — ${createResult.error}`, { permanent: true });
+                    const deactivated = await this.deactivateClient(mobile, `Session heal: creation failed — ${createResult.error}`, { permanent: true, evidence: { failedSession: session } });
                     if (deactivated) results.deactivated++;
                     else results.errors.push({ mobile, error: createResult.error || 'creation failed', action: 'deactivation failed' });
                 }
             } catch (error) {
                 const errMsg = parseError(error, `healSessionCreate:${mobile}`).message;
                 this.logger.error(`[HealSessions] ${maskMobile(mobile)}: session creation threw — ${errMsg}`);
-                const deactivated = await this.deactivateClient(mobile, `Session heal: creation error — ${errMsg}`, { permanent: true });
+                const deactivated = await this.deactivateClient(mobile, `Session heal: creation error — ${errMsg}`, { permanent: true, evidence: { failedSession: session } });
                 if (deactivated) results.deactivated++;
                 results.errors.push({ mobile, error: errMsg, action: deactivated ? 'deactivated (creation error)' : 'deactivation failed (creation error)' });
             }

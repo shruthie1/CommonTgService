@@ -296,7 +296,7 @@ describe('PromoteClientController', () => {
   it('markAsInactive → delegates', async () => {
     stub.markAsInactive.mockResolvedValue({});
     await controller.markAsInactive('111', { reason: 'r' } as any);
-    expect(stub.markAsInactive).toHaveBeenCalledWith('111', 'r');
+    expect(stub.markAsInactive).toHaveBeenCalledWith('111', 'r', undefined, { operator: true });
   });
 
   it('markAsUsed → delegates (and default body)', async () => {

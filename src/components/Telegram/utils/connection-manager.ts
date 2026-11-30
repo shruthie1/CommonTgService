@@ -23,6 +23,16 @@ interface ClientInfo {
     state: 'connecting' | 'connected' | 'disconnected' | 'error';
     connectionAttempts: number;
     lastError?: string;
+    /** Session string this client was built with (users session, or the caller's explicit session). */
+    session?: string;
+    /** Set when the caller asked for a specific session (e.g. the pool session). Default callers never reuse it. */
+    explicitSession?: boolean;
+}
+
+/** The session the last default (users-session) connect for a mobile used. Evidence for the retire guard. */
+export interface SessionUse {
+    session: string;
+    at: number;
 }
 
 interface GetClientOptions {
@@ -30,7 +40,15 @@ interface GetClientOptions {
     handler?: boolean;
     timeout?: number;
     forceReconnect?: boolean;
+    /**
+     * Connect with THIS session instead of users[0].session (health check: the pool session). Never shared
+     * with default callers: they get CLIENT_BUSY_OTHER_SESSION while it is registered.
+     */
+    session?: string;
 }
+
+/** Thrown when a mobile already has a client on a different session. Not permanent: callers retry later. */
+export const CLIENT_BUSY_OTHER_SESSION = 'CLIENT_BUSY_OTHER_SESSION';
 
 class ConnectionManager {
     private static instance: ConnectionManager | null = null;
@@ -40,6 +58,11 @@ class ConnectionManager {
     // racing for the same mobile both run createNewClient and the second overwrites
     // the first in `clients` — leaking the first manager's live MTProto connection.
     private inFlight = new Map<string, Promise<TelegramManager>>();
+    /** Which kind of build is in flight per mobile (explicit session or default), so joins never cross sessions. */
+    private inFlightExplicit = new Map<string, string | undefined>();
+    /** Last default connect per mobile (users session). Read by the retire guard as failure evidence. */
+    private lastSessionUse = new Map<string, SessionUse>();
+    private readonly SESSION_USE_TTL_MS = 30 * 60 * 1000;
     private logger = new TelegramLogger('ConnectionManager');
     private cleanupTimer: NodeJS.Timeout | null = null;
     private usersService: UsersService | null = null;
@@ -83,6 +106,18 @@ class ConnectionManager {
         }
 
         const { autoDisconnect = true, handler = true, forceReconnect = false } = options;
+        const explicitSession = options.session?.trim() || undefined;
+
+        // One mobile, one session at a time: a client (or build) on another session is never reused, joined
+        // or replaced. Replacing would leak its MTProto connection; reusing would run a default caller on the
+        // pool key a live process holds.
+        const current = this.clients.get(mobile);
+        const pendingExplicit = this.inFlight.has(mobile) ? this.inFlightExplicit.get(mobile) : null;
+        const clash = (current && !this.sameKind(current, explicitSession))
+            || (pendingExplicit !== null && pendingExplicit !== explicitSession);
+        if (clash) {
+            throw new Error(`${CLIENT_BUSY_OTHER_SESSION}: ${mobile} has a client on another session`);
+        }
 
         // Fast path: reuse a healthy client without taking the in-flight lock.
         const existing = this.clients.get(mobile);
@@ -120,7 +155,7 @@ class ConnectionManager {
                     await sleep(3000);
                 }
 
-                return await this.createNewClient(mobile, { autoDisconnect, handler });
+                return await this.createNewClient(mobile, { autoDisconnect, handler, session: explicitSession });
             } catch (error) {
                 this.logger.error(mobile, 'getClient error', error);
                 throw error;
@@ -128,31 +163,62 @@ class ConnectionManager {
         })();
 
         this.inFlight.set(mobile, buildPromise);
+        this.inFlightExplicit.set(mobile, explicitSession);
         try {
             return await buildPromise;
         } finally {
             // Only clear if it's still ours (a later forceReconnect may have replaced it).
             if (this.inFlight.get(mobile) === buildPromise) {
                 this.inFlight.delete(mobile);
+                this.inFlightExplicit.delete(mobile);
             }
         }
     }
 
-    private async createNewClient(mobile: string, options: { autoDisconnect: boolean; handler: boolean }): Promise<TelegramManager> {
+    private sameKind(info: ClientInfo, explicitSession: string | undefined): boolean {
+        if (!explicitSession) return info.explicitSession !== true;
+        return info.explicitSession === true && info.session === explicitSession;
+    }
+
+    /**
+     * The session the last default connect for `mobile` used (within 30 min), or null. The retire guard reads
+     * it when a caller did not pass the failed session: the failure then came from this session.
+     */
+    public lastSessionUsed(mobile: string): SessionUse | null {
+        const use = this.lastSessionUse.get(mobile);
+        if (!use) return null;
+        if (Date.now() - use.at > this.SESSION_USE_TTL_MS) {
+            this.lastSessionUse.delete(mobile);
+            return null;
+        }
+        return use;
+    }
+
+    private async createNewClient(mobile: string, options: { autoDisconnect: boolean; handler: boolean; session?: string }): Promise<TelegramManager> {
         if (!this.usersService) {
             throw new InternalServerErrorException('UsersService not initialized');
         }
 
-        this.logger.info(mobile, 'Creating new client', options);
+        this.logger.info(mobile, 'Creating new client', { autoDisconnect: options.autoDisconnect, handler: options.handler, explicitSession: !!options.session });
 
-        // Get user data
-        const users = await this.usersService.search({ mobile });
-        const user = users[0] as User;
-        if (!user) {
-            throw new NotFoundException(`[Connection Manager]\nUser not found : ${mobile}`);
+        let session: string;
+        let sessionMobile: string;
+        if (options.session) {
+            // Explicit session (pool session): no users lookup, no users-session fallback.
+            session = options.session;
+            sessionMobile = mobile;
+        } else {
+            const users = await this.usersService.search({ mobile });
+            const user = users[0] as User;
+            if (!user) {
+                throw new NotFoundException(`[Connection Manager]\nUser not found : ${mobile}`);
+            }
+            session = user.session;
+            sessionMobile = user.mobile;
+            this.lastSessionUse.set(mobile, { session, at: Date.now() });
         }
 
-        const telegramManager = new TelegramManager(user.session, user.mobile);
+        const telegramManager = new TelegramManager(session, sessionMobile);
 
         // Initialize client info
         const clientInfo: ClientInfo = {
@@ -160,7 +226,9 @@ class ConnectionManager {
             lastUsed: Date.now(),
             autoDisconnect: options.autoDisconnect,
             state: 'connecting',
-            connectionAttempts: 1
+            connectionAttempts: 1,
+            session,
+            explicitSession: !!options.session,
         };
 
         this.clients.set(mobile, clientInfo);
@@ -188,7 +256,7 @@ class ConnectionManager {
             return telegramManager;
         } catch (error) {
             this.logger.error(mobile, 'Client creation failed', error);
-            await this.handleConnectionError(mobile, clientInfo, error as Error);
+            await this.handleConnectionError(mobile, clientInfo, error as Error, session);
             await this.unregisterClient(mobile);
             throw error;
         }
@@ -223,7 +291,7 @@ class ConnectionManager {
         return isConnected && isNotStale && hasNoErrors;
     }
 
-    private async handleConnectionError(mobile: string, clientInfo: ClientInfo, error: Error): Promise<void> {
+    private async handleConnectionError(mobile: string, clientInfo: ClientInfo, error: Error, failedSession: string): Promise<void> {
         clientInfo.lastError = error.message;
         clientInfo.state = 'error';
         this.clients.set(mobile, clientInfo);
@@ -237,10 +305,13 @@ class ConnectionManager {
                 // expireAccount is the single source of truth: it marks the user
                 // doc expired AND cascades to deactivate any matching buffer /
                 // promote pool records, so a permanently-lost account can't be
-                // left active in the pools.
+                // left active in the pools. The failed session goes with it: a dead
+                // users session must not retire a pool doc that runs on another key.
                 await this.usersService!.expireAccount(
                     mobile,
                     `Permanent connection error: ${errorDetails.message?.substring(0, 120) || 'unknown'}`,
+                    undefined,
+                    { failedSession },
                 );
                 markedAsExpired = true;
             } catch (updateError) {
@@ -358,6 +429,9 @@ class ConnectionManager {
 
         const now = Date.now();
         const toRemove: string[] = [];
+        for (const [mobile, use] of this.lastSessionUse.entries()) {
+            if (now - use.at > this.SESSION_USE_TTL_MS) this.lastSessionUse.delete(mobile);
+        }
 
         // this.logger.info('ConnectionManager', `Starting cleanup - ${this.clients.size} clients`);
 

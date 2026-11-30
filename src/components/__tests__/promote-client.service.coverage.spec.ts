@@ -158,6 +158,9 @@ describe('PromoteClientService coverage', () => {
             jest.spyOn(organicModule, 'performOrganicActivity').mockResolvedValue(undefined as any);
             jest.spyOn(connectionManager, 'getClient').mockResolvedValue({ client: {} } as any);
             jest.spyOn(connectionManager, 'unregisterClient').mockResolvedValue();
+            // Retire guard: the failed session (users session, from the connection manager) is the pool session.
+            const sharedKey = (await service.findOne('15551200002'))!.session;
+            jest.spyOn(connectionManager, 'lastSessionUsed').mockReturnValue({ session: sharedKey, at: Date.now() });
             telegramService.updateUsername.mockRejectedValue(new Error('SESSION_REVOKED'));
             isPermanentError.mockReturnValue(true);
 
@@ -452,6 +455,9 @@ describe('PromoteClientService coverage', () => {
             await PromoteClientModel.collection.updateMany({ mobile: { $in: ['15551500003'] } }, { $set: { warmupPhase: WarmupPhase.GROWING } }); // only growing+ joins (2026-11-21)
             jest.spyOn(connectionManager, 'getClient').mockRejectedValue(new Error('AUTH_KEY_DUPLICATED'));
             jest.spyOn(connectionManager, 'unregisterClient').mockResolvedValue();
+            // Retire guard: the failed session (users session, from the connection manager) is the pool session.
+            const sharedKey = (await service.findOne('15551500003'))!.session;
+            jest.spyOn(connectionManager, 'lastSessionUsed').mockReturnValue({ session: sharedKey, at: Date.now() });
             isPermanentError.mockReturnValue(true);
             await service.refillJoinQueue('test-client-1');
             // Real deactivateClient ran on the permanent error — assert persisted inactive state.
@@ -537,6 +543,9 @@ describe('PromoteClientService coverage', () => {
             jest.spyOn(service as any, 'createTimeout').mockImplementation(() => 1 as any);
             jest.spyOn(connectionManager, 'getClient').mockRejectedValue(new Error('SESSION_REVOKED'));
             jest.spyOn(connectionManager, 'unregisterClient').mockResolvedValue();
+            // Retire guard: the failed session (users session, from the connection manager) is the pool session.
+            const sharedKey = (await service.findOne('15551600003'))!.session;
+            jest.spyOn(connectionManager, 'lastSessionUsed').mockReturnValue({ session: sharedKey, at: Date.now() });
             isPermanentError.mockReturnValue(true);
             await service.joinchannelForPromoteClients(true);
             // Real deactivateClient ran during the sweep — assert persisted inactive state.

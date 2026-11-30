@@ -226,7 +226,7 @@ describe('AccountMaintenanceService lifecycle ownership', () => {
 
       await (service as any).updateUser({ mobile: '10000000009', tgId: '99' });
 
-      expect(usersService.delete).toHaveBeenCalledWith('99');
+      expect(usersService.delete).toHaveBeenCalledWith('99', expect.stringContaining('SESSION_REVOKED'));
     });
   });
 });

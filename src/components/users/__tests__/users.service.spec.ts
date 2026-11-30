@@ -191,14 +191,14 @@ describe('UsersService (real Mongo)', () => {
             const docs = await model.find({ mobile });
             expect(docs.length).toBe(2);
             expect(docs.every((d: any) => d.expired === true)).toBe(true);
-            expect(bufferClientService.markAsInactive).toHaveBeenCalledWith(mobile, 'lost');
-            expect(promoteClientService.markAsInactive).toHaveBeenCalledWith(mobile, 'lost');
+            expect(bufferClientService.markAsInactive).toHaveBeenCalledWith(mobile, 'lost', undefined, undefined);
+            expect(promoteClientService.markAsInactive).toHaveBeenCalledWith(mobile, 'lost', undefined, undefined);
         });
 
         test('a cutover opId is passed through to both pool cascades; without one the call is unchanged', async () => {
             await service.expireAccount('919999000009', 'USER_DEACTIVATED', { opId: 'shruthi1:1762509600000' });
-            expect(bufferClientService.markAsInactive).toHaveBeenCalledWith('919999000009', 'USER_DEACTIVATED', { opId: 'shruthi1:1762509600000' });
-            expect(promoteClientService.markAsInactive).toHaveBeenCalledWith('919999000009', 'USER_DEACTIVATED', { opId: 'shruthi1:1762509600000' });
+            expect(bufferClientService.markAsInactive).toHaveBeenCalledWith('919999000009', 'USER_DEACTIVATED', { opId: 'shruthi1:1762509600000' }, undefined);
+            expect(promoteClientService.markAsInactive).toHaveBeenCalledWith('919999000009', 'USER_DEACTIVATED', { opId: 'shruthi1:1762509600000' }, undefined);
         });
 
         test('updateMany throw is swallowed (does not throw)', async () => {

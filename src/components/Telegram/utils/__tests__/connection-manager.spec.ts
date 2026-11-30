@@ -134,7 +134,8 @@ describe('ConnectionManager', () => {
             return inst;
         });
         await expect(connectionManager.getClient('904')).rejects.toThrow('USER_DEACTIVATED');
-        expect(usersService.expireAccount).toHaveBeenCalledWith('904', expect.stringContaining('Permanent connection error'));
+        // The failed session goes with the expiry (retire guard evidence).
+        expect(usersService.expireAccount).toHaveBeenCalledWith('904', expect.stringContaining('Permanent connection error'), undefined, { failedSession: expect.any(String) });
         expect(mockSendByCategory).toHaveBeenCalled();
     });
 

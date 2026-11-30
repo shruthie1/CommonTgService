@@ -243,7 +243,7 @@ export class BufferClientController {
   @ApiBody({ type: DeactivationRequestDto })
   @ApiOkResponse({ type: BufferClient })
   async markAsInactive(@Param('mobile') mobile: string, @Body() body: DeactivationRequestDto): Promise<BufferClient> {
-    return this.clientService.markAsInactive(mobile, body.reason);
+    return this.clientService.markAsInactive(mobile, body.reason, undefined, { operator: true });
   }
 
   @Patch('mark-used/:mobile')

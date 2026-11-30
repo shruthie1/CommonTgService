@@ -8,7 +8,7 @@ import {
   forwardRef,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
-import { Model, QueryFilter } from 'mongoose';
+import { Model, QueryFilter, Types } from 'mongoose';
 import { User, UserDocument } from './schemas/user.schema';
 import { SearchUserDto } from './dto/search-user.dto';
 import { ClientService } from '../clients/client.service';
@@ -28,6 +28,7 @@ import { BufferClientService } from '../buffer-clients/buffer-client.service';
 import { PromoteClientService } from '../promote-clients/promote-client.service';
 import { escapeTelegramHtml } from '../../utils/rich-message';
 import { maskMobile } from '../monitor/monitor-util';
+import { isSessionScopedReason, RetireEvidence, retireEvidenceFor, sameSessionKey } from '../shared/session-retire-guard';
 
 /**
  * Recency order for the several `users` docs one mobile can have (a number re-registers after
@@ -95,29 +96,46 @@ export class UsersService {
     mobile: string,
     reason: string = 'Account permanently lost (session revoked / banned / deactivated)',
     roleEvent?: { opId?: string | null },
+    evidence?: RetireEvidence,
   ): Promise<void> {
     const canonicalMobile = this.canonicalMobile(mobile);
-    // accountRoleEvents: a cutover's old-main retirement passes its opId through to the pool `retired` events.
-    // Other callers pass nothing and the cascade call is unchanged (two arguments).
-    const cascadeArgs: [string, string, { opId: string }?] = roleEvent?.opId
-      ? [canonicalMobile, reason, { opId: roleEvent.opId }]
-      : [canonicalMobile, reason];
+    // Retire guard (session-retire-guard.ts): which session failed. Callers that know pass it; otherwise the
+    // session the connection manager last used for this mobile (the users session) is the one that failed.
+    const ev = this.retireEvidence(canonicalMobile, evidence);
+    const sessionScoped = !ev?.operator && isSessionScopedReason(reason);
 
-    // 1. Mark ALL user docs for this mobile expired. The users collection stores
-    //    one doc per session (not per person), so a mobile can have multiple
-    //    active session docs. When the account is permanently lost, every session
-    //    for that number is dead — updateMany ensures none remain selectable.
+    // 1. Users docs. The users collection stores one doc per session (not per person). An account-wide
+    //    reason (ban, deactivated, deleted, cutover) expires every doc. A session-scoped reason
+    //    (AUTH_KEY_UNREGISTERED, SESSION_REVOKED, ...) kills one key only: expire just the docs holding
+    //    that key. Unknown key: expire nothing (fail closed; the next connect gives the evidence).
     try {
-      await this.userModel
-        .updateMany({ mobile: canonicalMobile }, { $set: { expired: true } })
-        .exec();
+      if (!sessionScoped) {
+        await this.userModel
+          .updateMany({ mobile: canonicalMobile }, { $set: { expired: true } })
+          .exec();
+      } else if (ev?.failedSession) {
+        const docs = await this.userModel.find({ mobile: canonicalMobile }).select('_id session').lean().exec();
+        const ids = (docs as unknown as Array<{ _id: Types.ObjectId; session?: string }>)
+          .filter((d) => sameSessionKey(d.session, ev.failedSession))
+          .map((d) => d._id);
+        if (ids.length) {
+          await this.userModel.updateMany({ _id: { $in: ids } }, { $set: { expired: true } }).exec();
+        }
+        this.logger.warn(`retire-guard kind=users_session_only mobile=${maskMobile(canonicalMobile)} expired=${ids.length} of=${docs.length}`);
+      } else {
+        this.logger.warn(`retire-guard kind=users_skipped why=failed_session_unknown mobile=${maskMobile(canonicalMobile)}`);
+      }
     } catch (error) {
       this.logger.error(`expireAccount: failed to mark user ${maskMobile(canonicalMobile)} expired: ${error instanceof Error ? error.message : String(error)}`);
     }
 
     // 2. Cascade: deactivate any matching buffer / promote pool records.
-    //    markAsInactive is idempotent (no-op if the record is missing or already
-    //    inactive), so this is safe even when only one pool holds the mobile.
+    //    markAsInactive is idempotent (no-op if the record is missing or already inactive) and applies the
+    //    retire guard itself: a session-scoped failure on a session other than the pool doc's own is refused.
+    // accountRoleEvents: a cutover's old-main retirement passes its opId through to the pool `retired` events.
+    const cascadeArgs: [string, string, { opId: string } | undefined, RetireEvidence | undefined] = [
+      canonicalMobile, reason, roleEvent?.opId ? { opId: roleEvent.opId } : undefined, ev,
+    ];
     await Promise.allSettled([
       (async () => {
         try {
@@ -134,6 +152,11 @@ export class UsersService {
         }
       })(),
     ]);
+  }
+
+  /** Caller evidence, else the session the connection manager last used for this mobile (30 min), else undefined. */
+  retireEvidence(mobile: string, evidence?: RetireEvidence): RetireEvidence | undefined {
+    return retireEvidenceFor(mobile, evidence);
   }
 
   async create(user: CreateUserDto): Promise<User | undefined> {
@@ -839,14 +862,14 @@ export class UsersService {
     return { mobile: canonicalMobile, starred: newVal };
   }
 
-  async delete(tgId: string): Promise<void> {
+  async delete(tgId: string, reason: string = 'User deleted'): Promise<void> {
     const user = await this.userModel.findOne({ tgId }).select('mobile').exec();
     if (!user) {
       throw new NotFoundException(`User with tgId ${tgId} not found`);
     }
     // Deleting a user means the account is gone — cascade so the pool records
     // are deactivated too, not just the user doc.
-    await this.expireAccount(user.mobile, 'User deleted');
+    await this.expireAccount(user.mobile, reason);
   }
 
   async search(filter: SearchUserDto): Promise<User[]> {
