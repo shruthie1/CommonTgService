@@ -228,6 +228,18 @@ export class BufferClientController {
     return this.clientService.updateStatus(mobile, body.status as 'active' | 'inactive', body.message);
   }
 
+  @Post('health-check/:mobile')
+  @ApiOperation({
+    summary: 'Check one buffer client pool session (any status)',
+    description: 'Connects with the pool session only (never the users session) and reports alive, dead or skipped. Skips without connecting when the session is in use. Never reactivates: call activate after an alive result.',
+  })
+  @ApiParam({ name: 'mobile', description: 'Mobile number of the buffer client', type: String })
+  @ApiOkResponse({ schema: { type: 'object', properties: { mobile: { type: 'string' }, result: { type: 'string', enum: ['alive', 'dead', 'skipped'] }, reason: { type: 'string' } } } })
+  @ApiNotFoundResponse({ description: 'No buffer client for this mobile.' })
+  async checkPoolSession(@Param('mobile') mobile: string): Promise<{ mobile: string; result: 'alive' | 'dead' | 'skipped'; reason: string }> {
+    return this.clientService.checkPoolSession(mobile);
+  }
+
   @Patch('activate/:mobile')
   @ApiOperation({ summary: 'Mark a buffer client as active' })
   @ApiParam({ name: 'mobile', description: 'Mobile number of the buffer client', type: String })

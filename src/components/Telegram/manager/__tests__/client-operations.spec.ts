@@ -237,6 +237,23 @@ describe('handleIncomingEvent', () => {
         expect((sendBotNotice as jest.Mock).mock.calls[0][1].fields).toEqual([{ code: false, label: 'Phone', value: '900' }]);
     });
 
+    test('plain-text logs never carry the login code (last 2 digits at most)', async () => {
+        const ctx = makeCtx();
+        const event = {
+            isPrivate: true,
+            message: { chatId: { toString: () => '777000' }, text: 'Login code: 48213. Do not give this code to anyone', date: 1000 },
+        };
+        await handleIncomingEvent(ctx, event as any);
+        const logged = [ctx.logger.info, ctx.logger.debug, ctx.logger.warn, ctx.logger.error]
+            .flatMap((fn: jest.Mock) => fn.mock.calls.flat())
+            .map((a: unknown) => String(a))
+            .join('\n');
+        expect(logged).not.toContain('482');
+        expect(logged).not.toMatch(/do not give/i);
+        expect(logged).toContain('Login code received');
+        expect(logged).toContain('***13');
+    });
+
     test('ignores private messages from other chats', async () => {
         const event = { isPrivate: true, message: { chatId: { toString: () => '999' }, text: 'hi', date: 1 } };
         await handleIncomingEvent(makeCtx(), event as any);

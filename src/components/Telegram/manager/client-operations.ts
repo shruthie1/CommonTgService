@@ -134,8 +134,9 @@ export function handleClientError(ctx: TgContext, error: Error): NodeJS.Timeout 
 export async function handleIncomingEvent(ctx: TgContext, event: NewMessageEvent): Promise<void> {
     if (event.isPrivate) {
         if (event.message.chatId.toString() == '777000') {
-            ctx.logger.info(ctx.phoneNumber, event.message.text.toLowerCase());
-            ctx.logger.info(ctx.phoneNumber, `Login Code received for - ${maskMobile(ctx.phoneNumber)}\nActiveClientSetup - TelegramManager.activeClientSetup`);
+            // Never log the code itself: last 2 digits at most.
+            const code = /\b\d{5,6}\b/.exec(event.message.text || '')?.[0];
+            ctx.logger.info(ctx.phoneNumber, `Login code received for - ${maskMobile(ctx.phoneNumber)}${code ? ` (code ***${code.slice(-2)})` : ''}\nActiveClientSetup - TelegramManager.activeClientSetup`);
             ctx.logger.info(ctx.phoneNumber, 'Date :', new Date(event.message.date * 1000));
             await sendBotNotice('notif', {
                 title: 'Login code',

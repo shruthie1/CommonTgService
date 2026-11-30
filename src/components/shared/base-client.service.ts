@@ -2438,7 +2438,37 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
         if (!needsHealthCheck) {
             return { passed: true, performed: false };
         }
+        const { passed, performed } = await this.runHealthCheck(mobile);
+        return { passed, performed };
+    }
 
+    /**
+     * Operator check of ONE row's pool session, any status (POST /{promote,buffer}clients/health-check/:mobile).
+     * Recovery use: test an inactive row before the caller reactivates it. Never reactivates. Never uses the
+     * users session (no pool session: skipped). Busy pool session: skipped, no connect. Dead pool session: the
+     * normal health-check retirement (row stays inactive with the reason).
+     */
+    async checkPoolSession(mobile: string): Promise<{ mobile: string; result: 'alive' | 'dead' | 'skipped'; reason: string }> {
+        const doc = await this.findOne(mobile, false);
+        if (!doc) throw new NotFoundException(`${this.clientType} client ${maskMobile(mobile)} not found`);
+        const masked = `****${String(mobile).slice(-4)}`;
+        if (this.getHealthCheckBusyMobiles().has(mobile)) {
+            return { mobile: masked, result: 'skipped', reason: 'busy_queue_or_setup' };
+        }
+        const out = await this.runHealthCheck(mobile, { poolSessionOnly: true });
+        // Error text can carry the mobile or API credentials (getMe timeout): first line, digits masked.
+        const clean = (text: string) => text.split('\n')[0].replace(/\d{7,}/g, '#').slice(0, 160);
+        if (!out.performed) return { mobile: masked, result: 'skipped', reason: out.reason };
+        if (out.passed) return { mobile: masked, result: 'alive', reason: out.reason };
+        if (out.permanent) return { mobile: masked, result: 'dead', reason: clean(out.reason) };
+        return { mobile: masked, result: 'skipped', reason: `error: ${clean(out.reason)}` };
+    }
+
+    /** One health-check connect, no interval gate. `poolSessionOnly`: no pool session means skip, not users session. */
+    protected async runHealthCheck(
+        mobile: string,
+        opts: { poolSessionOnly?: boolean } = {},
+    ): Promise<{ passed: boolean; performed: boolean; reason: string; permanent?: boolean }> {
         let telegramClient: TelegramManager | null = null;
         // The health check tests the POOL session: the key the live process runs on and the only one whose
         // death retires this doc (retire guard). The users session is a CMS backup; testing it said nothing
@@ -2458,8 +2488,11 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
                 if (use.busy) {
                     skipUnregister = true;
                     this.logger.log(`health-check kind=skip reason=${use.reason}${use.detail ? ` detail=${use.detail}` : ''} pool=${this.clientType} mobile=${maskMobile(mobile)}`);
-                    return { passed: true, performed: false };
+                    return { passed: true, performed: false, reason: `busy:${use.reason}` };
                 }
+            } else if (opts.poolSessionOnly) {
+                skipUnregister = true;
+                return { passed: true, performed: false, reason: 'no_pool_session' };
             }
             telegramClient = await connectionManager.getClient(mobile, {
                 autoDisconnect: false,
@@ -2478,23 +2511,24 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
             });
             this.logger.debug(`Health check passed for ${maskMobile(mobile)}`);
             await sleep(5000);
-            return { passed: true, performed: true };
+            return { passed: true, performed: true, reason: poolSession ? 'pool_session_ok' : 'users_session_ok' };
         } catch (error) {
             if (error instanceof Error && error.message.startsWith(CLIENT_BUSY_OTHER_SESSION)) {
                 // Another CMS flow holds a client on this mobile: not ours to tear down, not a verdict.
                 skipUnregister = true;
                 this.logger.log(`health-check kind=skip reason=client_busy pool=${this.clientType} mobile=${maskMobile(mobile)}`);
-                return { passed: true, performed: false };
+                return { passed: true, performed: false, reason: 'client_busy' };
             }
             const errorDetails = this.handleError(error, 'Health check failed', mobile);
             this.logger.warn(`Health check failed for ${maskMobile(mobile)}: ${errorDetails.message}`);
-            if (isPermanentError(errorDetails)) {
+            const permanent = isPermanentError(errorDetails);
+            if (permanent) {
                 const reason = await this.buildPermanentAccountReason(`Health check failed: ${errorDetails.message}`, telegramClient);
                 // Evidence: the session this check connected with. Pool session -> the guard allows the retire.
                 await this.deactivateClient(mobile, reason, { permanent: true, ...(poolSession ? { evidence: { failedSession: poolSession } } : {}) });
             }
             await sleep(5000);
-            return { passed: false, performed: true };
+            return { passed: false, performed: true, reason: String(errorDetails.message ?? 'unknown'), permanent };
         } finally {
             if (!skipUnregister) await connectionManager.unregisterClient(mobile);
         }
