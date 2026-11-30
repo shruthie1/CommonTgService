@@ -28,7 +28,9 @@ import { BufferClientService } from '../buffer-clients/buffer-client.service';
 import { PromoteClientService } from '../promote-clients/promote-client.service';
 import { escapeTelegramHtml } from '../../utils/rich-message';
 import { maskMobile } from '../monitor/monitor-util';
-import { isAccountWideReason, isSessionScopedReason, RetireEvidence, retireEvidenceFor, sameSessionKey } from '../shared/session-retire-guard';
+import { checkPoolSessionInUse } from '../shared/pool-session-in-use';
+import type { ParkedGuardDb } from '../clients/parked-session-guard';
+import { isAccountWideReason, isDuplicateKeyCollision, isSessionScopedReason, RetireEvidence, retireEvidenceFor, sameSessionKey } from '../shared/session-retire-guard';
 
 /**
  * Recency order for the several `users` docs one mobile can have (a number re-registers after
@@ -99,6 +101,11 @@ export class UsersService {
     evidence?: RetireEvidence,
   ): Promise<void> {
     const canonicalMobile = this.canonicalMobile(mobile);
+    // AUTH_KEY_DUPLICATED is a connection collision, not a dead key (hotfix 2026-11-30): nothing is expired or retired.
+    if (!evidence?.operator && isDuplicateKeyCollision(reason)) {
+      this.logger.warn(`retire-guard kind=refused why=auth_key_duplicated path=expireAccount mobile=${maskMobile(canonicalMobile)}`);
+      return;
+    }
     // Retire guard (session-retire-guard.ts): which session failed. Callers that know pass it; otherwise the
     // session the connection manager last used for this mobile (the users session) is the one that failed.
     const ev = this.retireEvidence(canonicalMobile, evidence, reason);
@@ -156,6 +163,23 @@ export class UsersService {
         }
       })(),
     ]);
+  }
+
+  /**
+   * May a DEFAULT (users-session) connect use `session` for `mobile` (hotfix 2026-11-30)? When `session` is a pool doc's
+   * own key (enrolment copies it until rotation), a connect is a second holder whenever someone else holds that key:
+   * the doc is inUse, accountLeases has a holder (live tg-aut / promote, parked, or a CMS lease), or the parked guard
+   * says busy. Busy, or any read error: refused (fail closed). Not the pool key: allowed.
+   */
+  async defaultConnectVerdict(mobile: string, session: string): Promise<{ allow: boolean; why?: string }> {
+    const docs = await Promise.all([
+      this.bufferClientService.findOne(mobile, false),
+      this.promoteClientService.findOne(mobile, false),
+    ]);
+    const pool = docs.find((d) => typeof d?.session === 'string' && sameSessionKey(d.session, session));
+    if (!pool) return { allow: true };
+    const use = await checkPoolSessionInUse((this.userModel as unknown as { db?: ParkedGuardDb })?.db, mobile, pool);
+    return use.busy ? { allow: false, why: `${use.reason}${use.detail ? ` ${use.detail}` : ''}` } : { allow: true };
   }
 
   /**

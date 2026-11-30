@@ -358,7 +358,8 @@ describe('Service flow reliability', () => {
     test('rotateSession creates and persists a new backup when users session duplicates the active session', async () => {
         const service = new TestBaseService();
         jest.spyOn(service as any, 'getStoredActiveSession').mockResolvedValue('active-session');
-        jest.spyOn(service as any, 'createVerifiedSessionClient').mockResolvedValue({ destroy: jest.fn() });
+        const poolClient = { destroy: jest.fn() };
+        jest.spyOn(service as any, 'createVerifiedSessionClient').mockResolvedValue(poolClient);
         jest.spyOn(service as any, 'verifySessionLive').mockResolvedValue({ passed: true, performed: true });
         jest.spyOn(service as any, 'verifySessionAuthorizations').mockResolvedValue(undefined);
         jest.spyOn(service as any, 'safeUnregisterClient').mockResolvedValue(undefined);
@@ -371,7 +372,8 @@ describe('Service flow reliability', () => {
         const rotated = await service.rotateSession('919990090004');
 
         expect(rotated).toBe(true);
-        expect(createDistinctSpy).toHaveBeenCalledWith('919990090004', ['active-session', 'active-session'], 2, 'rotate_session', null);
+        // Hotfix 2026-11-30: the source is the open pool client (null = a second connect on the pool key).
+        expect(createDistinctSpy).toHaveBeenCalledWith('919990090004', ['active-session', 'active-session'], 2, 'rotate_session', poolClient);
         expect(service.usersServiceMock.replaceSessionOfRow).toHaveBeenCalledWith('919990090004', 'active-session', 'fresh-duplicate-replacement', 'tg-rotate-dup');
     });
 

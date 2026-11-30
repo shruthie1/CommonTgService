@@ -31,6 +31,7 @@ import { CLIENT_BUSY_OTHER_SESSION, connectionManager } from '../connection-mana
 const usersService = {
     search: jest.fn().mockResolvedValue([{ mobile: '919000000020', session: 'users-B' }]),
     expireAccount: jest.fn().mockResolvedValue(undefined),
+    defaultConnectVerdict: jest.fn().mockResolvedValue({ allow: true }),
 } as any;
 
 beforeEach(() => {
@@ -67,4 +68,28 @@ test('a pool-session client is never reused by a default caller, and vice versa'
     await connectionManager.getClient('919000000022', { autoDisconnect: false });
     await expect(connectionManager.getClient('919000000022', { session: 'pool-A' })).rejects.toThrow(CLIENT_BUSY_OTHER_SESSION);
     expect(built.map((b) => b.session)).toEqual(['pool-A', 'users-B']);
+});
+
+// Hotfix 2026-11-30: users[0].session === the pool key while someone holds it. A default connect would be a second
+// holder of the key tg-aut / promote run on (AUTH_KEY_DUPLICATED, then the guard retired a live account).
+test('default connect refused when the users session is a held pool key; no client, no expire', async () => {
+    usersService.search.mockResolvedValueOnce([{ mobile: '919000000023', session: 'pool-A' }]);
+    usersService.defaultConnectVerdict.mockResolvedValueOnce({ allow: false, why: 'live_lease holder=live' });
+    await expect(connectionManager.getClient('919000000023')).rejects.toThrow('POOL_KEY_DEFAULT_CONNECT_REFUSED');
+    expect(usersService.defaultConnectVerdict).toHaveBeenCalledWith('919000000023', 'pool-A');
+    expect(built).toEqual([]);
+    expect(usersService.expireAccount).not.toHaveBeenCalled();
+    expect(connectionManager.lastSessionUsed('919000000023')).toBeNull();
+});
+
+test('default connect: a verdict read error refuses too (fail closed), no client built', async () => {
+    usersService.defaultConnectVerdict.mockRejectedValueOnce(new Error('not primary'));
+    await expect(connectionManager.getClient('919000000024')).rejects.toThrow('not primary');
+    expect(built).toEqual([]);
+    expect(usersService.expireAccount).not.toHaveBeenCalled();
+});
+
+test('default connect allowed by the verdict still works', async () => {
+    await connectionManager.getClient('919000000025', { autoDisconnect: false });
+    expect(built.map((b) => b.session)).toEqual(['users-B']);
 });

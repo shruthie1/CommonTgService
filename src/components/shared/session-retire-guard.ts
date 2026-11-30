@@ -97,7 +97,16 @@ export interface RetireEvidence {
 
 export type RetireDecision =
     | { allow: true; why: 'not_session_scoped' | 'operator' | 'account_wide_verdict' | 'no_pool_session' | 'pool_session_failed' }
-    | { allow: false; why: 'failed_session_unknown' | 'failed_session_not_pool' | 'reason_unscoped' };
+    | { allow: false; why: 'failed_session_unknown' | 'failed_session_not_pool' | 'reason_unscoped' | 'auth_key_duplicated' };
+
+/**
+ * AUTH_KEY_DUPLICATED (hotfix 2026-11-30): two connections used one key at once. From CMS that is a collision (CMS's own
+ * second connect, or CMS next to tg-aut / promote), never proof the account or the pool key is dead. It retires
+ * nothing: no pool doc, no users doc. An account-wide token in the same reason still wins; an operator still decides.
+ */
+export function isDuplicateKeyCollision(reason: string | null | undefined): boolean {
+    return typeof reason === 'string' && containsToken(reason, 'AUTH_KEY_DUPLICATED') && !isAccountWideReason(reason);
+}
 
 /**
  * The one decision every retire path asks.
@@ -114,6 +123,7 @@ export function decidePoolRetire(input: {
 }): RetireDecision {
     if (input.evidence?.operator) return { allow: true, why: 'operator' };
     if (isAccountWideReason(input.reason)) return { allow: true, why: 'not_session_scoped' };
+    if (isDuplicateKeyCollision(input.reason)) return { allow: false, why: 'auth_key_duplicated' };
     const scoped = isSessionScopedReason(input.reason);
     if (!scoped && input.evidence?.accountWide) return { allow: true, why: 'account_wide_verdict' };
     // A pool doc without a session string has no key a process could run on: nothing to protect.

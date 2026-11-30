@@ -453,7 +453,8 @@ describe('PromoteClientService coverage', () => {
         it('deactivates on permanent error', async () => {
             await service.create(makePromoteClientData({ mobile: '15551500003', channels: 10, status: 'active', clientId: 'test-client-1' }));
             await PromoteClientModel.collection.updateMany({ mobile: { $in: ['15551500003'] } }, { $set: { warmupPhase: WarmupPhase.GROWING } }); // only growing+ joins (2026-11-21)
-            jest.spyOn(connectionManager, 'getClient').mockRejectedValue(new Error('AUTH_KEY_DUPLICATED'));
+            // AUTH_KEY_DUPLICATED retires nothing since the 2026-11-30 hotfix; a dead key still does.
+            jest.spyOn(connectionManager, 'getClient').mockRejectedValue(new Error('AUTH_KEY_UNREGISTERED'));
             jest.spyOn(connectionManager, 'unregisterClient').mockResolvedValue();
             // Retire guard: the failed session (users session, from the connection manager) is the pool session.
             const sharedKey = (await service.findOne('15551500003'))!.session;
@@ -464,7 +465,7 @@ describe('PromoteClientService coverage', () => {
             const after = await service.findOne('15551500003');
             expect(after!.status).toBe('inactive');
             expect(after!.inUse).toBe(false);
-            expect(after!.message).toContain('AUTH_KEY_DUPLICATED');
+            expect(after!.message).toContain('AUTH_KEY_UNREGISTERED');
             expect(usersService.expireAccount).toHaveBeenCalledWith('15551500003', expect.any(String), undefined, expect.objectContaining({ failedSession: expect.any(String) }));
         });
     });

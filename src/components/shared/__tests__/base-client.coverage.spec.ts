@@ -203,7 +203,7 @@ class TestBaseService extends BaseClientService<BaseClientDocument> {
         verifySessionLive: (m: string, s: string) => (this as any).verifySessionLive(m, s),
         verifySessionAuthorizations: (m: string, s: string, c?: any) => (this as any).verifySessionAuthorizations(m, s, c),
         resolveActiveSessionForRotation: (m: string) => (this as any).resolveActiveSessionForRotation(m),
-        resolveRotationBackupSession: (m: string, a: string, u: any) => (this as any).resolveRotationBackupSession(m, a, u),
+        resolveRotationBackupSession: (m: string, a: string, u: any, c?: any) => (this as any).resolveRotationBackupSession(m, a, u, c),
         verifyRotationPersistence: (m: string, a: string, b: string) => (this as any).verifyRotationPersistence(m, a, b),
         normalizeMobileNumber: (v: any) => (this as any).normalizeMobileNumber(v),
         getReplenishmentWindows: () => (this as any).getReplenishmentWindows(),
@@ -1397,9 +1397,13 @@ describe('rotation building blocks', () => {
     test('resolveRotationBackupSession creates fresh when existing dead', async () => {
         const service = new TestBaseService();
         jest.spyOn(service as any, 'verifySessionLive').mockResolvedValue(false);
-        service.telegramServiceMock.createNewSession.mockResolvedValueOnce('fresh');
-        const r = await service.pub.resolveRotationBackupSession('m1', 'active', { tgId: 't', session: 'dead-backup' } as any);
+        const pool = { destroy: jest.fn() };
+        const fromClient = jest.spyOn(service as any, 'createSessionFromClient').mockResolvedValueOnce('fresh');
+        const r = await service.pub.resolveRotationBackupSession('m1', 'active', { tgId: 't', session: 'dead-backup' } as any, pool);
         expect(r.backupSession).toBe('fresh');
+        // Hotfix 2026-11-30: the code is read on the open pool client; never a second connect via the default path.
+        expect(fromClient).toHaveBeenCalledWith('m1', pool);
+        expect(service.telegramServiceMock.createNewSession).not.toHaveBeenCalled();
         expect(service.usersServiceMock.replaceSessionOfRow).toHaveBeenCalledWith('m1', 'dead-backup', 'fresh', 't');
         expect(service.usersServiceMock.update).not.toHaveBeenCalled();
     });
@@ -1407,16 +1411,16 @@ describe('rotation building blocks', () => {
     test('resolveRotationBackupSession returns null backup when the named row changed (no write)', async () => {
         const service = new TestBaseService();
         jest.spyOn(service as any, 'verifySessionLive').mockResolvedValue(false);
-        service.telegramServiceMock.createNewSession.mockResolvedValueOnce('fresh');
+        jest.spyOn(service as any, 'createSessionFromClient').mockResolvedValueOnce('fresh');
         service.usersServiceMock.replaceSessionOfRow.mockResolvedValueOnce(false);
-        const r = await service.pub.resolveRotationBackupSession('m1', 'active', { tgId: 't', session: 'dead-backup' } as any);
+        const r = await service.pub.resolveRotationBackupSession('m1', 'active', { tgId: 't', session: 'dead-backup' } as any, { destroy: jest.fn() });
         expect(r).toEqual({ backupSession: null, reusedExisting: false });
     });
 
     test('resolveRotationBackupSession returns null backup when creation fails', async () => {
         const service = new TestBaseService();
-        service.telegramServiceMock.createNewSession.mockResolvedValue('active'); // always duplicate
-        const r = await service.pub.resolveRotationBackupSession('m1', 'active', { tgId: 't', session: null } as any);
+        jest.spyOn(service as any, 'createSessionFromClient').mockResolvedValue('active'); // always duplicate
+        const r = await service.pub.resolveRotationBackupSession('m1', 'active', { tgId: 't', session: null } as any, { destroy: jest.fn() });
         expect(r.backupSession).toBeNull();
     });
 
@@ -3053,8 +3057,8 @@ describe('foreign 2FA drops the mobile (owner rule)', () => {
     test('session rotation backup: foreign password drops with path=rotate_session', async () => {
         const service = new TestBaseService();
         const warn = jest.spyOn((service as any).logger, 'warn');
-        service.telegramServiceMock.createNewSession.mockRejectedValueOnce(rpc('PASSWORD_HASH_INVALID'));
-        await expect(service.pub.resolveRotationBackupSession('919990000505', 'active', { session: 'active', tgId: 't' })).rejects.toThrow();
+        jest.spyOn(service as any, 'createSessionFromClient').mockRejectedValueOnce(rpc('PASSWORD_HASH_INVALID'));
+        await expect(service.pub.resolveRotationBackupSession('919990000505', 'active', { session: 'active', tgId: 't' }, { destroy: jest.fn() })).rejects.toThrow();
         expect(dropLines(warn)).toEqual(['mobile-drop reason=foreign_2fa mobile=••••0505 pool=buffer path=rotate_session']);
     });
 

@@ -20,6 +20,7 @@ import {
     type ParkedGuardDb,
     type ParkedSessionVerdict,
 } from '../clients/parked-session-guard';
+import { LIVE_HOLDER_RECENT_EXPR } from './cms-pool-lease';
 
 export type PoolSessionUse =
     | { busy: false }
@@ -44,7 +45,8 @@ export async function checkPoolSessionInUse(
     try {
         const lease = await Promise.race([
             db.collection('accountLeases').findOne(
-                { _id: { $in: forms }, holder: { $ne: null }, $expr: { $gt: ['$until', '$$NOW'] } },
+                // Unexpired holder of any kind, or a `live` holder renewed in the last 30 min (cms-pool-lease).
+                { _id: { $in: forms }, holder: { $ne: null }, $expr: { $or: [{ $gt: ['$until', '$$NOW'] }, LIVE_HOLDER_RECENT_EXPR] } },
                 { projection: { 'holder.kind': 1 }, maxTimeMS: PARKED_GUARD_OP_MAX_TIME_MS },
             ),
             new Promise<never>((_, reject) => {

@@ -64,7 +64,7 @@ import { accountRoleEventsCollectionOf, classifyRoleEventReason, recordAccountRo
 import { accountFacetReadCollectionOf, type AccountHealthView } from './account-facet-read';
 import { ACCOUNT_HEALTH_COLLECTION } from './account-health';
 import { checkPoolSessionInUse } from './pool-session-in-use';
-import { decidePoolRetire, evidenceFromError, isAccountWideReason, isSessionScopedReason, retireEvidenceFor, retireGuardLine, withFailedSession, type RetireEvidence } from './session-retire-guard';
+import { decidePoolRetire, evidenceFromError, isAccountWideReason, isDuplicateKeyCollision, isSessionScopedReason, retireEvidenceFor, retireGuardLine, withFailedSession, type RetireEvidence } from './session-retire-guard';
 import { acquireCmsPoolLease, type CmsLeaseAcquire, type LeaseDb } from './cms-pool-lease';
 import { createNewSession as createNewSessionFromContext } from '../Telegram/manager/auth-operations';
 import { TelegramLogger } from '../Telegram/utils/telegram-logger';
@@ -2505,14 +2505,15 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
                 if (use.busy) {
                     skipUnregister = true;
                     this.logger.log(`health-check kind=skip reason=${use.reason}${use.detail ? ` detail=${use.detail}` : ''} pool=${this.clientType} mobile=${maskMobile(mobile)}`);
-                    return { passed: true, performed: false, reason: `busy:${use.reason}` };
+                    // Busy is not a pass (hotfix 2026-11-30): warmup must not go on to a default, unleased connect.
+                    return { passed: false, performed: false, reason: `busy:${use.reason}` };
                 }
                 // tg-platform must see the key as held while CMS is on it (AUTH_KEY_DUPLICATED is permanent there).
                 lease = await this.acquirePoolLease(mobile);
                 if (!lease.ok) {
                     skipUnregister = true;
                     this.logger.log(`health-check kind=skip reason=cms_lease_${lease.reason}${lease.detail ? ` detail=${lease.detail}` : ''} pool=${this.clientType} mobile=${maskMobile(mobile)}`);
-                    return { passed: true, performed: false, reason: `busy:cms_lease_${lease.reason}` };
+                    return { passed: false, performed: false, reason: `busy:cms_lease_${lease.reason}` };
                 }
                 lease.lease?.onLost(() => connectionManager.unregisterClient(mobile));
             } else if (opts.poolSessionOnly) {
@@ -2544,11 +2545,12 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
                 // Another CMS flow holds a client on this mobile: not ours to tear down, not a verdict.
                 skipUnregister = true;
                 this.logger.log(`health-check kind=skip reason=client_busy pool=${this.clientType} mobile=${maskMobile(mobile)}`);
-                return { passed: true, performed: false, reason: 'client_busy' };
+                return { passed: false, performed: false, reason: 'client_busy' };
             }
             const errorDetails = this.handleError(error, 'Health check failed', mobile);
             this.logger.warn(`Health check failed for ${maskMobile(mobile)}: ${errorDetails.message}`);
-            const permanent = isPermanentError(errorDetails);
+            // AUTH_KEY_DUPLICATED: a connection collision, not a dead key (hotfix 2026-11-30). No verdict, no retire.
+            const permanent = isPermanentError(errorDetails) && !isDuplicateKeyCollision(String(errorDetails.message ?? ''));
             if (permanent) {
                 const reason = await this.buildPermanentAccountReason(`Health check failed: ${errorDetails.message}`, telegramClient);
                 // Evidence: the session this check connected with. Pool session -> the guard allows the retire.
@@ -4648,16 +4650,14 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
         activeClient?: TelegramClient | null,
     ): Promise<{ backupSession: string | null; reusedExisting: boolean }> {
         const existingBackup = user.session?.trim() || null;
-        // The users backup is unusable (not live, or its key is dead): log in again through the live pool client.
-        // The default path would connect that same users backup and fail (2026-11-30: READY forever, never rotated).
-        let source: TelegramClient | null = null;
+        // Every new backup is logged in on the live pool client already open under the CMS lease (hotfix 2026-11-30).
+        // The default path (telegramService.createNewSession) opens a SECOND connection on users[0].session; when that
+        // row holds the pool key itself, the duplicate connect raised AUTH_KEY_DUPLICATED and retired a live account.
         // Every users row expired: its key is not a backup. Log in a NEW key on the live pool client and revive the row
         // with it (never the pool key: two holders of one key end in SESSION_REVOKED).
         const expiredRow = user.expired === true;
         if (expiredRow) {
-            if (!activeClient) return { backupSession: null, reusedExisting: false };
             this.logger.warn(`users-session kind=backup_expired mobile=${maskMobile(mobile)}: every users row expired; creating a fresh backup on the pool client`);
-            source = activeClient;
         }
 
         if (!expiredRow && existingBackup && existingBackup !== activeSession) {
@@ -4676,9 +4676,10 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
                 return { backupSession: existingBackup, reusedExisting: true };
             }
             this.logger.warn(`Existing backup session is not valid for ${maskMobile(mobile)}; creating a fresh backup`);
-            source = activeClient ?? null;
         }
 
+        if (!activeClient) return { backupSession: null, reusedExisting: false };
+        const source: TelegramClient = activeClient;
         this.logger.log(`Creating fresh backup session for ${maskMobile(mobile)}`);
         let backupSession: string | null;
         try {
@@ -4686,8 +4687,8 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
         } catch (error) {
             // On the pool client (source) the error may come from the NEW login's own client, not the pool key (codex
             // review 2026-11-30): name no real key, so the guard never retires the pool doc for it. The next pool check
-            // decides about the pool key. Default path: the users backup session ran the login.
-            throw withFailedSession(error, source ? NEW_LOGIN_SESSION : existingBackup ?? activeSession);
+            // decides about the pool key.
+            throw withFailedSession(error, NEW_LOGIN_SESSION);
         }
         if (!backupSession) {
             return { backupSession: null, reusedExisting: false };
@@ -5111,7 +5112,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
             // Retire only on a PERMANENT error from the pool-key check itself (2026-11-30 audit). A null check
             // (transient error, wrong account) or a transient throw says nothing about the pool key: skip and report.
             const poolDetails = poolError ? parseError(poolError, `healSession:${maskMobile(mobile)}`, false) : null;
-            if (!poolDetails || !isPermanentError(poolDetails)) {
+            if (!poolDetails || !isPermanentError(poolDetails) || isDuplicateKeyCollision(poolDetails.message)) {
                 const why = poolDetails?.message || 'pool check returned no client (transient or wrong account)';
                 this.logger.warn(`[HealSessions] ${maskMobile(mobile)}: pool check not permanent (${why.split('\n')[0].slice(0, 120)}) — skipped`);
                 results.errors.push({ mobile, error: why, action: 'skipped (pool check not permanent)' });

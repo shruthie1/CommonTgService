@@ -169,7 +169,7 @@ describe('(iv) in-use pool session is never connected by the health check', () =
         const getClient = jest.spyOn(connectionManager, 'getClient');
         const unregister = jest.spyOn(connectionManager, 'unregisterClient').mockResolvedValue();
         const res = await svc.pub.performHealthCheck('919000000008');
-        expect(res).toEqual({ passed: true, performed: false });
+        expect(res).toEqual({ passed: false, performed: false });
         expect(getClient).not.toHaveBeenCalled();
         expect(unregister).not.toHaveBeenCalled();
         expect(statusWrites(svc)).toEqual([]);
@@ -180,7 +180,7 @@ describe('(iv) in-use pool session is never connected by the health check', () =
         const svc = new GuardTestService({ db }, { mobile: '919000000009', status: 'active', session: POOL });
         const getClient = jest.spyOn(connectionManager, 'getClient');
         jest.spyOn(connectionManager, 'unregisterClient').mockResolvedValue();
-        expect(await svc.pub.performHealthCheck('919000000009')).toEqual({ passed: true, performed: false });
+        expect(await svc.pub.performHealthCheck('919000000009')).toEqual({ passed: false, performed: false });
         expect(getClient).not.toHaveBeenCalled();
     });
 });
@@ -226,5 +226,66 @@ describe('(iii) expireAccount: the users side and the cascade', () => {
         const spy = jest.spyOn(svc, 'expireAccount').mockResolvedValue();
         await svc.delete('77', 'User deleted: SESSION_REVOKED');
         expect(spy).toHaveBeenCalledWith('919000000013', 'User deleted: SESSION_REVOKED');
+    });
+});
+
+// Hotfix 2026-11-30: AUTH_KEY_DUPLICATED is a connection collision (CMS's own second connect, or CMS next to tg-aut /
+// promote), never proof the pool key or the account is dead. It retires nothing from CMS.
+describe('AUTH_KEY_DUPLICATED retires nothing', () => {
+    it('guard: refused even with the pool session as the failed session', () => {
+        expect(decidePoolRetire({ reason: 'Permanent connection error: AUTH_KEY_DUPLICATED', poolSession: POOL, evidence: { failedSession: POOL } }))
+            .toEqual({ allow: false, why: 'auth_key_duplicated' });
+    });
+
+    it('guard: an account-wide token in the same reason still retires; an operator still decides', () => {
+        expect(decidePoolRetire({ reason: 'AUTH_KEY_DUPLICATED USER_DEACTIVATED_BAN', poolSession: POOL, evidence: { failedSession: USERS } }).allow).toBe(true);
+        expect(decidePoolRetire({ reason: 'AUTH_KEY_DUPLICATED', poolSession: POOL, evidence: { operator: true } }).allow).toBe(true);
+    });
+
+    it('expireAccount: no users write and no pool cascade', async () => {
+        const updateMany = jest.fn(() => ({ exec: async () => ({}) }));
+        const model = { updateMany, find: jest.fn(() => ({ select: () => ({ lean: () => ({ exec: async () => [{ _id: 'b', session: POOL }] }) }) })) };
+        const buffer = { markAsInactive: jest.fn(async () => null) };
+        const promote = { markAsInactive: jest.fn(async () => null) };
+        const svc = new UsersService(model as any, {} as any, {} as any, {} as any, buffer as any, promote as any);
+        await svc.expireAccount('919000000014', 'Permanent connection error: AUTH_KEY_DUPLICATED', undefined, { failedSession: POOL });
+        expect(updateMany).not.toHaveBeenCalled();
+        expect(buffer.markAsInactive).not.toHaveBeenCalled();
+        expect(promote.markAsInactive).not.toHaveBeenCalled();
+    });
+});
+
+// Hotfix 2026-11-30: the connection manager asks this before a default (users-session) connect.
+describe('UsersService.defaultConnectVerdict', () => {
+    function makeSvc(poolDoc: unknown, dbOpts: { lease?: unknown } = {}) {
+        const { db } = makeDb(dbOpts);
+        const model = { db };
+        const buffer = { findOne: jest.fn(async () => poolDoc) };
+        const promote = { findOne: jest.fn(async () => null) };
+        return new UsersService(model as any, {} as any, {} as any, {} as any, buffer as any, promote as any);
+    }
+
+    it('a distinct backup: allowed, no lease read needed', async () => {
+        await expect(makeSvc({ session: POOL }).defaultConnectVerdict('919000000015', USERS)).resolves.toEqual({ allow: true });
+    });
+
+    it('the pool key, held by a live lease: refused', async () => {
+        const v = await makeSvc({ session: POOL, inUse: false }, { lease: { holder: { kind: 'live' } } }).defaultConnectVerdict('919000000016', POOL);
+        expect(v).toMatchObject({ allow: false, why: expect.stringContaining('live_lease') });
+    });
+
+    it('the pool key, assigned as a main (inUse): refused', async () => {
+        const v = await makeSvc({ session: POOL, inUse: true }).defaultConnectVerdict('919000000017', POOL);
+        expect(v).toMatchObject({ allow: false, why: 'in_use' });
+    });
+
+    it('the pool key of an idle pre-rotation account: allowed (warmup keeps working)', async () => {
+        await expect(makeSvc({ session: POOL, inUse: false }).defaultConnectVerdict('919000000018', POOL)).resolves.toEqual({ allow: true });
+    });
+
+    it('a pool store read error throws (the caller refuses)', async () => {
+        const svc = makeSvc(null);
+        (svc as any).bufferClientService.findOne = jest.fn(async () => { throw new Error('not primary'); });
+        await expect(svc.defaultConnectVerdict('919000000019', POOL)).rejects.toThrow('not primary');
     });
 });

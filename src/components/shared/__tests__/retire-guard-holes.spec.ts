@@ -473,3 +473,49 @@ describe('8. backup is kept alive and recreated, never a dependency', () => {
         }
     });
 });
+
+// HIGH-1 hotfix 2026-11-30: users.session === pool.session. Rotation left `source` null, so the backup login ran
+// telegramService.createNewSession -> connectionManager.getClient on the POOL key while the pool client was open:
+// AUTH_KEY_DUPLICATED, tagged with the pool key, and the guard retired a live account.
+describe('HIGH-1: rotation always logs the new backup in on the open pool client', () => {
+    function rotationOn(usersRow: { session: string | null; expired?: boolean }) {
+        const { db } = makeDb();
+        const doc = { mobile: M, status: 'active', inUse: false, session: POOL, warmupPhase: WarmupPhase.READY, channels: 300 };
+        const model = { db, findOne: jest.fn(() => ({ lean: () => ({ exec: async () => ({ session: POOL }) }) })) };
+        const svc = new HoleService(model, doc);
+        svc.users.search.mockResolvedValue([{ mobile: M, tgId: '77', ...usersRow }]);
+        jest.spyOn(svc as any, 'getMissingReadyRotationPrerequisites').mockReturnValue([]);
+        jest.spyOn(svc as any, 'safeUnregisterClient').mockResolvedValue(undefined);
+        jest.spyOn(svc as any, 'verifySessionAuthorizations').mockResolvedValue(undefined);
+        jest.spyOn(svc as any, 'verifyRotationPersistence').mockResolvedValue(true);
+        const active = fakeClient();
+        const verify = jest.spyOn(svc as any, 'createVerifiedSessionClient').mockImplementation(async (_m: any, s: any) => {
+            if (s === POOL) return active;
+            throw new Error('unexpected connect');
+        });
+        const getClient = jest.spyOn(connectionManager, 'getClient').mockRejectedValue(rpc('AUTH_KEY_DUPLICATED'));
+        return { svc, active, verify, getClient };
+    }
+
+    it.each([['users.session === pool key', POOL], ['no users session', null]])('%s: code read on the pool client, no second connect', async (_l, session) => {
+        const { svc, active, verify, getClient } = rotationOn({ session });
+        const fromClient = jest.spyOn(svc as any, 'createSessionFromClient').mockResolvedValue('fresh-backup-C');
+        await expect(svc.rotateSession(M)).resolves.toBe(true);
+        expect(fromClient).toHaveBeenCalledWith(M, active);
+        expect(svc.tg.createNewSession).not.toHaveBeenCalled();
+        expect(getClient).not.toHaveBeenCalled();
+        // The pool key was connected once (the active client); nothing else.
+        expect(verify).toHaveBeenCalledTimes(1);
+        expect(svc.users.replaceSessionOfRow).toHaveBeenCalledWith(M, session, 'fresh-backup-C', '77');
+    });
+
+    it('a failed backup login never names the pool key (no retire)', async () => {
+        const { svc } = rotationOn({ session: POOL });
+        jest.spyOn(svc as any, 'createSessionFromClient').mockRejectedValue(rpc('AUTH_KEY_DUPLICATED'));
+        const err = await svc.rotateSession(M).then(() => null, (e) => e);
+        expect(err).toBeTruthy();
+        expect(failedSessionOf(err)).toBe(NEW_LOGIN_SESSION);
+        expect(svc.tg.createNewSession).not.toHaveBeenCalled();
+        expect(statusWrites(svc).filter(([, d]) => d.status === 'inactive')).toHaveLength(0);
+    });
+});

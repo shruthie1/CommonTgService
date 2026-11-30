@@ -19,6 +19,19 @@ import { parkedMobileForms, PARKED_GUARD_DEADLINE_MS, PARKED_GUARD_OP_MAX_TIME_M
 
 export const CMS_LEASE_TTL_MS = 2 * 60 * 1000;
 export const CMS_LEASE_RENEW_MS = 60 * 1000;
+/**
+ * A `live` holder (tg-aut / promote TelegramManager) renewed within this window is busy even when its `until` passed
+ * (hotfix 2026-11-30): a stalled renewal does not mean the process dropped the key. CMS never takes it over.
+ */
+export const LIVE_RECENT_RENEW_MS = 30 * 60 * 1000;
+
+/** Aggregation expression: true when the lease doc has a `live` holder renewed within LIVE_RECENT_RENEW_MS ($$NOW). */
+export const LIVE_HOLDER_RECENT_EXPR = {
+    $and: [
+        { $eq: ['$holder.kind', 'live'] },
+        { $gt: [{ $ifNull: ['$renewedAt', new Date(0)] }, { $subtract: ['$$NOW', LIVE_RECENT_RENEW_MS] }] },
+    ],
+};
 const DAY_MS = 24 * 60 * 60 * 1000;
 const FLOOD_KEEP_MS = 7 * DAY_MS;
 const EPOCH = new Date(0);
@@ -134,7 +147,8 @@ export async function acquireCmsPoolLease(
         }
         const before = await withDeadline(coll.findOneAndUpdate(
             // Free or expired only. Not "already ours": two CMS flows on one mobile must not share the key either.
-            { _id: id, $or: [{ holder: null }, { $expr: { $lte: ['$until', '$$NOW'] } }] },
+            // An expired `live` holder renewed in the last 30 min is still busy (never taken over).
+            { _id: id, $or: [{ holder: null }, { $expr: { $and: [{ $lte: ['$until', '$$NOW'] }, { $not: [LIVE_HOLDER_RECENT_EXPR] }] } }] },
             [
                 {
                     $set: {

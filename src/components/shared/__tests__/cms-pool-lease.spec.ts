@@ -1,6 +1,7 @@
 // CMS lease on a pool session (2026-11-30): the doc CMS writes must look held to tg-platform's lease CAS
 // (tg-db account-leases.repository.ts: held = holder != null and until > $$NOW).
-import { acquireCmsPoolLease, CMS_LEASE_HOLDER, CMS_LEASE_TTL_MS } from '../cms-pool-lease';
+import { acquireCmsPoolLease, CMS_LEASE_HOLDER, CMS_LEASE_TTL_MS, LIVE_HOLDER_RECENT_EXPR, LIVE_RECENT_RENEW_MS } from '../cms-pool-lease';
+import { checkPoolSessionInUse } from '../pool-session-in-use';
 
 function makeColl(opts: { prev?: unknown; insertError?: unknown; current?: unknown } = {}) {
     const updateOne = jest.fn(async (..._a: unknown[]) => {
@@ -25,7 +26,7 @@ describe('acquireCmsPoolLease', () => {
         expect(insUpdate.$setOnInsert).toMatchObject({ holder: null, until: null, fence: 0, preemptRequested: null });
         expect(insOpts.upsert).toBe(true);
         const [filter, pipeline, fOpts] = findOneAndUpdate.mock.calls[0] as any[];
-        expect(filter).toEqual({ _id: '919876543210', $or: [{ holder: null }, { $expr: { $lte: ['$until', '$$NOW'] } }] });
+        expect(filter).toEqual({ _id: '919876543210', $or: [{ holder: null }, { $expr: { $and: [{ $lte: ['$until', '$$NOW'] }, { $not: [LIVE_HOLDER_RECENT_EXPR] }] } }] });
         expect(pipeline[0].$set).toEqual({
             fence: { $add: [{ $ifNull: ['$fence', 0] }, 1] },
             acquiredAt: '$$NOW',
@@ -189,5 +190,32 @@ describe('CMS lease doc matches the tg-core lease shape', () => {
         expect(after.renewedAt).toEqual(NOW);
         // tg waits up to CMS_LEASE_WAIT_MS = 150 s for a cms holder; the TTL stays below it.
         expect(CMS_LEASE_TTL_MS).toBeLessThan(150_000);
+    });
+});
+
+// Hotfix 2026-11-30: an expired `live` lease renewed in the last 30 min is still busy. CMS never takes it over.
+describe('recently renewed live holder', () => {
+    it('the take-over branch excludes a live holder renewed within 30 min', async () => {
+        const { db, findOneAndUpdate } = makeColl();
+        await acquireCmsPoolLease(db, '919876543210').then((r) => r.lease?.release());
+        const [filter] = findOneAndUpdate.mock.calls[0] as any[];
+        const expired = filter.$or[1].$expr.$and;
+        expect(expired[0]).toEqual({ $lte: ['$until', '$$NOW'] });
+        expect(expired[1]).toEqual({ $not: [LIVE_HOLDER_RECENT_EXPR] });
+        expect(LIVE_HOLDER_RECENT_EXPR).toEqual({
+            $and: [
+                { $eq: ['$holder.kind', 'live'] },
+                { $gt: [{ $ifNull: ['$renewedAt', new Date(0)] }, { $subtract: ['$$NOW', LIVE_RECENT_RENEW_MS] }] },
+            ],
+        });
+        expect(LIVE_RECENT_RENEW_MS).toBe(30 * 60 * 1000);
+    });
+
+    it('the in-use read counts a recently renewed live holder as busy', async () => {
+        const findOne = jest.fn(async (..._a: unknown[]) => ({ holder: { kind: 'live' } }));
+        const db = { collection: jest.fn(() => ({ findOne })) };
+        await expect(checkPoolSessionInUse(db as any, '919876543210', { inUse: false })).resolves.toMatchObject({ busy: true, reason: 'live_lease' });
+        const [filter] = findOne.mock.calls[0] as any[];
+        expect(filter.$expr).toEqual({ $or: [{ $gt: ['$until', '$$NOW'] }, LIVE_HOLDER_RECENT_EXPR] });
     });
 });

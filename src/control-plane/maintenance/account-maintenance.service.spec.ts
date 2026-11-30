@@ -45,7 +45,7 @@ describe('AccountMaintenanceService lifecycle ownership', () => {
     return { service, usersService, channelsService, activeChannelsService, bufferClientService, promoteClientService };
   }
 
-  it('raw users keep the age tiers and exclude pool mobiles; pool mobiles get a flat 7-day branch', async () => {
+  it('raw users keep the age tiers; pool mobiles are excluded (hotfix 2026-11-30, no pool branch)', async () => {
     const { service, usersService } = createService();
 
     await service.processEligibleUsers(400, 0);
@@ -55,11 +55,9 @@ describe('AccountMaintenanceService lifecycle ownership', () => {
     expect([fetch, skip]).toEqual([2000, 0]);
     expect(query.expired).toBe(false);
     expect(query.updatedAt.$lt).toBeInstanceOf(Date);
-    const [raw, pool] = query.$or;
-    expect(raw.mobile).toEqual({ $nin: ['10000000001', '10000000002'] });
-    expect(raw.$or).toHaveLength(3);
-    // Guard 2: no createdAt tier on the pool branch; the top-level updatedAt < 7 days ago is its only cadence.
-    expect(pool).toEqual({ mobile: { $in: ['10000000001', '10000000002'] }, session: { $nin: ['', null] } });
+    expect(query.mobile).toEqual({ $nin: ['10000000001', '10000000002'] });
+    expect(query.$or).toHaveLength(3);
+    expect(JSON.stringify(query)).not.toContain('$in');
   });
 
   it('does not trigger a promote join after a raw-user processing run', async () => {
@@ -110,99 +108,28 @@ describe('AccountMaintenanceService lifecycle ownership', () => {
     expect(persisted).toHaveProperty('forbidden', false);
   });
 
-  // Owner 2026-11-30: "remove pool filter from it". The users job is the backup keepalive for pool mobiles.
-  describe('pool backup keepalive', () => {
+  // Hotfix 2026-11-30: ums-test touched pool backups while CMS / UMS connected the same users[0].session
+  // (AUTH_KEY_DUPLICATED). The pool exclusion is restored: a pool mobile is never selected or connected here.
+  describe('pool mobiles are never connected', () => {
     const POOL_M = '10000000001';
-    const rpc = (code: string) => Object.assign(new Error(code), { errorMessage: code });
+    afterEach(() => jest.restoreAllMocks());
 
-    function poolSetup(rows: any[], opts: { touch?: (m: string, s: string) => Promise<boolean>; hasClient?: boolean } = {}) {
+    it('a pool mobile row that slips through the query is dropped; raw users still run', async () => {
       const ctx = createService();
       (ctx.bufferClientService.findAll as jest.Mock).mockResolvedValue([{ mobile: POOL_M, session: 'pool-key' }]);
       (ctx.promoteClientService.findAll as jest.Mock).mockResolvedValue([]);
-      ctx.usersService.executeQuery.mockResolvedValue(rows);
-      const users = Object.assign(ctx.usersService, {
-        updateByFilter: jest.fn().mockResolvedValue(1),
-        expireSessionRow: jest.fn().mockResolvedValue(1),
-        delete: jest.fn(),
-        expireAccount: jest.fn(),
-      });
-      const schedule = jest.fn();
-      const touch = jest.fn(opts.touch ?? (async () => true));
-      Object.assign(ctx.bufferClientService as any, { scheduleBackupRecreate: schedule, touchBackupKey: touch });
-      const getClient = jest.spyOn(connectionManager, 'getClient');
-      jest.spyOn(connectionManager, 'hasClient').mockReturnValue(opts.hasClient ?? false);
-      jest.spyOn(connectionManager, 'unregisterClient').mockResolvedValue(undefined as any);
-      return { ...ctx, users, schedule, touch, getClient };
-    }
-    afterEach(() => jest.restoreAllMocks());
-
-    it('guard 1: rows holding the pool key are excluded in the query (before the limit) and never connected', async () => {
-      const { service, usersService, touch } = poolSetup([{ mobile: POOL_M, tgId: '77', session: 'pool-key' }]);
-      await service.processEligibleUsers(400, 0);
-      const pool = usersService.executeQuery.mock.calls[0][0].$or[1];
-      expect(pool.session).toEqual({ $nin: ['pool-key', '', null] });
-      expect(touch).not.toHaveBeenCalled();
-
-      const second = poolSetup([
-        { mobile: POOL_M, tgId: '77', session: 'pool-key' },
+      ctx.usersService.executeQuery.mockResolvedValue([
         { mobile: POOL_M, tgId: '77', session: 'backup-key' },
+        { mobile: '10000000009', tgId: '99', session: 'raw-key' },
       ]);
-      await second.service.processEligibleUsers(400, 0);
-      expect(second.touch).toHaveBeenCalledTimes(1);
-      expect(second.touch).toHaveBeenCalledWith(POOL_M, 'backup-key');
-    });
-
-    it('guard 3 + 5: one standalone touch of the users key; no connection manager, no presence change', async () => {
-      const { service, touch, users, getClient } = poolSetup([{ mobile: POOL_M, tgId: '77', session: 'backup-key' }]);
-      await service.processEligibleUsers(400, 0);
-      expect(touch).toHaveBeenCalledTimes(1);
-      expect(touch.mock.calls.every((c: any[]) => c[1] !== 'pool-key')).toBe(true);
-      // The connection manager (default users[0] connect, UpdateStatus, retire cascade) is never used for a pool mobile.
-      expect(getClient).not.toHaveBeenCalled();
-      // Only that row is stamped (its updatedAt is the 7-day cadence).
-      expect(users.updateByFilter).toHaveBeenCalledWith({ tgId: '77', session: 'backup-key' }, expect.objectContaining({ maintenanceFailures: 0 }));
-    });
-
-    it.each(['AUTH_KEY_UNREGISTERED', 'SESSION_EXPIRED', 'AUTH_KEY_INVALID', 'SESSION_REVOKED'])(
-      'guard 4: %s expires that users row only and queues a fresh backup; no delete, no cascade', async (code) => {
-        const { service, users, schedule } = poolSetup(
-          [{ mobile: POOL_M, tgId: '77', session: 'backup-key' }],
-          { touch: async () => { throw rpc(code); } },
-        );
-        await service.processEligibleUsers(400, 0);
-        expect(users.expireSessionRow).toHaveBeenCalledWith(POOL_M, 'backup-key', expect.stringContaining(code));
-        expect(schedule).toHaveBeenCalledWith(POOL_M, 'backup-key', 'pool-key');
-        expect(users.delete).not.toHaveBeenCalled();
-        expect(users.expireAccount).not.toHaveBeenCalled();
-      });
-
-    it('guard 4: even an account-wide code on the backup never reaches the pool row', async () => {
-      const { service, users } = poolSetup(
-        [{ mobile: POOL_M, tgId: '77', session: 'backup-key' }],
-        { touch: async () => { throw rpc('USER_DEACTIVATED_BAN'); } },
-      );
-      await service.processEligibleUsers(400, 0);
-      expect(users.expireSessionRow).toHaveBeenCalledTimes(1);
-      expect(users.delete).not.toHaveBeenCalled();
-      expect(users.expireAccount).not.toHaveBeenCalled();
-    });
-
-    it.each(['FLOOD_WAIT_30', 'AUTH_KEY_DUPLICATED'])('%s backs off like any user; nothing expired', async (code) => {
-      const { service, users, schedule } = poolSetup(
-        [{ mobile: POOL_M, tgId: '77', session: 'backup-key' }],
-        { touch: async () => { throw rpc(code); } },
-      );
-      await service.processEligibleUsers(400, 0);
-      expect(users.expireSessionRow).not.toHaveBeenCalled();
-      expect(schedule).not.toHaveBeenCalled();
-      expect(users.updateByFilter).toHaveBeenCalledWith({ tgId: '77' }, expect.objectContaining({ maintenanceFailures: 1 }));
-    });
-
-    it('a client already open on the mobile: skipped, never unregistered', async () => {
-      const { service, touch } = poolSetup([{ mobile: POOL_M, tgId: '77', session: 'backup-key' }], { hasClient: true });
-      await service.processEligibleUsers(400, 0);
+      const touch = jest.fn(async () => true);
+      Object.assign(ctx.bufferClientService as any, { touchBackupKey: touch });
+      const update = jest.spyOn(ctx.service as any, 'updateUser').mockResolvedValue(undefined);
+      await ctx.service.processEligibleUsers(400, 0);
       expect(touch).not.toHaveBeenCalled();
-      expect(connectionManager.unregisterClient).not.toHaveBeenCalled();
+      expect(update).toHaveBeenCalledTimes(1);
+      expect(update.mock.calls[0][0]).toMatchObject({ mobile: '10000000009' });
+      expect(ctx.usersService.executeQuery.mock.calls[0][0].mobile).toEqual({ $nin: [POOL_M] });
     });
   });
 

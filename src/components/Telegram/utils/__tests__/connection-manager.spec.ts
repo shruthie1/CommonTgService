@@ -36,6 +36,7 @@ function makeUsersService(overrides: Partial<Record<string, any>> = {}) {
     return {
         search: jest.fn().mockResolvedValue([{ mobile: '900', session: 'sess' }]),
         expireAccount: jest.fn().mockResolvedValue(undefined),
+        defaultConnectVerdict: jest.fn().mockResolvedValue({ allow: true }),
         ...overrides,
     } as any;
 }

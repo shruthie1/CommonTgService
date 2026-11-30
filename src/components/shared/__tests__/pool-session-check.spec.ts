@@ -149,3 +149,36 @@ describe('controllers route to checkPoolSession', () => {
         expect(method).toBe(1); // RequestMethod.POST
     });
 });
+
+// Hotfix 2026-11-30.
+describe('health check: collisions and busy skips', () => {
+    it('AUTH_KEY_DUPLICATED on the pool key: no retire, not reported dead', async () => {
+        const { db } = makeDb();
+        const svc = new CheckTestService({ db }, { mobile: '919000000108', status: 'active', session: POOL, inUse: false });
+        jest.spyOn(connectionManager, 'getClient').mockRejectedValue(Object.assign(new Error('AUTH_KEY_DUPLICATED'), { errorMessage: 'AUTH_KEY_DUPLICATED', code: 406 }));
+        jest.spyOn(connectionManager, 'unregisterClient').mockResolvedValue();
+        const deactivate = jest.spyOn(svc as any, 'deactivateClient');
+        const res = await svc.checkPoolSession('919000000108');
+        expect(res.result).toBe('skipped');
+        expect(deactivate).not.toHaveBeenCalled();
+        expect(svc.updateMock.mock.calls.filter(([, dto]) => 'status' in dto)).toEqual([]);
+        expect(svc.usersMock.expireAccount).not.toHaveBeenCalled();
+    });
+
+    it('busy (live lease) is not a pass: the warmup gate must not go on to connect', async () => {
+        const { db } = makeDb({ lease: { _id: '919000000109', holder: { kind: 'live', app: 'promote' } } });
+        const svc = new CheckTestService({ db }, { mobile: '919000000109', status: 'active', session: POOL, inUse: false });
+        const getClient = jest.spyOn(connectionManager, 'getClient');
+        const out = await (svc as any).runHealthCheck('919000000109');
+        expect(out).toMatchObject({ passed: false, performed: false });
+        expect(getClient).not.toHaveBeenCalled();
+    });
+
+    it('busy (cms lease held elsewhere) is not a pass', async () => {
+        const { db } = makeDb();
+        const svc = new CheckTestService({ db }, { mobile: '919000000110', status: 'active', session: POOL, inUse: false });
+        (BaseClientService.prototype as any).acquirePoolLease.mockResolvedValue({ ok: false, reason: 'held', detail: 'holder=cms/cms' });
+        const out = await (svc as any).runHealthCheck('919000000110');
+        expect(out).toMatchObject({ passed: false, performed: false });
+    });
+});

@@ -10,6 +10,9 @@ import { getBotsServiceInstance } from '../../../utils';
 import { ChannelCategory } from '../../bots/channel-category.enum';
 import isPermanentError from '../../../utils/isPermanentError';
 
+/** Error prefix: a default connect refused because users[0].session is the pool key (never a session verdict). */
+export const POOL_KEY_DEFAULT_CONNECT_REFUSED = 'POOL_KEY_DEFAULT_CONNECT_REFUSED';
+
 interface User {
     mobile: string;
     session: string;
@@ -215,6 +218,15 @@ class ConnectionManager {
             }
             session = user.session;
             sessionMobile = user.mobile;
+            // Hotfix 2026-11-30: a users row can hold the pool key itself (enrolment copies it until rotation). A default
+            // connect on it while anyone holds that key (inUse, a live / parked / CMS lease) is a second holder:
+            // AUTH_KEY_DUPLICATED, then a live account retired. Refused before any connect; a read error refuses too
+            // (fail closed). Not a permanent error. Warmup on an idle pre-rotation account still connects.
+            const verdict = await this.usersService.defaultConnectVerdict(mobile, session);
+            if (!verdict.allow) {
+                this.logger.warn(mobile, `Default connect refused: the users session is the pool key and it is held (${verdict.why})`);
+                throw new Error(`${POOL_KEY_DEFAULT_CONNECT_REFUSED}: pool key of ${mobile.slice(-4).padStart(8, '*')} is held (${verdict.why})`);
+            }
             this.lastSessionUse.set(mobile, { session, at: Date.now() });
         }
 
