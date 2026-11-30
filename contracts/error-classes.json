@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "rule": "Exact whole-token match, case-insensitive, no substring. Word chars are A-Z 0-9 _. A recoverable token (INPUT_USER_DEACTIVATED) is never permanent. permanent = class != transient and class != key_collision.",
+  "classes": ["key_dead", "key_collision", "account_dead", "transient"],
+  "cases": [
+    { "id": "unregistered", "message": "RPCError: 401: AUTH_KEY_UNREGISTERED (caused by users.GetUsers)", "class": "key_dead" },
+    { "id": "revoked", "message": "SESSION_REVOKED", "class": "key_dead" },
+    { "id": "expired", "message": "401: SESSION_EXPIRED", "class": "key_dead", "pin": { "tp": { "id": "P1", "stage": "4", "today": "transient" } } },
+    { "id": "auth_key_invalid", "message": "AUTH_KEY_INVALID", "class": "key_dead", "pin": { "cms": { "id": "P1", "stage": "4", "today": "transient" }, "tp": { "id": "P1", "stage": "4", "today": "transient" } } },
+    { "id": "lowercase", "message": "auth_key_unregistered", "class": "key_dead" },
+    { "id": "duplicated", "message": "406: AUTH_KEY_DUPLICATED (caused by updates.GetState)", "class": "key_collision", "pin": { "cms": { "id": "P1", "stage": "4", "today": "permanent" }, "tp": { "id": "P1", "stage": "4", "today": "permanent" } } },
+    { "id": "deactivated_ban", "message": "USER_DEACTIVATED_BAN", "class": "account_dead" },
+    { "id": "deactivated", "message": "401: USER_DEACTIVATED", "class": "account_dead" },
+    { "id": "banned", "message": "PHONE_NUMBER_BANNED", "class": "account_dead" },
+    { "id": "number_invalid", "message": "PHONE_NUMBER_INVALID", "class": "account_dead", "pin": { "tp": { "id": "P1", "stage": "4", "today": "transient" } } },
+    { "id": "frozen", "message": "FROZEN_METHOD_INVALID", "class": "account_dead" },
+    { "id": "input_user_deactivated", "message": "400: INPUT_USER_DEACTIVATED", "class": "transient" },
+    { "id": "flood", "message": "A wait of 30 seconds is required (caused by FLOOD_WAIT_30)", "class": "transient" },
+    { "id": "timeout", "message": "TIMEOUT", "class": "transient" },
+    { "id": "substring_suffix", "message": "SESSION_REVOKED_BY_PEER_TEST", "class": "transient", "pin": { "tp": { "id": "P1", "stage": "4", "today": "permanent" } } },
+    { "id": "substring_prefix", "message": "XAUTH_KEY_UNREGISTERED", "class": "transient", "pin": { "tp": { "id": "P1", "stage": "4", "today": "permanent" } } },
+    { "id": "raw_only", "message": "Connection failed", "raw": "AUTH_KEY_UNREGISTERED", "class": "key_dead" },
+    { "id": "raw_recoverable", "message": "send failed", "raw": "INPUT_USER_DEACTIVATED", "class": "transient", "pin": { "tp": { "id": "P1", "stage": "4", "today": "permanent" } } }
+  ]
+}

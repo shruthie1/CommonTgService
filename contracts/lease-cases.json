@@ -1,0 +1,584 @@
+{
+  "version": 1,
+  "heldRule": "held(doc, now) = holder != null AND (until > now OR (holder.kind in ('live','parked') AND renewedAt > now - 30 min))",
+  "holderOwner": "<kind>:contract-other-host:999999:<uuid> (another host, so no same-host dead-pid rule applies)",
+  "mobile": "919000000777",
+  "states": {
+    "free_missing": null,
+    "free_null": {
+      "holder": null,
+      "untilMs": -3600000,
+      "renewedMs": -3660000
+    },
+    "live_fresh": {
+      "holder": "live",
+      "untilMs": 300000,
+      "renewedMs": -60000
+    },
+    "live_stale": {
+      "holder": "live",
+      "untilMs": -60000,
+      "renewedMs": -600000
+    },
+    "live_dead": {
+      "holder": "live",
+      "untilMs": -60000,
+      "renewedMs": -2400000
+    },
+    "parked_fresh": {
+      "holder": "parked",
+      "untilMs": 300000,
+      "renewedMs": -60000
+    },
+    "parked_stale": {
+      "holder": "parked",
+      "untilMs": -60000,
+      "renewedMs": -600000
+    },
+    "parked_dead": {
+      "holder": "parked",
+      "untilMs": -60000,
+      "renewedMs": -2400000
+    },
+    "cms_fresh": {
+      "holder": "cms",
+      "untilMs": 60000,
+      "renewedMs": -30000
+    },
+    "cms_expired": {
+      "holder": "cms",
+      "untilMs": -1000,
+      "renewedMs": -180000
+    }
+  },
+  "requesters": {
+    "cms_acquire": {
+      "repo": "cms",
+      "yes": "take",
+      "no": "refuse",
+      "what": "CMS acquireCmsPoolLease (pool key lease)"
+    },
+    "cms_busy": {
+      "repo": "cms",
+      "yes": "free",
+      "no": "busy",
+      "what": "CMS checkPoolSessionInUse (default-connect verdict), pool doc inUse false, no parked episode"
+    },
+    "parked_acquire": {
+      "repo": "tp",
+      "yes": "take",
+      "no": "refuse",
+      "what": "TP acquireParkedLease"
+    },
+    "live_acquire": {
+      "repo": "tp",
+      "yes": "take",
+      "no": "no_take",
+      "what": "TP acquireLiveLease from another host, holder never releases, short waits"
+    },
+    "picker": {
+      "repo": "tp",
+      "yes": "pick",
+      "no": "skip",
+      "what": "TP promote picker lease filter"
+    }
+  },
+  "cases": [
+    {
+      "id": "cms_acquire:free_missing",
+      "repo": "cms",
+      "requester": "cms_acquire",
+      "state": "free_missing",
+      "held": false,
+      "expect": "take"
+    },
+    {
+      "id": "cms_acquire:free_null",
+      "repo": "cms",
+      "requester": "cms_acquire",
+      "state": "free_null",
+      "held": false,
+      "expect": "take"
+    },
+    {
+      "id": "cms_acquire:live_fresh",
+      "repo": "cms",
+      "requester": "cms_acquire",
+      "state": "live_fresh",
+      "held": true,
+      "expect": "refuse"
+    },
+    {
+      "id": "cms_acquire:live_stale",
+      "repo": "cms",
+      "requester": "cms_acquire",
+      "state": "live_stale",
+      "held": true,
+      "expect": "refuse"
+    },
+    {
+      "id": "cms_acquire:live_dead",
+      "repo": "cms",
+      "requester": "cms_acquire",
+      "state": "live_dead",
+      "held": false,
+      "expect": "take"
+    },
+    {
+      "id": "cms_acquire:parked_fresh",
+      "repo": "cms",
+      "requester": "cms_acquire",
+      "state": "parked_fresh",
+      "held": true,
+      "expect": "refuse"
+    },
+    {
+      "id": "cms_acquire:parked_stale",
+      "repo": "cms",
+      "requester": "cms_acquire",
+      "state": "parked_stale",
+      "held": true,
+      "expect": "refuse",
+      "pin": {
+        "id": "L1",
+        "stage": "2a",
+        "today": "take"
+      }
+    },
+    {
+      "id": "cms_acquire:parked_dead",
+      "repo": "cms",
+      "requester": "cms_acquire",
+      "state": "parked_dead",
+      "held": false,
+      "expect": "take"
+    },
+    {
+      "id": "cms_acquire:cms_fresh",
+      "repo": "cms",
+      "requester": "cms_acquire",
+      "state": "cms_fresh",
+      "held": true,
+      "expect": "refuse"
+    },
+    {
+      "id": "cms_acquire:cms_expired",
+      "repo": "cms",
+      "requester": "cms_acquire",
+      "state": "cms_expired",
+      "held": false,
+      "expect": "take"
+    },
+    {
+      "id": "cms_busy:free_missing",
+      "repo": "cms",
+      "requester": "cms_busy",
+      "state": "free_missing",
+      "held": false,
+      "expect": "free"
+    },
+    {
+      "id": "cms_busy:free_null",
+      "repo": "cms",
+      "requester": "cms_busy",
+      "state": "free_null",
+      "held": false,
+      "expect": "free"
+    },
+    {
+      "id": "cms_busy:live_fresh",
+      "repo": "cms",
+      "requester": "cms_busy",
+      "state": "live_fresh",
+      "held": true,
+      "expect": "busy"
+    },
+    {
+      "id": "cms_busy:live_stale",
+      "repo": "cms",
+      "requester": "cms_busy",
+      "state": "live_stale",
+      "held": true,
+      "expect": "busy"
+    },
+    {
+      "id": "cms_busy:live_dead",
+      "repo": "cms",
+      "requester": "cms_busy",
+      "state": "live_dead",
+      "held": false,
+      "expect": "free"
+    },
+    {
+      "id": "cms_busy:parked_fresh",
+      "repo": "cms",
+      "requester": "cms_busy",
+      "state": "parked_fresh",
+      "held": true,
+      "expect": "busy"
+    },
+    {
+      "id": "cms_busy:parked_stale",
+      "repo": "cms",
+      "requester": "cms_busy",
+      "state": "parked_stale",
+      "held": true,
+      "expect": "busy",
+      "pin": {
+        "id": "L1",
+        "stage": "2a",
+        "today": "free"
+      }
+    },
+    {
+      "id": "cms_busy:parked_dead",
+      "repo": "cms",
+      "requester": "cms_busy",
+      "state": "parked_dead",
+      "held": false,
+      "expect": "free"
+    },
+    {
+      "id": "cms_busy:cms_fresh",
+      "repo": "cms",
+      "requester": "cms_busy",
+      "state": "cms_fresh",
+      "held": true,
+      "expect": "busy"
+    },
+    {
+      "id": "cms_busy:cms_expired",
+      "repo": "cms",
+      "requester": "cms_busy",
+      "state": "cms_expired",
+      "held": false,
+      "expect": "free"
+    },
+    {
+      "id": "parked_acquire:free_missing",
+      "repo": "tp",
+      "requester": "parked_acquire",
+      "state": "free_missing",
+      "held": false,
+      "expect": "take"
+    },
+    {
+      "id": "parked_acquire:free_null",
+      "repo": "tp",
+      "requester": "parked_acquire",
+      "state": "free_null",
+      "held": false,
+      "expect": "take"
+    },
+    {
+      "id": "parked_acquire:live_fresh",
+      "repo": "tp",
+      "requester": "parked_acquire",
+      "state": "live_fresh",
+      "held": true,
+      "expect": "refuse"
+    },
+    {
+      "id": "parked_acquire:live_stale",
+      "repo": "tp",
+      "requester": "parked_acquire",
+      "state": "live_stale",
+      "held": true,
+      "expect": "refuse",
+      "pin": {
+        "id": "L1",
+        "stage": "2a",
+        "today": "take"
+      }
+    },
+    {
+      "id": "parked_acquire:live_dead",
+      "repo": "tp",
+      "requester": "parked_acquire",
+      "state": "live_dead",
+      "held": false,
+      "expect": "take"
+    },
+    {
+      "id": "parked_acquire:parked_fresh",
+      "repo": "tp",
+      "requester": "parked_acquire",
+      "state": "parked_fresh",
+      "held": true,
+      "expect": "refuse"
+    },
+    {
+      "id": "parked_acquire:parked_stale",
+      "repo": "tp",
+      "requester": "parked_acquire",
+      "state": "parked_stale",
+      "held": true,
+      "expect": "refuse",
+      "pin": {
+        "id": "L1",
+        "stage": "2a",
+        "today": "take"
+      }
+    },
+    {
+      "id": "parked_acquire:parked_dead",
+      "repo": "tp",
+      "requester": "parked_acquire",
+      "state": "parked_dead",
+      "held": false,
+      "expect": "take"
+    },
+    {
+      "id": "parked_acquire:cms_fresh",
+      "repo": "tp",
+      "requester": "parked_acquire",
+      "state": "cms_fresh",
+      "held": true,
+      "expect": "refuse"
+    },
+    {
+      "id": "parked_acquire:cms_expired",
+      "repo": "tp",
+      "requester": "parked_acquire",
+      "state": "cms_expired",
+      "held": false,
+      "expect": "take"
+    },
+    {
+      "id": "live_acquire:free_missing",
+      "repo": "tp",
+      "requester": "live_acquire",
+      "state": "free_missing",
+      "held": false,
+      "expect": "take"
+    },
+    {
+      "id": "live_acquire:free_null",
+      "repo": "tp",
+      "requester": "live_acquire",
+      "state": "free_null",
+      "held": false,
+      "expect": "take"
+    },
+    {
+      "id": "live_acquire:live_fresh",
+      "repo": "tp",
+      "requester": "live_acquire",
+      "state": "live_fresh",
+      "held": true,
+      "expect": "no_take",
+      "pin": {
+        "id": "D1.1",
+        "stage": "2b",
+        "today": "take"
+      }
+    },
+    {
+      "id": "live_acquire:live_stale",
+      "repo": "tp",
+      "requester": "live_acquire",
+      "state": "live_stale",
+      "held": true,
+      "expect": "no_take",
+      "pin": {
+        "id": "L1",
+        "stage": "2a",
+        "today": "take"
+      }
+    },
+    {
+      "id": "live_acquire:live_dead",
+      "repo": "tp",
+      "requester": "live_acquire",
+      "state": "live_dead",
+      "held": false,
+      "expect": "take"
+    },
+    {
+      "id": "live_acquire:parked_fresh",
+      "repo": "tp",
+      "requester": "live_acquire",
+      "state": "parked_fresh",
+      "held": true,
+      "expect": "no_take",
+      "pin": {
+        "id": "A0.2",
+        "stage": "3",
+        "today": "take"
+      }
+    },
+    {
+      "id": "live_acquire:parked_stale",
+      "repo": "tp",
+      "requester": "live_acquire",
+      "state": "parked_stale",
+      "held": true,
+      "expect": "no_take",
+      "pin": {
+        "id": "L1",
+        "stage": "2a",
+        "today": "take"
+      }
+    },
+    {
+      "id": "live_acquire:parked_dead",
+      "repo": "tp",
+      "requester": "live_acquire",
+      "state": "parked_dead",
+      "held": false,
+      "expect": "take"
+    },
+    {
+      "id": "live_acquire:cms_fresh",
+      "repo": "tp",
+      "requester": "live_acquire",
+      "state": "cms_fresh",
+      "held": true,
+      "expect": "no_take"
+    },
+    {
+      "id": "live_acquire:cms_expired",
+      "repo": "tp",
+      "requester": "live_acquire",
+      "state": "cms_expired",
+      "held": false,
+      "expect": "take"
+    },
+    {
+      "id": "picker:free_missing",
+      "repo": "tp",
+      "requester": "picker",
+      "state": "free_missing",
+      "held": false,
+      "expect": "pick"
+    },
+    {
+      "id": "picker:free_null",
+      "repo": "tp",
+      "requester": "picker",
+      "state": "free_null",
+      "held": false,
+      "expect": "pick"
+    },
+    {
+      "id": "picker:live_fresh",
+      "repo": "tp",
+      "requester": "picker",
+      "state": "live_fresh",
+      "held": true,
+      "expect": "skip"
+    },
+    {
+      "id": "picker:live_stale",
+      "repo": "tp",
+      "requester": "picker",
+      "state": "live_stale",
+      "held": true,
+      "expect": "skip",
+      "pin": {
+        "id": "L2",
+        "stage": "2a",
+        "today": "pick"
+      }
+    },
+    {
+      "id": "picker:live_dead",
+      "repo": "tp",
+      "requester": "picker",
+      "state": "live_dead",
+      "held": false,
+      "expect": "pick"
+    },
+    {
+      "id": "picker:parked_fresh",
+      "repo": "tp",
+      "requester": "picker",
+      "state": "parked_fresh",
+      "held": true,
+      "expect": "skip",
+      "pin": {
+        "id": "L2",
+        "stage": "2a",
+        "today": "pick"
+      }
+    },
+    {
+      "id": "picker:parked_stale",
+      "repo": "tp",
+      "requester": "picker",
+      "state": "parked_stale",
+      "held": true,
+      "expect": "skip",
+      "pin": {
+        "id": "L2",
+        "stage": "2a",
+        "today": "pick"
+      }
+    },
+    {
+      "id": "picker:parked_dead",
+      "repo": "tp",
+      "requester": "picker",
+      "state": "parked_dead",
+      "held": false,
+      "expect": "pick"
+    },
+    {
+      "id": "picker:cms_fresh",
+      "repo": "tp",
+      "requester": "picker",
+      "state": "cms_fresh",
+      "held": true,
+      "expect": "skip",
+      "pin": {
+        "id": "L2",
+        "stage": "2a",
+        "today": "pick"
+      }
+    },
+    {
+      "id": "picker:cms_expired",
+      "repo": "tp",
+      "requester": "picker",
+      "state": "cms_expired",
+      "held": false,
+      "expect": "pick"
+    },
+    {
+      "id": "cms_acquire:key_free",
+      "repo": "cms",
+      "requester": "cms_acquire",
+      "state": "free_missing",
+      "leaseId": "key:A",
+      "held": false,
+      "expect": "take",
+      "pin": {
+        "id": "D1.3",
+        "stage": "1",
+        "today": "refuse"
+      }
+    },
+    {
+      "id": "cms_acquire:key_cms_fresh",
+      "repo": "cms",
+      "requester": "cms_acquire",
+      "state": "cms_fresh",
+      "leaseId": "key:A",
+      "held": true,
+      "expect": "refuse"
+    }
+  ],
+  "fenced": [
+    {
+      "id": "release_after_takeover",
+      "what": "a holder whose lease another holder took (new fence) releases: the doc keeps the new holder",
+      "expect": "unchanged"
+    },
+    {
+      "id": "renew_after_expiry",
+      "what": "renew by the owner after until passed matches nothing",
+      "expect": "lost",
+      "repo": "tp"
+    }
+  ]
+}

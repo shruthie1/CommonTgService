@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "collection": "accountLeases",
+  "id": "canonical mobile (no '+') for a pool key, or 'key:<keyId>' for a backup key",
+  "fields": ["_id", "holder", "until", "fence", "acquiredAt", "renewedAt", "preemptRequested", "gcAt", "floodUntil", "floodCount", "peerFloodAt", "connectsDay", "connectsToday", "repliesDay", "repliesToday", "lastLiveRelease"],
+  "holderFields": ["kind", "owner", "app", "clientId", "build"],
+  "writtenOnAcquire": ["_id", "holder", "until", "fence", "acquiredAt", "renewedAt", "preemptRequested", "gcAt"],
+  "holderBuild": { "rule": "every holder writes holder.build (design stage 2a)", "pin": { "cms": { "id": "A0.1", "stage": "2a", "today": "CMS holder has no build" } } }
+}

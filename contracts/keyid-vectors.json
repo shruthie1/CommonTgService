@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "rule": "keyId = sha256 hex of the 256-byte auth key decoded from the StringSession. Never the session string.",
+  "keys": {
+    "A": "704fcf54d788faed5ef1837c074c519775330272d2e334833dc772e1eaf58241",
+    "B": "329a90e939b72315cd0fca45675cc88300015af3e061895c080207a6f12dca2f"
+  },
+  "vectors": [
+    {
+      "name": "A-gramjs-dc2-443",
+      "session": "1AgAOMTQ5LjE1NC4xNjcuNTEBu96gZsh4jlKB81vhKwVtCFN/UQrEIyElEF6AbrkKEpP4oDhV+bNaNSrRb638ugp9gFhlZO0CxdR7HvVq6unbUtyS8OhiOkZQ68Q6r0/X5TzF7vY1xn6bDsxVMqAYlbxE7ZXLZGYQ/vQSbgflDHZBCka9pUIhinRQ+mZFmaHt05dVVpwDlt16JMH6DUT3edmmAKwLmQUi2S7QQBikYmDyXNdacRvJ17GBwiGdRmFqH5nTuDuy8ElriSp87NVsIYnRFE4JblvZOm6Aw2m618kq0Kzymsgpn2wKBK7HeyqKaKpi8s7nr4gscqgipLTKYuF97do0o9BRP/k8sRjt1VLBj6Y=",
+      "key": "A"
+    },
+    {
+      "name": "A-gramjs-dc4-80",
+      "session": "1BAAOMTQ5LjE1NC4xNjcuOTEAUN6gZsh4jlKB81vhKwVtCFN/UQrEIyElEF6AbrkKEpP4oDhV+bNaNSrRb638ugp9gFhlZO0CxdR7HvVq6unbUtyS8OhiOkZQ68Q6r0/X5TzF7vY1xn6bDsxVMqAYlbxE7ZXLZGYQ/vQSbgflDHZBCka9pUIhinRQ+mZFmaHt05dVVpwDlt16JMH6DUT3edmmAKwLmQUi2S7QQBikYmDyXNdacRvJ17GBwiGdRmFqH5nTuDuy8ElriSp87NVsIYnRFE4JblvZOm6Aw2m618kq0Kzymsgpn2wKBK7HeyqKaKpi8s7nr4gscqgipLTKYuF97do0o9BRP/k8sRjt1VLBj6Y=",
+      "key": "A"
+    },
+    {
+      "name": "A-telethon-352",
+      "session": "1ApWapzMBu96gZsh4jlKB81vhKwVtCFN/UQrEIyElEF6AbrkKEpP4oDhV+bNaNSrRb638ugp9gFhlZO0CxdR7HvVq6unbUtyS8OhiOkZQ68Q6r0/X5TzF7vY1xn6bDsxVMqAYlbxE7ZXLZGYQ/vQSbgflDHZBCka9pUIhinRQ+mZFmaHt05dVVpwDlt16JMH6DUT3edmmAKwLmQUi2S7QQBikYmDyXNdacRvJ17GBwiGdRmFqH5nTuDuy8ElriSp87NVsIYnRFE4JblvZOm6Aw2m618kq0Kzymsgpn2wKBK7HeyqKaKpi8s7nr4gscqgipLTKYuF97do0o9BRP/k8sRjt1VLBj6Y=",
+      "key": "A"
+    },
+    {
+      "name": "A-gramjs-dc2-443-padded",
+      "session": "  1AgAOMTQ5LjE1NC4xNjcuNTEBu96gZsh4jlKB81vhKwVtCFN/UQrEIyElEF6AbrkKEpP4oDhV+bNaNSrRb638ugp9gFhlZO0CxdR7HvVq6unbUtyS8OhiOkZQ68Q6r0/X5TzF7vY1xn6bDsxVMqAYlbxE7ZXLZGYQ/vQSbgflDHZBCka9pUIhinRQ+mZFmaHt05dVVpwDlt16JMH6DUT3edmmAKwLmQUi2S7QQBikYmDyXNdacRvJ17GBwiGdRmFqH5nTuDuy8ElriSp87NVsIYnRFE4JblvZOm6Aw2m618kq0Kzymsgpn2wKBK7HeyqKaKpi8s7nr4gscqgipLTKYuF97do0o9BRP/k8sRjt1VLBj6Y=\n",
+      "key": "A"
+    },
+    {
+      "name": "B-gramjs-dc2-443",
+      "session": "1AgAOMTQ5LjE1NC4xNjcuNTEBuwBz5A75IPth8AjWlBN6NYlrFWzeuQ/6tRv/Mco5QYNSSAnzHmQaYe2PO8Q9ea7f7GtvVDRXcVTKNKyCPEDLeNeidAasVGLYlKdHCxCDJ7103V6D+sxxVGMGYU5+Ei8DEBAhZu9poWB47v/UDopnuGiu5F4xSdFz7njivVZC7NyNFQP96dlG0rHmvf9+T+nDg4VD76yohdv44jZHOpVzWgTUfwS2vS3jbcyh1AJUZD0ZzL5OELcOEpufy17IpcCBW2ABk/gpyG+WRNEphNKJoy+8WNCIGsbg/Cx5ltP/WT9Ht5vLkEl2ynmdpiQHIBdm/Y24l3SK6eU67JUikAh566s=",
+      "key": "B"
+    }
+  ],
+  "invalid": [
+    "",
+    "   ",
+    "not-a-session",
+    "2AgAOMTQ5LjE1NC4xNjcuNTEBu96gZsh4jlKB81vhKwVtCFN/UQrEIyElEF6AbrkKEpP4oDhV+bNaNSrRb638ugp9gFhlZO0CxdR7HvVq6unbUtyS8OhiOkZQ68Q6r0/X5TzF7vY1xn6bDsxVMqAYlbxE7ZXLZGYQ/vQSbgflDHZBCka9pUIhinRQ+mZFmaHt05dVVpwDlt16JMH6DUT3edmmAKwLmQUi2S7QQBikYmDyXNdacRvJ17GBwiGdRmFqH5nTuDuy8ElriSp87NVsIYnRFE4JblvZOm6Aw2m618kq0Kzymsgpn2wKBK7HeyqKaKpi8s7nr4gscqgipLTKYuF97do0o9BRP/k8sRjt1VLBj6Y="
+  ]
+}

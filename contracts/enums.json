@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "role": ["warming", "available", "main", "cooldown", "needs_key", "retired"],
+  "keyState": ["shared", "backed", "backup_missing", "pool_bad", "unrecoverable"],
+  "leaseKind": ["live", "parked", "cms"],
+  "reportClass": ["key_dead", "key_collision", "account_dead", "transient"],
+  "roleEventCause": ["key_collision", "pool_key_dead", "account_dead", "no_users_doc", "operator"]
+}
