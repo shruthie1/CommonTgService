@@ -101,6 +101,14 @@ describe('ClientService coverage', () => {
         };
         usersService = {
             search: jest.fn(async () => []),
+            // Every-status read (live and expired rows): the test's search rows, else the stored backup fixture the test
+            // configured on getOrEnsureDistinctUsersBackupSession for this mobile (swap scans read it, never log in).
+            findByMobileAnyStatus: jest.fn(async (mobile: string) => {
+                const rows = await usersService.search({ mobile });
+                if (rows.length) return rows;
+                const stored = await Promise.resolve(bufferClientService.getOrEnsureDistinctUsersBackupSession(mobile, '')).catch(() => null);
+                return stored?.mobile === mobile ? [stored] : [];
+            }),
             update: jest.fn(async () => 1),
             expireAccount: jest.fn(async () => undefined),
         };
@@ -411,7 +419,7 @@ describe('ClientService coverage', () => {
             isPermanentError.mockReturnValue(true);
             await service.setupClient('swap-2', { reason: 'SESSION_REVOKED' } as any);
             // Real retireReplacedMobile ran → cascades to usersService.expireAccount (external).
-            expect(usersService.expireAccount).toHaveBeenCalledWith('15558880010', 'SESSION_REVOKED');
+            expect(usersService.expireAccount).toHaveBeenCalledWith('15558880010', 'SESSION_REVOKED', undefined, { failedSession: 'sess' });
             // A no-buffer run must NOT burn the cooldown — otherwise a client whose buffers are only
             // temporarily cooling down stays un-swappable for 4 min after every failed attempt.
             expect((service as any).setupCooldownMap.has('swap-2')).toBe(false);
@@ -829,7 +837,7 @@ describe('ClientService coverage', () => {
             isPermanentError.mockReturnValue(true);
             await (service as any).handleReplacedClient({ clientId: 'arc-2', session: 's' } as any, '15554440010', false, true, 0, 'SESSION_REVOKED');
             // Real retireReplacedMobile ran → cascades to usersService.expireAccount (external).
-            expect(usersService.expireAccount).toHaveBeenCalledWith('15554440010', 'SESSION_REVOKED');
+            expect(usersService.expireAccount).toHaveBeenCalledWith('15554440010', 'SESSION_REVOKED', undefined, { failedSession: 's' });
             // It short-circuited before any archival write.
             expect(bufferClientService.createOrUpdate).not.toHaveBeenCalled();
         });
@@ -869,15 +877,15 @@ describe('ClientService coverage', () => {
             );
         });
 
-        it('marks buffer inactive when the old user document is missing (real cascade)', async () => {
+        it('old user document missing (no tgId either): pool return skipped, buffer parked inactive, never retired', async () => {
             await service.onModuleInit();
             usersService.search.mockResolvedValue([]);
             await (service as any).handleReplacedClient({ clientId: 'arc-5', session: 's' } as any, '15554440040', false, true, 0, undefined);
-            // No user doc → real retireReplacedMobile cascades to expireAccount with a descriptive reason.
-            expect(usersService.expireAccount).toHaveBeenCalledWith(
-                '15554440040',
-                expect.stringContaining('user document missing'),
-            );
+            // 2026-11-30 audit: a missing users doc is no proof the account is dead. No expire, no pool return.
+            expect(usersService.expireAccount).not.toHaveBeenCalled();
+            expect(bufferClientService.update).toHaveBeenCalledWith('15554440040', expect.objectContaining({
+                status: 'inactive', inUse: false, message: expect.stringContaining('Pool return skipped'),
+            }));
             expect(bufferClientService.createOrUpdate).not.toHaveBeenCalled();
         });
     });
@@ -913,21 +921,23 @@ describe('ClientService coverage', () => {
             expect(result!.mobile).toBe('m4');
         });
 
-        it('skips a candidate whose backup session is still duplicated, then accepts a distinct one', async () => {
+        // Owner rule 2026-11-30: a backup equal to the pool key is no backup, but never a reason to skip. The first
+        // candidate is taken with backupUser null; the cutover makes the backup.
+        it('a candidate whose stored backup equals its pool key is still taken (backupUser null)', async () => {
             await service.onModuleInit();
             // First call -> backup session equals the candidate session (still duplicated).
             // Second call -> a genuinely distinct backup session.
             bufferClientService.getOrEnsureDistinctUsersBackupSession
-                .mockResolvedValueOnce({ tgId: 't5', mobile: 'm5', session: 'dup-session' })
-                .mockResolvedValueOnce({ tgId: 't6', mobile: 'm6', session: 'really-distinct' });
+                .mockResolvedValueOnce({ tgId: 't5', mobile: '15557770005', session: 'dup-session' })
+                .mockResolvedValueOnce({ tgId: 't6', mobile: '15557770006', session: 'really-distinct' });
             const result = await (service as any).findSafeSetupBufferCandidate(
                 [
-                    { mobile: 'm5', session: 'dup-session' }, // backup === candidate session → skip (849-850)
-                    { mobile: 'm6', session: 'candidate6' },  // distinct backup → accept
+                    { mobile: '15557770005', session: 'dup-session' }, // backup === candidate session → skip (849-850)
+                    { mobile: '15557770006', session: 'candidate6' },  // distinct backup → accept
                 ],
                 'active-session',
             );
-            expect(result!.mobile).toBe('m6');
+            expect(result).toEqual(expect.objectContaining({ mobile: '15557770005', backupUser: null }));
         });
     });
 
@@ -1387,7 +1397,7 @@ describe('ClientService coverage', () => {
             bufferClientService.executeQuery.mockResolvedValue([]);
             isPermanentError.mockReturnValue(true);
             await (service as any).handleSetupClient('no-cand', { reason: 'SESSION_REVOKED' } as any);
-            expect(usersService.expireAccount).toHaveBeenCalledWith('15551110001', 'SESSION_REVOKED');
+            expect(usersService.expireAccount).toHaveBeenCalledWith('15551110001', 'SESSION_REVOKED', undefined, { failedSession: 's' });
         });
 
         it('returnOldClientToBufferPool marks the buffer inactive when days exceeds 35 (798 inactive arm)', async () => {

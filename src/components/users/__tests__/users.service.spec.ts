@@ -177,6 +177,21 @@ describe('UsersService (real Mongo)', () => {
     });
 
     // ── expireAccount ───────────────────────────────────────────────────────
+    // Owner 2026-11-30: a pool mobile's dead backup expires that row only, never the pool row.
+    describe('expireSessionRow', () => {
+        test('expires only the docs holding that session; no pool cascade, even for an account-wide reason', async () => {
+            const mobile = '919999000071';
+            await model.collection.insertOne({ mobile, session: 'pool-key', tgId: 't-a', expired: false });
+            await model.collection.insertOne({ mobile, session: 'backup-key', tgId: 't-a', expired: false });
+            await expect(service.expireSessionRow(mobile, 'backup-key', 'Backup keepalive: USER_DEACTIVATED_BAN')).resolves.toBe(1);
+            const docs = await model.find({ mobile }).lean();
+            expect(docs.find((d: any) => d.session === 'backup-key')!.expired).toBe(true);
+            expect(docs.find((d: any) => d.session === 'pool-key')!.expired).toBe(false);
+            expect(bufferClientService.markAsInactive).not.toHaveBeenCalled();
+            expect(promoteClientService.markAsInactive).not.toHaveBeenCalled();
+        });
+    });
+
     describe('expireAccount', () => {
         test('marks all docs for a mobile expired + cascades to buffer/promote', async () => {
             const mobile = '919999000001';
@@ -186,13 +201,14 @@ describe('UsersService (real Mongo)', () => {
             await model.collection.insertOne({ mobile, session: 's-a', tgId: 't-a', expired: false });
             await model.collection.insertOne({ mobile, session: 's-b', tgId: 't-b', expired: false });
 
-            await service.expireAccount(mobile, 'lost');
+            // Token-free reason: only an operator (or account-wide) verdict expires every doc (retire guard 2026-11-30).
+            await service.expireAccount(mobile, 'lost', undefined, { operator: true });
 
             const docs = await model.find({ mobile });
             expect(docs.length).toBe(2);
             expect(docs.every((d: any) => d.expired === true)).toBe(true);
-            expect(bufferClientService.markAsInactive).toHaveBeenCalledWith(mobile, 'lost', undefined, undefined);
-            expect(promoteClientService.markAsInactive).toHaveBeenCalledWith(mobile, 'lost', undefined, undefined);
+            expect(bufferClientService.markAsInactive).toHaveBeenCalledWith(mobile, 'lost', undefined, { operator: true });
+            expect(promoteClientService.markAsInactive).toHaveBeenCalledWith(mobile, 'lost', undefined, { operator: true });
         });
 
         test('a cutover opId is passed through to both pool cascades; without one the call is unchanged', async () => {
@@ -633,7 +649,7 @@ describe('UsersService (real Mongo)', () => {
     describe('delete', () => {
         test('found → expireAccount cascade', async () => {
             await seedUser({ tgId: 'del-1', mobile: '919999000040' });
-            await service.delete('del-1');
+            await service.delete('del-1', 'User deleted', { operator: true });
             const doc = await model.findOne({ mobile: '919999000040' });
             expect(doc.expired).toBe(true);
             expect(bufferClientService.markAsInactive).toHaveBeenCalled();

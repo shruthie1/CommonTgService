@@ -262,7 +262,7 @@ describe('Users API', () => {
         it('should set expired to true', async () => {
             const data = makeUserData();
             await service.create(data);
-            await service.delete(data.tgId);
+            await service.delete(data.tgId, 'User deleted', { operator: true }); // the PATCH :tgId/expire route
             const found = await service.findOne(data.tgId);
             expect(found.expired).toBe(true);
         });

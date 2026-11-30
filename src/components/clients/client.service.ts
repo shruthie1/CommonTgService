@@ -105,6 +105,8 @@ import {
   SwapProbeAcceptance,
   swapRetryReadFilter,
 } from './degraded-swap';
+import { isAccountWideReason, isSessionScopedReason, type RetireEvidence } from '../shared/session-retire-guard';
+import { acquireCmsPoolLease, type CmsLeaseAcquire, type LeaseDb } from '../shared/cms-pool-lease';
 
 // Configuration constants
 const CONFIG = {
@@ -196,7 +198,8 @@ export interface SwapMaintenanceResult {
 interface SafeSetupBufferCandidate {
   mobile: string;
   session: string;
-  backupUser: User;
+  /** Stored live distinct backup, or null: the swap never depends on it (owner 2026-11-30); the cutover makes one. */
+  backupUser: User | null;
   /** SpamBot verdict the candidate was accepted on (degraded tiers accept limited/harsh). */
   spamStatus?: SpamProbeResult['status'];
   limitedUntil?: Date | null;
@@ -1224,7 +1227,7 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
           reason: setupClientQueryDto.reason,
         });
         // Idempotent: an already retired main is not retired (or announced) again.
-        await this.retireReplacedMobile(existingClientMobile, setupClientQueryDto.reason);
+        await this.retireReplacedMobile(existingClientMobile, setupClientQueryDto.reason, undefined, this.replacedMainEvidence(setupClientQueryDto.reason, existingClient.session));
         existingRetired = true;
       }
       // An inconclusive-probe rejection (clean-only swap) is not a pool miss: SpamBot may be down, so tg-aut retries
@@ -1335,7 +1338,7 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
         returnOldToPool: setupClientQueryDto.archiveOld,
         formalities: setupClientQueryDto.formalities,
       });
-      await connectionManager.getClient(newBufferClient.mobile);
+      // updateClientSession connects the candidate's pool session itself, under a CMS lease (never users.session).
       await this.updateClientSession(newBufferClient.session, newBufferClient.mobile, clientId);
       for (const key of [...this.noBufferNoticeEpisodes]) {
         if (key.startsWith(`${clientId}:`)) this.noBufferNoticeEpisodes.delete(key);
@@ -1426,22 +1429,57 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
     if (!existingClient) throw new NotFoundException(`Client ${clientId} not found`);
     let newTelegramClient: TelegramManager;
     let cutoverCommitted = false;
+    // The candidate's POOL session (the key the new main runs on) under a CMS lease, closed right after getMe, before
+    // the commit and tg-aut's connect. Never users.session: that is the stored backup, the recovery path after the swap
+    // (2026-11-30 audit: the default lookup threw "User not found" when every users row was expired and blocked the cutover).
+    let poolLease: CmsLeaseAcquire | null = null;
+    let cmsConnectionClosed = false;
     try {
-      newTelegramClient = await connectionManager.getClient(newMobile, {
-        handler: true,
-        autoDisconnect: false,
-      });
+      if (candidateSession?.trim()) {
+        poolLease = await acquireCmsPoolLease((this.clientModel as unknown as { db?: LeaseDb })?.db, newMobile, { logger: this.logger as unknown as { warn(m: string): void } });
+        if (!poolLease.ok) {
+          throw new Error(`Cutover connect skipped for ${maskMobile(newMobile)}: the pool key is busy (cms lease ${poolLease.reason}${poolLease.detail ? ` ${poolLease.detail}` : ''})`);
+        }
+        newTelegramClient = await connectionManager.getClient(newMobile, {
+          handler: false,
+          autoDisconnect: false,
+          session: candidateSession.trim(),
+        });
+        poolLease.lease?.onLost(() => connectionManager.unregisterClient(newMobile));
+      } else {
+        newTelegramClient = await connectionManager.getClient(newMobile, {
+          handler: true,
+          autoDisconnect: false,
+        });
+      }
     } catch (error) {
+      await poolLease?.lease?.release();
       const errorDetails = parseError(error, `Failed to get Telegram client for NewMobile: ${newMobile}`, true);
       if (isPermanentError(errorDetails)) {
         // New mobile is permanently dead — retire everywhere (user + pools)
-        await this.usersService.expireAccount(newMobile, errorDetails.message);
+        // Evidence: the candidate's pool key this connect used (codex review 2026-11-30), never the users backup.
+        if (candidateSession?.trim()) await this.usersService.expireAccount(newMobile, errorDetails.message, undefined, { failedSession: candidateSession.trim() });
+        else await this.usersService.expireAccount(newMobile, errorDetails.message);
       }
       throw error;
     }
-    if (!newTelegramClient) throw new Error(`Failed to get Telegram client for NewMobile: ${newMobile}`);
+    if (!newTelegramClient) {
+      await poolLease?.lease?.release();
+      throw new Error(`Failed to get Telegram client for NewMobile: ${newMobile}`);
+    }
     try {
-      const me = await newTelegramClient.getMe();
+      let me: Awaited<ReturnType<TelegramManager['getMe']>>;
+      try {
+        me = await newTelegramClient.getMe();
+        if (poolLease?.ok) await this.ensureCutoverBackup(newMobile, candidateSession ?? '', newTelegramClient);
+      } finally {
+        if (poolLease?.ok) {
+          // Off the pool key before the commit and the deploy restart: tg-aut connects it next.
+          await connectionManager.unregisterClient(newMobile);
+          cmsConnectionClosed = true;
+          await poolLease.lease?.release();
+        }
+      }
       // Fetch buffer doc to get persona assignment
       const bufferDoc = await this.bufferClientService.findOne(newMobile);
       this.logger.debug(`[${clientId}] Loaded buffer persona assignment for cutover`, {
@@ -1511,7 +1549,11 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
       // Retire the new mobile on permanent failure (before cutover committed) so it's
       // expired everywhere and setupClient's catch can still distinguish via the now-inactive pool record.
       if (!cutoverCommitted && isPermanentError(errorDetails)) {
-        try { await this.usersService.expireAccount(newMobile, `Session update failed: ${errorDetails.message}`); } catch { }
+        // The only Telegram calls before the commit run on the candidate's pool key (connect, getMe).
+        try {
+          if (candidateSession?.trim()) await this.usersService.expireAccount(newMobile, `Session update failed: ${errorDetails.message}`, undefined, { failedSession: candidateSession.trim() });
+          else await this.usersService.expireAccount(newMobile, `Session update failed: ${errorDetails.message}`);
+        } catch { }
       }
       this.logger.error(
         `[${clientId}] Client session cutover failed`,
@@ -1520,7 +1562,7 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
       );
       throw error;
     } finally {
-      await connectionManager.unregisterClient(newMobile);
+      if (!cmsConnectionClosed) await connectionManager.unregisterClient(newMobile);
       this.telegramService.clearActiveClientSetup(newMobile);
       this.logger.debug(`[${clientId}] Cleared active setup state`, { newMobile: maskMobile(newMobile) });
     }
@@ -1640,20 +1682,45 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
     const roleOpId = this.cutoverRoleEventOpId(existingClient.clientId, swap?.swappedAt);
     try {
       if (this.isPermanentReplacementReason(reason)) {
-        await this.retireReplacedMobile(existingMobile, reason, roleOpId);
+        await this.retireReplacedMobile(existingMobile, reason, roleOpId, this.replacedMainEvidence(reason, existingClient.session));
         return;
       }
 
-      const existingClientUser = (await this.usersService.search({ mobile: existingMobile }))[0];
+      // Any status: an expired users backup is still this account's users doc (search() hides expired docs, and the
+      // old code then retired a live old main as "user document missing"; 2026-11-30 audit).
+      const usersDocs = ((await this.usersService.findByMobileAnyStatus(existingMobile)) ?? []) as User[];
+      let existingClientUser: User | undefined = usersDocs.find((u) => u?.expired !== true) ?? usersDocs[0];
       if (!existingClientUser) {
-        const reasonMessage = `Pool return failed: user document missing for replaced mobile ${existingMobile}`;
+        // No users doc at all: the pool doc still knows the account (tgId). Never retire a live main for this.
+        const poolTgId = (await this.bufferClientService.findOne(existingMobile, false).catch(() => null))?.tgId;
+        if (poolTgId) existingClientUser = { mobile: existingMobile, tgId: String(poolTgId), session: existingClient.session } as User;
+      }
+      if (!existingClientUser) {
+        const reasonMessage = `Pool return skipped: no users doc and no tgId for replaced mobile ${maskMobile(existingMobile)}`;
         this.logger.warn(reasonMessage);
-        await this.retireReplacedMobile(existingMobile, reasonMessage, roleOpId);
-        await this.notify({ severity: 'warning', title: 'Pool return', summary: 'User doc missing, buffer inactivated', fields: [{ label: 'Mobile', value: existingMobile }] });
+        await this.bufferClientService.update(existingMobile, { inUse: false, lastUsed: new Date(), status: 'inactive', message: reasonMessage });
+        this.recordRoleEvent({
+          mobile: existingMobile, clientId: existingClient.clientId, event: 'retired', pool: 'buffer', by: 'cms:pool-return-skipped',
+          reason: reasonMessage, opId: roleOpId, details: { permanent: false },
+        });
+        await this.notify({ severity: 'warning', title: 'Pool return', summary: 'No users doc and no tgId: buffer inactive (not expired)', fields: [{ label: 'Mobile', value: existingMobile }] });
         return;
       }
       if (formalities) {
-        await this.handleFormalities(existingMobile);
+        try {
+          await this.handleFormalities(existingMobile);
+        } catch (error) {
+          // Formalities run on the users session. Only an account-wide error (ban, deactivated, frozen) is about the
+          // account: that one still retires (outer catch). A dead users session or a transient error never retires
+          // the old main, whose own (pool) key is live: expire that users doc only (retire guard) and return it.
+          const message = parseError(error, `Formalities failed for ${maskMobile(existingMobile)}`, false).message;
+          if (isAccountWideReason(message) || isForeign2faError(error)) throw error;
+          if (isSessionScopedReason(message)) {
+            try { await this.usersService.expireAccount(existingMobile, `Formalities: ${message}`); } catch { /* best effort */ }
+          }
+          this.logger.warn(`Formalities failed for ${maskMobile(existingMobile)}; old main is not retired for it: ${message.split('\n')[0].slice(0, 160)}`);
+          await this.notify({ severity: 'warning', title: 'Formalities failed', summary: 'Old main still returned', fields: [{ label: 'Mobile', value: existingMobile }], details: message.substring(0, 300), detailsTitle: 'Error message' });
+        }
       } else {
         this.logger.log('Formalities skipped');
       }
@@ -1798,13 +1865,14 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
    * `roleOpId` (cutover callers only): the cutover's accountRoleEvents opId, passed through expireAccount to the
    * pool `retired` events so the old main's retirement links to the swap. Omitted = the call is unchanged.
    */
-  private async retireReplacedMobile(mobile: string, reason: string, roleOpId?: string | null): Promise<void> {
+  private async retireReplacedMobile(mobile: string, reason: string, roleOpId?: string | null, evidence?: RetireEvidence): Promise<void> {
     if (await this.isAlreadyRetired(mobile)) {
       this.logger.log(`Replaced account ${maskMobile(mobile)} is already retired; not retired or announced again`);
       return;
     }
     try {
-      if (roleOpId) await this.usersService.expireAccount(mobile, reason, { opId: roleOpId });
+      if (evidence) await this.usersService.expireAccount(mobile, reason, roleOpId ? { opId: roleOpId } : undefined, evidence);
+      else if (roleOpId) await this.usersService.expireAccount(mobile, reason, { opId: roleOpId });
       else await this.usersService.expireAccount(mobile, reason);
       this.logger.warn(`Replaced account retired (expired + pools deactivated)`, { mobile: maskMobile(mobile), reason: reason.substring(0, 160) });
       await this.notify({ severity: 'warning', title: 'Inactivated', fields: [{ label: 'Mobile', value: mobile }, { label: 'Reason', value: reason.substring(0, 120), code: false }] });
@@ -1812,6 +1880,35 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
       const errorDetails = parseError(error, `Failed to retire replaced account: ${mobile}`, false);
       this.logger.error(`Failed to retire replaced account ${maskMobile(mobile)}: ${errorDetails.message}`);
       await this.notify({ severity: 'error', title: 'Inactivate fail', fields: [{ label: 'Mobile', value: mobile }, { label: 'Reason', value: reason.substring(0, 100), code: false }], details: errorDetails.message.substring(0, 500), detailsTitle: 'Error message' });
+    }
+  }
+
+  /**
+   * Evidence for retiring a replaced main on its swap reason. tg-aut reports errors from the MAIN session (the pool
+   * key, clients.session). The rescue pass reason (main already found retired) is an account-level verdict.
+   */
+  private replacedMainEvidence(reason: string | undefined, mainSession: string | null | undefined): RetireEvidence | undefined {
+    if (reason && reason.startsWith(DEAD_MAIN_RESCUE_REASON)) return { accountWide: true };
+    return mainSession?.trim() ? { failedSession: mainSession.trim() } : undefined;
+  }
+
+  /**
+   * Owner rule 2026-11-30: keep a working backup, never depend on it. Still on the new main's pool client under the CMS
+   * lease: no live distinct backup -> log in a fresh one (code from 777000) and store it. Never throws, never blocks the
+   * cutover; a miss logs `users-session kind=backup_retry_needed` for the pool health check to retry.
+   */
+  private async ensureCutoverBackup(mobile: string, poolSession: string, manager: TelegramManager): Promise<void> {
+    try {
+      if (!manager?.client || !poolSession.trim()) throw new Error('no pool client');
+      const result = await this.bufferClientService.repairExpiredBackup(mobile, poolSession.trim(), manager.client);
+      if (result === 'repaired' || result === 'none_needed') return;
+      this.logger.warn(`users-session kind=backup_retry_needed mobile=${maskMobile(mobile)} reason=${result}: cutover continues on the pool session`);
+    } catch (error) {
+      // A foreign 2FA found by the backup login retires the account (owner rule; dropForeign2fa already ran): it must
+      // never become the new main, so the cutover stops (codex review 2026-11-30). Anything else: carry on.
+      if (isForeign2faError(error)) throw error;
+      const message = parseError(error, `cutoverBackup:${maskMobile(mobile)}`, false).message.split('\n')[0].slice(0, 160);
+      this.logger.warn(`users-session kind=backup_retry_needed mobile=${maskMobile(mobile)} reason=error: ${message}; cutover continues on the pool session`);
     }
   }
 
@@ -1875,7 +1972,15 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
     let existingBufferClient: Awaited<ReturnType<BufferClientService['findOne']>> | null = null;
     let returnHealth: ReturnType<typeof poolHealthFields> | null = null;
     try {
-      await this.assertDistinctUserBackupSession(existingMobile, existingClient.session);
+      try {
+        await this.assertDistinctUserBackupSession(existingMobile, existingClient.session);
+      } catch (error) {
+        // Never depend on the backup (owner rule 2026-11-30). A foreign 2FA or account-wide verdict still retires (outer
+        // catch); anything else returns the old main and leaves the backup to the pool health check.
+        const message = parseError(error, `returnBackup:${maskMobile(existingMobile)}`, false).message;
+        if (isForeign2faError(error) || isAccountWideReason(message)) throw error;
+        this.logger.warn(`users-session kind=backup_retry_needed mobile=${maskMobile(existingMobile)}: ${message.split('\n')[0].slice(0, 160)}; old main still returned`);
+      }
       existingBufferClient = await this.bufferClientService.findOne(existingMobile, false);
       // Reader R6 of the account split (S2): the limit end comes from the buffer doc, or behind ACCOUNT_HEALTH_READ from
       // a newer accountHealth verdict (off = the buffer doc, no extra read; shadow compares in the background).
@@ -1950,7 +2055,8 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
       // Foreign 2FA (owner rule): the backup login already dropped the mobile. Retire, never release it back.
       if (isPermanentError(errorDetails) || isForeign2faError(error) || isForeign2faError(errorDetails.message)) {
         this.logger.log('Marking replaced buffer inactive:', maskMobile(existingMobile));
-        await this.retireReplacedMobile(existingMobile, errorDetails.message, roleOpId);
+        const foreign = isForeign2faError(error) || isForeign2faError(errorDetails.message);
+        await this.retireReplacedMobile(existingMobile, errorDetails.message, roleOpId, foreign ? { accountWide: true } : undefined);
         // await this.bufferClientService.remove(existingClientUser.mobile, 'Deactivated user');
       } else {
         // Transient failure: the cutover already happened, so the old primary is no longer
@@ -2046,15 +2152,18 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
           }
           backupChecks += 1;
         }
-        const backupUser = probeBudget.jobPass
-          ? await this.storedDistinctBackup(candidate.mobile, candidate.session)
-          : await this.assertDistinctUserBackupSession(candidate.mobile, candidate.session);
-        if (!backupUser?.session?.trim() || backupUser.session.trim() === candidate.session.trim()) {
-          this.logger.warn(`Skipping setup candidate ${maskMobile(candidate.mobile)}: ${probeBudget.jobPass ? 'no stored distinct backup session (job passes never create one)' : 'backup session is still duplicated'}`);
+        // Owner rule 2026-11-30: keep a working backup, never depend on it. No live backup is no reason to skip: the
+        // cutover logs in a fresh one on the pool client (under the CMS lease) and a failure there never blocks it.
+        const { user: backupUser, noUsersRow } = await this.storedDistinctBackup(candidate.mobile, candidate.session);
+        if (noUsersRow) {
+          this.logger.warn(`Skipping setup candidate ${maskMobile(candidate.mobile)}: no users row (nothing is invented)`);
           continue;
         }
+        if (!backupUser) this.logger.warn(`users-session kind=backup_missing mobile=${maskMobile(candidate.mobile)}: swap candidate kept; the cutover makes a fresh backup`);
         probeBudget.lastVerdict = undefined;
-        if (!(await this.isSpamSafeForSwap(candidate, probeBudget, accept))) continue;
+        // No live backup: probe on the candidate's pool key under the CMS lease, never the default users row (an
+        // expired row fails, a row holding the pool key would connect it unleased; codex review 2026-11-30).
+        if (!(await this.isSpamSafeForSwap(candidate, probeBudget, accept, backupUser ? undefined : candidate.session))) continue;
         // A sibling's setup may have registered this mobile while we probed it.
         if (this.setupOwnedByAnotherClient(candidate.mobile, probeBudget.clientId)) {
           this.logger.warn(`Skipping setup candidate ${maskMobile(candidate.mobile)}: taken by another client's setup during the probe`);
@@ -2097,10 +2206,23 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
    * Job passes: the users doc's STORED backup session, if it differs from the candidate's own.
    * Read-only (getOrEnsureDistinctUsersBackupSession may connect and create a session).
    */
-  private async storedDistinctBackup(mobile: string, candidateSession: string): Promise<User | null> {
-    const user = (await this.usersService.findByMobileAnyStatus(mobile))?.[0];
+  /**
+   * The candidate's live, distinct users backup (null: none). noUsersRow: the mobile has no users row at all (no 2FA or
+   * tgId record; not a dead backup), so it is no swap candidate. An unreadable lookup is "no backup", never a skip:
+   * the backup is never a dependency (owner 2026-11-30).
+   */
+  private async storedDistinctBackup(mobile: string, candidateSession: string): Promise<{ user: User | null; noUsersRow: boolean }> {
+    let rows: User[];
+    try {
+      rows = ((await this.usersService.findByMobileAnyStatus(mobile)) ?? []) as User[];
+    } catch (error) {
+      this.logger.warn(`users-session kind=backup_lookup_error mobile=${maskMobile(mobile)}: ${parseError(error, '', false).message}`);
+      return { user: null, noUsersRow: false };
+    }
+    // A live row only: an expired row's key was retired, so it is no backup (2026-11-30).
+    const user = rows.find((u) => u?.expired !== true);
     const backup = user?.session?.trim();
-    return user && backup && backup !== candidateSession.trim() ? user : null;
+    return { user: user && backup && backup !== candidateSession.trim() ? user : null, noUsersRow: rows.length === 0 };
   }
 
   /** SpamBot-skipped swap candidates as a Mobile / Reason table (empty when none). */
@@ -2122,6 +2244,7 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
     candidate: { mobile: string; availableDate?: string; spamStatus?: string; spamCheckedAt?: Date | string | null },
     budget: SetupProbeBudget,
     accept: SwapProbeAcceptance = {},
+    poolProbeSession?: string,
   ): Promise<boolean> {
     // Reader R7 of the account split (S2): freshness by the last verdict (accountHealth.verdictAt behind
     // ACCOUNT_HEALTH_READ; off = the candidate's own spamCheckedAt, no extra read).
@@ -2145,10 +2268,20 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
     budget.remaining -= 1;
     const startedAt = Date.now();
     let result: SpamProbeResult;
+    let probeLease: CmsLeaseAcquire | null = null;
     try {
-      result = await probeSpamBot(candidate.mobile, { totalTimeoutMs: probeTimeoutMs });
+      if (poolProbeSession?.trim()) {
+        probeLease = await acquireCmsPoolLease((this.clientModel as unknown as { db?: LeaseDb })?.db, candidate.mobile, { logger: this.logger as unknown as { warn(m: string): void } });
+        result = probeLease.ok
+          ? await probeSpamBot(candidate.mobile, { totalTimeoutMs: probeTimeoutMs, session: poolProbeSession.trim() })
+          : { status: 'unknown', limitedUntil: null, busy: true, error: `pool key busy (cms lease ${probeLease.reason})` };
+      } else {
+        result = await probeSpamBot(candidate.mobile, { totalTimeoutMs: probeTimeoutMs });
+      }
     } catch (error) {
       result = { status: 'unknown', limitedUntil: null, error: error instanceof Error ? error.message : String(error) };
+    } finally {
+      await probeLease?.lease?.release();
     }
     budget.spentMs += Date.now() - startedAt;
 
@@ -2309,7 +2442,7 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
 
   /**
    * Degraded tiers 2-4, in the given order, sharing one probe budget. Returns the first candidate
-   * that passes the users check (not expired, 2FA on), the distinct-backup-session check and the
+   * that passes the users check (2FA on) and the
    * tier's SpamBot acceptance (frozen / unreachable accounts are always rejected).
    */
   private async findDegradedCandidate(
@@ -2353,8 +2486,7 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
   /**
    * Tier 2: a same-persona sibling (same dbcoll, other clientId) lends one tier-1-eligible spare,
    * only while it keeps >= SIBLING_MIN_SPARES_AFTER USABLE spares. Usable = the tier-1 query plus
-   * the users checks (doc present, not expired, 2FA on) and a stored backup session distinct from
-   * the spare's own session, i.e. everything a real tier-1 pick checks except the SpamBot probe.
+   * the users check (doc present, 2FA on), i.e. everything a real tier-1 pick checks except the SpamBot probe.
    * Spares it might lose to a failed probe are counted as lost, so only the first
    * (usable - SIBLING_MIN_SPARES_AFTER) are ever tried.
    */
@@ -2400,8 +2532,7 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
 
   /**
    * Spares a swap could use, counted without a probe (owner review 2026-11-21): the tier-1 query (due), the R3
-   * re-check, a users doc (present, not expired, 2FA on) with a STORED backup session distinct from the row's own,
-   * and no open parked episode. The refill pre-check and the sibling lender count both use it, so a stale-harsh or
+   * re-check, a users doc with 2FA on (never the backup's state: owner rule 2026-11-30) and no open parked episode. The refill pre-check and the sibling lender count both use it, so a stale-harsh or
    * lifted-limited row (re-probed at swap time) counts as a spare, as it does for the tier-1 scan.
    */
   private async usableSpares(
@@ -2416,7 +2547,7 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
     );
     const r3Mode = accountFacetReadMode('health', 'R3');
     const rows = r3Mode === 'off' ? scanned : await this.recheckSpamEligible(r3Mode, scanned);
-    const serving = await this.filterServingUsers(rows, { requireDistinctBackup: true });
+    const serving = await this.filterServingUsers(rows);
     if (!serving.some((row) => parkedCanonicalMobile(row.mobile) !== null)) return serving;
     const parkedOpen = await this.parkedOpenOnce(budget);
     return parkedOpen.size ? serving.filter((row) => !parkedOpen.has(parkedCanonicalMobile(row.mobile) ?? '')) : serving;
@@ -2438,22 +2569,19 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
   }
 
   /**
-   * Degraded tiers only: keep candidates whose users doc exists, is not expired and has 2FA on.
-   * requireDistinctBackup (sibling spare count) also needs a stored backup session that differs
-   * from the candidate's own session; read-only, it never creates one.
+   * Degraded tiers and the spare count: keep candidates whose users doc exists with 2FA on. Never the backup's state
+   * (owner rule 2026-11-30: never depend on the backup). Read-only.
    */
-  private async filterServingUsers<T extends { mobile: string; session?: string }>(
-    candidates: T[],
-    opts: { requireDistinctBackup?: boolean } = {},
-  ): Promise<T[]> {
+  private async filterServingUsers<T extends { mobile: string; session?: string }>(candidates: T[]): Promise<T[]> {
     const kept: T[] = [];
     for (const candidate of candidates) {
       try {
-        const user = (await this.usersService.findByMobileAnyStatus(candidate.mobile))?.[0];
-        const backup = user?.session?.trim();
-        const backupOk = !opts.requireDistinctBackup || (!!backup && backup !== (candidate.session || '').trim());
-        if (user && user.expired !== true && user.twoFA === true && backupOk) kept.push(candidate);
-        else this.logger.warn(`Skipping degraded candidate ${maskMobile(candidate.mobile)}: users doc missing, expired, without 2FA${opts.requireDistinctBackup ? ' or without a distinct backup session' : ''}`);
+        // Owner rule 2026-11-30: never depend on the backup. An expired row or no live backup does not reject (the
+        // cutover makes a fresh one); the account's 2FA fact, kept on its users rows, still does.
+        const users = (await this.usersService.findByMobileAnyStatus(candidate.mobile)) ?? [];
+        const user = users.find((u) => u?.expired !== true) ?? users[0];
+        if (user && user.twoFA === true) kept.push(candidate);
+        else this.logger.warn(`Skipping degraded candidate ${maskMobile(candidate.mobile)}: users doc missing or without 2FA`);
       } catch (error) {
         this.logger.warn(`Skipping degraded candidate ${maskMobile(candidate.mobile)}: users lookup failed (${parseError(error, '', false).message})`);
       }

@@ -28,7 +28,7 @@ import { BufferClientService } from '../buffer-clients/buffer-client.service';
 import { PromoteClientService } from '../promote-clients/promote-client.service';
 import { escapeTelegramHtml } from '../../utils/rich-message';
 import { maskMobile } from '../monitor/monitor-util';
-import { isSessionScopedReason, RetireEvidence, retireEvidenceFor, sameSessionKey } from '../shared/session-retire-guard';
+import { isAccountWideReason, isSessionScopedReason, RetireEvidence, retireEvidenceFor, sameSessionKey } from '../shared/session-retire-guard';
 
 /**
  * Recency order for the several `users` docs one mobile can have (a number re-registers after
@@ -101,15 +101,19 @@ export class UsersService {
     const canonicalMobile = this.canonicalMobile(mobile);
     // Retire guard (session-retire-guard.ts): which session failed. Callers that know pass it; otherwise the
     // session the connection manager last used for this mobile (the users session) is the one that failed.
-    const ev = this.retireEvidence(canonicalMobile, evidence);
-    const sessionScoped = !ev?.operator && isSessionScopedReason(reason);
+    const ev = this.retireEvidence(canonicalMobile, evidence, reason);
+    const sessionScoped = isSessionScopedReason(reason);
+    // Every users doc: operator, an account-wide token, or the caller's account-level verdict for a token-free reason.
+    // A token-free reason alone ("Client retired", "Permanent error during enrollment") says nothing about the
+    // account: same rule as a session-scoped one (2026-11-30 audit: it expired live backups).
+    const expireAll = !!ev?.operator || isAccountWideReason(reason) || (!sessionScoped && !!ev?.accountWide);
 
     // 1. Users docs. The users collection stores one doc per session (not per person). An account-wide
     //    reason (ban, deactivated, deleted, cutover) expires every doc. A session-scoped reason
     //    (AUTH_KEY_UNREGISTERED, SESSION_REVOKED, ...) kills one key only: expire just the docs holding
     //    that key. Unknown key: expire nothing (fail closed; the next connect gives the evidence).
     try {
-      if (!sessionScoped) {
+      if (expireAll) {
         await this.userModel
           .updateMany({ mobile: canonicalMobile }, { $set: { expired: true } })
           .exec();
@@ -123,7 +127,7 @@ export class UsersService {
         }
         this.logger.warn(`retire-guard kind=users_session_only mobile=${maskMobile(canonicalMobile)} expired=${ids.length} of=${docs.length}`);
       } else {
-        this.logger.warn(`retire-guard kind=users_skipped why=failed_session_unknown mobile=${maskMobile(canonicalMobile)}`);
+        this.logger.warn(`retire-guard kind=users_skipped why=${sessionScoped ? 'failed_session_unknown' : 'reason_unscoped'} mobile=${maskMobile(canonicalMobile)}`);
       }
     } catch (error) {
       this.logger.error(`expireAccount: failed to mark user ${maskMobile(canonicalMobile)} expired: ${error instanceof Error ? error.message : String(error)}`);
@@ -154,9 +158,25 @@ export class UsersService {
     ]);
   }
 
+  /**
+   * Expire only the users docs of `mobile` that hold `session`. No pool cascade, whatever the reason (owner 2026-11-30:
+   * a pool mobile's dead backup never touches the pool row). Returns the number of docs expired.
+   */
+  async expireSessionRow(mobile: string, session: string, reason: string): Promise<number> {
+    const canonicalMobile = this.canonicalMobile(mobile);
+    if (!session?.trim()) return 0;
+    const docs = await this.userModel.find({ mobile: canonicalMobile }).select('_id session').lean().exec();
+    const ids = (docs as unknown as Array<{ _id: Types.ObjectId; session?: string }>)
+      .filter((d) => sameSessionKey(d.session, session))
+      .map((d) => d._id);
+    if (ids.length) await this.userModel.updateMany({ _id: { $in: ids } }, { $set: { expired: true } }).exec();
+    this.logger.warn(`users-session kind=row_expired mobile=${maskMobile(canonicalMobile)} expired=${ids.length} of=${docs.length} reason=${reason.split('\n')[0].slice(0, 120)}`);
+    return ids.length;
+  }
+
   /** Caller evidence, else the session the connection manager last used for this mobile (30 min), else undefined. */
-  retireEvidence(mobile: string, evidence?: RetireEvidence): RetireEvidence | undefined {
-    return retireEvidenceFor(mobile, evidence);
+  retireEvidence(mobile: string, evidence?: RetireEvidence, reason?: string): RetireEvidence | undefined {
+    return retireEvidenceFor(mobile, evidence, reason);
   }
 
   async create(user: CreateUserDto): Promise<User | undefined> {
@@ -792,9 +812,13 @@ export class UsersService {
     priorSession: string | null | undefined,
     session: string,
     tgId?: string | null,
+    opts: { revive?: boolean } = {},
   ): Promise<boolean> {
     const canonicalMobile = this.canonicalMobile(mobile);
     const masked = maskMobile(canonicalMobile);
+    // revive: the caller just logged in a NEW key on the live pool client. The row's old key is gone, so the row is
+    // live again (2026-11-30: buffers whose every users row was expired had no backup to swap with).
+    const set = opts.revive ? { session, expired: false } : { session };
     if (!priorSession) {
       // A row with no session (none in prod 2026-11-21) is named by its account (mobile + tgId) and its blank session.
       // A whitespace-only session is a stored value: it is matched exactly by the branch below.
@@ -805,7 +829,7 @@ export class UsersService {
       const blank = await this.userModel
         .updateOne(
           { mobile: canonicalMobile, tgId, $or: [{ session: { $exists: false } }, { session: null }, { session: '' }] },
-          { $set: { session } },
+          { $set: set },
         )
         .exec();
       if (blank.matchedCount === 0) {
@@ -816,13 +840,13 @@ export class UsersService {
       return true;
     }
     const result = await this.userModel
-      .updateOne({ mobile: canonicalMobile, session: priorSession }, { $set: { session } })
+      .updateOne({ mobile: canonicalMobile, session: priorSession }, { $set: set })
       .exec();
     if (result.matchedCount === 0) {
       this.logger.warn(`users-session kind=skipped reason=row_changed mobile=${masked}: no row of this mobile holds the prior session any more, nothing written`);
       return false;
     }
-    this.logger.log(`users-session kind=written mobile=${masked}`);
+    this.logger.log(`users-session kind=${opts.revive ? 'written_revived' : 'written'} mobile=${masked}`);
     return true;
   }
 
@@ -862,14 +886,16 @@ export class UsersService {
     return { mobile: canonicalMobile, starred: newVal };
   }
 
-  async delete(tgId: string, reason: string = 'User deleted'): Promise<void> {
+  /** `evidence`: the HTTP expire route passes `{ operator: true }`; maintenance passes the session that failed. */
+  async delete(tgId: string, reason: string = 'User deleted', evidence?: RetireEvidence): Promise<void> {
     const user = await this.userModel.findOne({ tgId }).select('mobile').exec();
     if (!user) {
       throw new NotFoundException(`User with tgId ${tgId} not found`);
     }
     // Deleting a user means the account is gone — cascade so the pool records
     // are deactivated too, not just the user doc.
-    await this.expireAccount(user.mobile, reason);
+    if (evidence) await this.expireAccount(user.mobile, reason, undefined, evidence);
+    else await this.expireAccount(user.mobile, reason);
   }
 
   async search(filter: SearchUserDto): Promise<User[]> {

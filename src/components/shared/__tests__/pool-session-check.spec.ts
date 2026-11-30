@@ -52,6 +52,11 @@ class CheckTestService extends BaseClientService<BaseClientDocument> {
 const statusWrites = (svc: CheckTestService) => svc.updateMock.mock.calls.filter(([, dto]) => 'status' in dto && dto.status !== 'inactive');
 const activeWrites = (svc: CheckTestService) => svc.updateMock.mock.calls.filter(([, dto]) => dto.status === 'active');
 
+// The CMS accountLeases lease (2026-11-30) is covered in retire-guard-holes / cms-pool-lease specs; free here.
+beforeEach(() => {
+    jest.spyOn(BaseClientService.prototype as any, 'acquirePoolLease')
+        .mockResolvedValue({ ok: true, lease: { mobile: '', fence: 1, lost: false, onLost: () => undefined, release: async () => undefined } });
+});
 afterEach(() => jest.restoreAllMocks());
 
 describe('checkPoolSession (single mobile)', () => {

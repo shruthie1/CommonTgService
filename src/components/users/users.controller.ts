@@ -459,7 +459,8 @@ export class UsersController {
   @ApiOkResponse({ description: 'User marked as expired.' })
   @ApiNotFoundResponse({ description: 'User not found.' })
   async expire(@Param('tgId') tgId: string) {
-    return this.usersService.delete(tgId);
+    // Operator request: an account-level retirement, not a session verdict (retire guard).
+    return this.usersService.delete(tgId, 'User deleted', { operator: true });
   }
 
   @Post('query')

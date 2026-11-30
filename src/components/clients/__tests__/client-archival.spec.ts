@@ -68,6 +68,8 @@ function makeUsersService(users: any[] = []) {
         search: jest.fn(async ({ mobile }: { mobile: string }) => {
             return users.filter((u) => u.mobile === mobile);
         }),
+        // Any status (expired docs too): the old-main return reads this (2026-11-30).
+        findByMobileAnyStatus: jest.fn(async (mobile: string) => users.filter((u) => u.mobile === mobile)),
         update: jest.fn().mockResolvedValue(1),
         // expireAccount is the cascade entry point: marks the user expired AND
         // deactivates matching buffer/promote pool records. Permanent-reason
@@ -134,7 +136,7 @@ describe('Client Pool Return', () => {
 
             expect(usersService.expireAccount).toHaveBeenCalledWith(
                 '80001',
-                'AUTH_KEY_DUPLICATED',
+                'AUTH_KEY_DUPLICATED', undefined, { failedSession: 'old-session' },
             );
             expect(bufferService.update).not.toHaveBeenCalled();
             expect(bufferService.createOrUpdate).not.toHaveBeenCalled();
@@ -152,7 +154,7 @@ describe('Client Pool Return', () => {
 
             expect(usersService.expireAccount).toHaveBeenCalledWith(
                 '80001',
-                'USER_DEACTIVATED_BAN',
+                'USER_DEACTIVATED_BAN', undefined, { failedSession: 'old-session' },
             );
             expect(bufferService.update).not.toHaveBeenCalled();
         });
@@ -246,7 +248,7 @@ describe('Client Pool Return', () => {
 
             expect(usersService.expireAccount).toHaveBeenCalledWith(
                 '80001',
-                'AUTH_KEY_DUPLICATED',
+                'AUTH_KEY_DUPLICATED', undefined, { failedSession: 'old-session' },
             );
             expect(usersService.search).not.toHaveBeenCalled();
             expect(bufferService.update).not.toHaveBeenCalled();
@@ -265,7 +267,7 @@ describe('Client Pool Return', () => {
 
             expect(usersService.expireAccount).toHaveBeenCalledWith(
                 '80001',
-                'FROZEN_METHOD_INVALID',
+                'FROZEN_METHOD_INVALID', undefined, { failedSession: 'old-session' },
             );
             expect(telegramService.updatePrivacyforDeletedAccount).not.toHaveBeenCalled();
             expect(bufferService.createOrUpdate).not.toHaveBeenCalled();
@@ -374,7 +376,7 @@ describe('Client Pool Return', () => {
             expect(usersService.expireAccount).toHaveBeenCalledWith('80001', expect.any(String));
         });
 
-        it('releases the reservation (not stranded inUse=true) on a TRANSIENT error during pool return (BUG-6)', async () => {
+        it('a TRANSIENT backup error during pool return still returns the old main, not stranded (BUG-6)', async () => {
             const bufferService = makeBufferClientService({
                 // Transient failure while creating the distinct backup session — must NOT expire,
                 // must NOT leave the old primary stranded inUse=true/status=active.
@@ -391,12 +393,12 @@ describe('Client Pool Return', () => {
 
             // Not a permanent error → must not retire the account.
             expect(usersService.expireAccount).not.toHaveBeenCalled();
-            // Reservation released back to the pool for retry.
-            expect(bufferService.update).toHaveBeenCalledWith('80001', expect.objectContaining({
+            // Owner rule 2026-11-30: never depend on the backup. The old main returns in full, not stranded.
+            expect(bufferService.createOrUpdate).toHaveBeenCalledWith('80001', expect.objectContaining({
                 inUse: false,
                 status: 'active',
                 availableDate: expect.any(String),
-            }));
+            }), { suppressEnrolledEvent: true });
         });
     });
 
@@ -574,7 +576,7 @@ describe('Client Pool Return', () => {
 
             expect(usersService.expireAccount).toHaveBeenCalledWith(
                 '80001',
-                'AUTH_KEY_DUPLICATED',
+                'AUTH_KEY_DUPLICATED', undefined, { failedSession: 'old-session' },
             );
             expect(bufferService.update).not.toHaveBeenCalled();
         });

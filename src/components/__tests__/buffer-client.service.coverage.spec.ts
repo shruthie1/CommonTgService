@@ -330,7 +330,7 @@ describe('BufferClientService coverage', () => {
             expect(after!.status).toBe('inactive');
             expect(after!.inUse).toBe(false);
             expect(after!.message).toContain('SESSION_REVOKED');
-            expect(usersService.expireAccount).toHaveBeenCalledWith('15551200003', expect.any(String));
+            expect(usersService.expireAccount).toHaveBeenCalledWith('15551200003', expect.any(String), undefined, expect.objectContaining({ failedSession: expect.any(String) }));
         });
     });
 
@@ -470,7 +470,7 @@ describe('BufferClientService coverage', () => {
             isPermanentError.mockReturnValue(true);
 
             await expect(service.setAsBufferClient('15551400006', 'test-client-1')).rejects.toThrow();
-            expect(usersService.expireAccount).toHaveBeenCalledWith('15551400006', expect.any(String));
+            expect(usersService.expireAccount).toHaveBeenCalledWith('15551400006', expect.any(String), undefined, expect.objectContaining({ failedSession: expect.any(String) }));
         });
     });
 
@@ -656,7 +656,7 @@ describe('BufferClientService coverage', () => {
             expect(after!.status).toBe('inactive');
             expect(after!.inUse).toBe(false);
             expect(after!.message).toContain('AUTH_KEY_UNREGISTERED');
-            expect(usersService.expireAccount).toHaveBeenCalledWith('15551500003', expect.any(String));
+            expect(usersService.expireAccount).toHaveBeenCalledWith('15551500003', expect.any(String), undefined, expect.objectContaining({ failedSession: expect.any(String) }));
         });
     });
 
@@ -740,7 +740,7 @@ describe('BufferClientService coverage', () => {
             expect(after!.status).toBe('inactive');
             expect(after!.inUse).toBe(false);
             expect(after!.message).toContain('SESSION_REVOKED');
-            expect(usersService.expireAccount).toHaveBeenCalledWith('15551600003', expect.any(String));
+            expect(usersService.expireAccount).toHaveBeenCalledWith('15551600003', expect.any(String), undefined, expect.objectContaining({ failedSession: expect.any(String) }));
         });
 
         it('skips when join/leave processing is already in progress', async () => {
@@ -1772,7 +1772,7 @@ describe('BufferClientService coverage', () => {
         it('returns null when the underlying status update throws', async () => {
             await service.create(makeBufferClientData({ mobile: '15553200001', status: 'active' }));
             jest.spyOn(service, 'updateStatus').mockRejectedValue(new Error('db down'));
-            const res = await service.markAsInactive('15553200001', 'reason');
+            const res = await service.markAsInactive('15553200001', 'reason', undefined, { operator: true });
             expect(res).toBeNull();
         });
     });

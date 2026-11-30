@@ -32,7 +32,10 @@ describe('ClientService session separation safeguards', () => {
                 ensureDistinctUsersBackupSession: jest.fn(async () => true),
                 getOrEnsureDistinctUsersBackupSession: jest.fn(async () => ({ tgId: 'tg-default', mobile: '90000', session: 'backup-session' })),
             },
-            overrides?.usersService || { search: jest.fn(), update: jest.fn(), expireAccount: jest.fn().mockResolvedValue(undefined) },
+            overrides?.usersService || {
+                search: jest.fn(), update: jest.fn(), expireAccount: jest.fn().mockResolvedValue(undefined),
+                findByMobileAnyStatus: jest.fn(async (mobile: string) => [{ tgId: 'tg-default', mobile, session: 'backup-session', twoFA: true }]),
+            },
         );
     }
 
@@ -79,13 +82,19 @@ describe('ClientService session separation safeguards', () => {
         expect(result.session).toBe('fresh-backup-session');
     });
 
-    test('findSafeSetupBufferCandidate skips same-session candidate and repairs duplicated user backup on valid candidate', async () => {
+    // Owner rule 2026-11-30: no backup login at scan time; a candidate whose users row holds its pool key is kept
+    // (backupUser null) and the cutover makes the backup.
+    test('findSafeSetupBufferCandidate skips same-session candidate and keeps one whose users row holds the pool key', async () => {
         const usersByMobile = new Map<string, any>([
-            ['90011', { tgId: 'tg-11', mobile: '90011', session: 'same-as-buffer' }],
-            ['90022', { tgId: 'tg-22', mobile: '90022', session: 'candidate-session' }],
+            ['9190000011', { tgId: 'tg-11', mobile: '9190000011', session: 'same-as-buffer' }],
+            ['9190000022', { tgId: 'tg-22', mobile: '9190000022', session: 'candidate-session' }],
         ]);
         const usersService = {
             search: jest.fn(async ({ mobile }: { mobile: string }) => {
+                const user = usersByMobile.get(mobile);
+                return user ? [user] : [];
+            }),
+            findByMobileAnyStatus: jest.fn(async (mobile: string) => {
                 const user = usersByMobile.get(mobile);
                 return user ? [user] : [];
             }),
@@ -110,24 +119,23 @@ describe('ClientService session separation safeguards', () => {
                 return user;
             }),
         };
-        const service = makeService({ usersService, bufferClientService });
+        // The candidate has no live backup: its SpamBot probe runs on the pool key under a CMS lease.
+        const leases = { findOne: jest.fn(async () => null), updateOne: jest.fn(async () => ({ matchedCount: 1 })), findOneAndUpdate: jest.fn(async () => ({ holder: null, fence: 0 })) };
+        const clientModel = { db: { collection: jest.fn(() => leases) } };
+        const service = makeService({ usersService, bufferClientService, clientModel });
 
         const candidate = await (service as any).findSafeSetupBufferCandidate(
             [
-                { mobile: '90000', session: 'current-main-session' },
-                { mobile: '90011', session: 'same-as-buffer' },
-                { mobile: '90022', session: 'candidate-session' },
+                { mobile: '9190000000', session: 'current-main-session' },
+                { mobile: '9190000011', session: 'same-as-buffer' },
+                { mobile: '9190000022', session: 'candidate-session' },
             ],
             'current-main-session',
         );
 
-        expect(candidate).toEqual({
-            mobile: '90011',
-            session: 'same-as-buffer',
-            backupUser: { tgId: 'tg-11', mobile: '90011', session: 'backup-90011' },
-        });
-        expect(bufferClientService.getOrEnsureDistinctUsersBackupSession).toHaveBeenCalledWith('90011', 'same-as-buffer');
-        expect(usersByMobile.get('90011').session).toBe('backup-90011');
+        expect(candidate).toEqual({ mobile: '9190000011', session: 'same-as-buffer', backupUser: null });
+        expect(bufferClientService.getOrEnsureDistinctUsersBackupSession).not.toHaveBeenCalled();
+        expect(usersByMobile.get('9190000011').session).toBe('same-as-buffer');
     });
 
     test('assertDistinctUserBackupSession fails when a distinct backup cannot be created', async () => {
@@ -197,6 +205,8 @@ describe('ClientService session separation safeguards', () => {
         expect(usersService.expireAccount).toHaveBeenCalledWith(
             '916207672173',
             'FROZEN_METHOD_INVALID',
+            undefined,
+            { failedSession: 'current-session' },
         );
         expect(bufferClientService.createOrUpdate).not.toHaveBeenCalled();
     });

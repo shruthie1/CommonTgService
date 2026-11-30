@@ -172,7 +172,7 @@ describe('PromoteClientService coverage', () => {
             expect(after!.inUse).toBe(false);
             expect(after!.message).toContain('SESSION_REVOKED');
             expect(after!.failedUpdateAttempts).toBe(2);
-            expect(usersService.expireAccount).toHaveBeenCalledWith('15551200002', expect.any(String));
+            expect(usersService.expireAccount).toHaveBeenCalledWith('15551200002', expect.any(String), undefined, expect.objectContaining({ failedSession: expect.any(String) }));
         });
     });
 
@@ -465,7 +465,7 @@ describe('PromoteClientService coverage', () => {
             expect(after!.status).toBe('inactive');
             expect(after!.inUse).toBe(false);
             expect(after!.message).toContain('AUTH_KEY_DUPLICATED');
-            expect(usersService.expireAccount).toHaveBeenCalledWith('15551500003', expect.any(String));
+            expect(usersService.expireAccount).toHaveBeenCalledWith('15551500003', expect.any(String), undefined, expect.objectContaining({ failedSession: expect.any(String) }));
         });
     });
 
@@ -553,7 +553,7 @@ describe('PromoteClientService coverage', () => {
             expect(after!.status).toBe('inactive');
             expect(after!.inUse).toBe(false);
             expect(after!.message).toContain('SESSION_REVOKED');
-            expect(usersService.expireAccount).toHaveBeenCalledWith('15551600003', expect.any(String));
+            expect(usersService.expireAccount).toHaveBeenCalledWith('15551600003', expect.any(String), undefined, expect.objectContaining({ failedSession: expect.any(String) }));
         });
 
         it('sweeps below-floor ready promote clients but not ready clients already at the floor', async () => {
@@ -1061,7 +1061,7 @@ describe('PromoteClientService coverage', () => {
         it('markAsInactive returns null when updateStatus throws (catch path)', async () => {
             await service.create(makePromoteClientData({ mobile: '15559990010', status: 'active' }));
             jest.spyOn(service, 'updateStatus').mockRejectedValue(new Error('db down'));
-            const res = await service.markAsInactive('15559990010', 'boom');
+            const res = await service.markAsInactive('15559990010', 'boom', undefined, { operator: true });
             expect(res).toBeNull();
         });
     });
@@ -1557,7 +1557,7 @@ describe('PromoteClientService coverage', () => {
         it('markAsInactive swallows a non-Error throw (603)', async () => {
             await service.create(makePromoteClientData({ mobile: '15554500030', status: 'active' }));
             jest.spyOn(service, 'updateStatus').mockRejectedValue('string failure');
-            const res = await service.markAsInactive('15554500030', 'x');
+            const res = await service.markAsInactive('15554500030', 'x', undefined, { operator: true });
             expect(res).toBeNull();
         });
 

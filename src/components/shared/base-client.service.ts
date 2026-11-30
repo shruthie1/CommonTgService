@@ -64,7 +64,10 @@ import { accountRoleEventsCollectionOf, classifyRoleEventReason, recordAccountRo
 import { accountFacetReadCollectionOf, type AccountHealthView } from './account-facet-read';
 import { ACCOUNT_HEALTH_COLLECTION } from './account-health';
 import { checkPoolSessionInUse } from './pool-session-in-use';
-import { decidePoolRetire, isSessionScopedReason, retireEvidenceFor, retireGuardLine, type RetireEvidence } from './session-retire-guard';
+import { decidePoolRetire, evidenceFromError, isAccountWideReason, isSessionScopedReason, retireEvidenceFor, retireGuardLine, withFailedSession, type RetireEvidence } from './session-retire-guard';
+import { acquireCmsPoolLease, type CmsLeaseAcquire, type LeaseDb } from './cms-pool-lease';
+import { createNewSession as createNewSessionFromContext } from '../Telegram/manager/auth-operations';
+import { TelegramLogger } from '../Telegram/utils/telegram-logger';
 import {
     CHANNEL_SUPPLY,
     claimRejoins,
@@ -100,6 +103,11 @@ export interface ClientConfig {
     operationalChannelThreshold?: number;
 }
 
+/** Foreign 2FA retirement reason (account-level verdict: no Telegram token, passed with `{ accountWide: true }`). */
+/** failedSession for an error from a fresh login (codex review 2026-11-30): matches no stored key, so it retires nothing. */
+export const NEW_LOGIN_SESSION = 'cms:new-login';
+const FOREIGN_2FA_REASON = 'foreign_2fa: Foreign 2FA password, not ours. Account unrecoverable if session dies';
+
 export const ClientStatus = {
     ACTIVE: 'active',
     INACTIVE: 'inactive',
@@ -123,6 +131,7 @@ export interface BaseClientDocument extends Document {
     lastChecked?: Date;
     /** Last periodic health-check attempt (success or failure); orders/limits never-checked retries. */
     lastHealthCheckAttemptAt?: Date;
+    /** Last light touch of the users backup (its own key, never the pool key); orders the backup keepalive. */
     inUse?: boolean;
     privacyUpdatedAt?: Date;
     twoFASetAt?: Date;
@@ -2039,7 +2048,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
         poolDoc: { session?: string | null } | null | undefined,
         evidence?: RetireEvidence,
     ): boolean {
-        const ev = retireEvidenceFor(mobile, evidence);
+        const ev = retireEvidenceFor(mobile, evidence, reason);
         const decision = decidePoolRetire({ reason, poolSession: poolDoc?.session, evidence: ev });
         if (!decision.allow) {
             this.logger.warn(retireGuardLine(path, maskMobile(mobile), this.clientType, decision));
@@ -2056,20 +2065,26 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
         reason: string,
         options: { permanent?: boolean; evidence?: RetireEvidence } = {},
     ): Promise<boolean> {
-        if (isSessionScopedReason(reason) && !options.evidence?.operator) {
+        // Evidence the cascade gets: the one the guard decided on (caller's, else the last default connect).
+        let cascadeEvidence: RetireEvidence | undefined = options.evidence;
+        if (!options.evidence?.operator) {
             const poolDoc = await this.findOne(mobile, false).catch(() => undefined);
             if (poolDoc === undefined) {
                 // Unreadable pool doc: we cannot prove which session failed. Fail closed.
                 this.logger.warn(`retire-guard kind=refused why=pool_doc_unreadable pool=${this.clientType} path=deactivateClient mobile=${maskMobile(mobile)}`);
                 return false;
             }
+            cascadeEvidence = retireEvidenceFor(mobile, options.evidence, reason);
             if (!this.retireAllowed('deactivateClient', mobile, reason, poolDoc, options.evidence)) {
-                // The failed (users) session is dead: expire that users doc only. The guard inside
-                // expireAccount refuses the pool cascade for the same reason.
-                try {
-                    await this.usersService.expireAccount(mobile, reason, undefined, options.evidence);
-                } catch (error) {
-                    this.logger.error(`retire-guard: users expire failed for ${maskMobile(mobile)}: ${error instanceof Error ? error.message : String(error)}`);
+                if (isSessionScopedReason(reason)) {
+                    // The failed (users) session is dead: expire that users doc only. The guard inside
+                    // expireAccount refuses the pool cascade for the same reason.
+                    try {
+                        await this.usersService.expireAccount(mobile, reason, undefined, options.evidence);
+                    } catch (error) {
+                        this.logger.error(`retire-guard: users expire failed for ${maskMobile(mobile)}: ${error instanceof Error ? error.message : String(error)}`);
+                    }
+                    this.scheduleBackupRecreate(mobile, cascadeEvidence?.failedSession, poolDoc?.session);
                 }
                 return false;
             }
@@ -2087,8 +2102,9 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
         // own failures) and must NOT flip the result to false: doing so would
         // mislabel a successful deactivation as failed in caller notifications.
         if (options.permanent) {
-            // Cascade: retire the user doc + sibling pool.
-            await this.expireUserByMobile(mobile);
+            // Cascade: the users docs + sibling pool, with the same reason and evidence (2026-11-30 audit: a token-free
+            // reason here expired every users doc, a live backup too).
+            await this.expireUserByMobile(mobile, reason, cascadeEvidence);
         }
         return true;
     }
@@ -2110,12 +2126,12 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
         let dropped: boolean;
         if (poolDoc === null) {
             // expireUserByMobile logs its own failure (expireUserByMobile: failed to expire ...).
-            await this.expireUserByMobile(mobile);
+            await this.expireUserByMobile(mobile, FOREIGN_2FA_REASON, { accountWide: true });
             result = `no ${this.clientType} row; retired via users cascade`;
             dropped = true;
         } else {
-            dropped = await this.deactivateClient(mobile, 'foreign_2fa: Foreign 2FA password, not ours. Account unrecoverable if session dies', { permanent: true });
-            if (!dropped) await this.expireUserByMobile(mobile);
+            dropped = await this.deactivateClient(mobile, FOREIGN_2FA_REASON, { permanent: true, evidence: { accountWide: true } });
+            if (!dropped) await this.expireUserByMobile(mobile, FOREIGN_2FA_REASON, { accountWide: true });
             result = dropped ? 'inactivated' : 'inactivate FAILED';
         }
         this.sendAccountNotice(
@@ -2475,6 +2491,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
         // about the pool (2026-11-30: 55 live accounts retired that way). No pool session: users session, as before.
         let poolSession: string | undefined;
         let skipUnregister = false;
+        let lease: CmsLeaseAcquire | null = null;
         try {
             // Stamp every attempt (success or failure) so a never-checked account whose check keeps
             // failing does not stay at the head of the updateInfo selection forever.
@@ -2490,6 +2507,14 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
                     this.logger.log(`health-check kind=skip reason=${use.reason}${use.detail ? ` detail=${use.detail}` : ''} pool=${this.clientType} mobile=${maskMobile(mobile)}`);
                     return { passed: true, performed: false, reason: `busy:${use.reason}` };
                 }
+                // tg-platform must see the key as held while CMS is on it (AUTH_KEY_DUPLICATED is permanent there).
+                lease = await this.acquirePoolLease(mobile);
+                if (!lease.ok) {
+                    skipUnregister = true;
+                    this.logger.log(`health-check kind=skip reason=cms_lease_${lease.reason}${lease.detail ? ` detail=${lease.detail}` : ''} pool=${this.clientType} mobile=${maskMobile(mobile)}`);
+                    return { passed: true, performed: false, reason: `busy:cms_lease_${lease.reason}` };
+                }
+                lease.lease?.onLost(() => connectionManager.unregisterClient(mobile));
             } else if (opts.poolSessionOnly) {
                 skipUnregister = true;
                 return { passed: true, performed: false, reason: 'no_pool_session' };
@@ -2510,6 +2535,8 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
                 organicActivityAt: new Date(),
             });
             this.logger.debug(`Health check passed for ${maskMobile(mobile)}`);
+            // Separate step, never part of the verdict: keep the users backup working (still under the lease).
+            if (poolSession && telegramClient?.client) await this.ensureBackupOnPoolClient(mobile, poolSession, telegramClient.client);
             await sleep(5000);
             return { passed: true, performed: true, reason: poolSession ? 'pool_session_ok' : 'users_session_ok' };
         } catch (error) {
@@ -2531,7 +2558,63 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
             return { passed: false, performed: true, reason: String(errorDetails.message ?? 'unknown'), permanent };
         } finally {
             if (!skipUnregister) await connectionManager.unregisterClient(mobile);
+            await lease?.lease?.release();
         }
+    }
+
+    /**
+     * The pool check passed and the pool client is open: no live backup distinct from the pool key (dead or missing)
+     * -> log in a fresh one on this client (owner 2026-11-30). The backup keepalive itself is the users maintenance
+     * job (account-maintenance.service.ts), not this check. Never throws, never touches the pool doc.
+     */
+    protected async ensureBackupOnPoolClient(mobile: string, poolSession: string, poolClient: TelegramClient): Promise<void> {
+        try {
+            const result = await this.repairExpiredBackup(mobile, poolSession, poolClient);
+            if (result !== 'repaired' && result !== 'none_needed') this.logger.warn(`users-session kind=backup_retry_needed mobile=${maskMobile(mobile)} reason=${result}`);
+        } catch (error) {
+            this.logger.warn(`users-session kind=backup_retry_needed mobile=${maskMobile(mobile)} reason=error: ${parseError(error, `backupEnsure:${maskMobile(mobile)}`, false).message.split('\n')[0].slice(0, 120)}`);
+        }
+    }
+
+    /**
+     * One keepalive connect on a users backup key: a standalone client (no connection manager, so no retire cascade),
+     * getMe, disconnect. True = live, false = inconclusive (transient). A permanent error is thrown for the caller.
+     */
+    async touchBackupKey(mobile: string, session: string): Promise<boolean> {
+        const client = await this.createVerifiedSessionClient(mobile, session);
+        try {
+            return !!client;
+        } finally {
+            try { await client?.destroy(); } catch { /* cleanup */ }
+        }
+    }
+
+    private readonly backupRecreating = new Set<string>();
+    protected readonly BACKUP_RECREATE_DELAY_MS = 30_000;
+
+    /**
+     * A warmup step (or any default connect) died on the users backup, not the pool key (owner 2026-11-30: the backup
+     * is never a dependency): log in a fresh backup on the live pool key now, not at the next pool check days later.
+     * Delayed so the failing step disconnects first; one at a time per mobile; repairBackupForMobile skips busy keys.
+     */
+    scheduleBackupRecreate(mobile: string, failedSession: string | null | undefined, poolSession: string | null | undefined): void {
+        const failed = failedSession?.trim();
+        const pool = poolSession?.trim();
+        if (!failed || !pool || failed === pool || failed === NEW_LOGIN_SESSION || this.backupRecreating.has(mobile)) return;
+        this.backupRecreating.add(mobile);
+        // createTimeout: onModuleDestroy clears it (codex review 2026-11-30), so no recreation starts after teardown.
+        const timer = this.createTimeout(() => {
+            this.repairBackupForMobile(mobile)
+                .then((r) => this.logger.log(`users-session kind=backup_recreate mobile=${maskMobile(mobile)} result=${r.result}${r.detail ? ` detail=${r.detail}` : ''}`))
+                .catch((error) => this.logger.warn(`users-session kind=backup_retry_needed mobile=${maskMobile(mobile)} reason=error: ${error instanceof Error ? error.message : String(error)}`))
+                .finally(() => this.backupRecreating.delete(mobile));
+        }, this.BACKUP_RECREATE_DELAY_MS);
+        (timer as { unref?: () => void }).unref?.();
+    }
+
+    /** CMS lease on this mobile's pool key (cms-pool-lease.ts). Held / unreadable: { ok: false }, do not connect. */
+    protected acquirePoolLease(mobile: string): Promise<CmsLeaseAcquire> {
+        return acquireCmsPoolLease((this.model as unknown as { db?: LeaseDb })?.db, mobile, { logger: this.logger });
     }
 
     // ---- Warmup Step Execution ----
@@ -3073,7 +3156,8 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
             });
             if (isPermanentError(errorDetails)) {
                 const reason = await this.buildPermanentAccountReason(errorDetails.message);
-                await this.deactivateClient(doc.mobile, reason, { permanent: true });
+                // rotateSession tags the session that failed (pool key or users backup).
+                await this.deactivateClient(doc.mobile, reason, { permanent: true, evidence: evidenceFromError(error) });
             }
             this.sendAccountNotice(
                 this.warmupNotice('error', 'Warmup error', doc.mobile, [{ label: 'Step', value: 'rotate_session', code: false }, { label: 'Fails', value: `${failCount}/${this.MAX_FAILED_ATTEMPTS}`, code: false }], undefined, errorDetails.message?.substring(0, 120) || 'unknown')
@@ -3283,7 +3367,8 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
             }
             if (isPermanentError(errorDetails)) {
                 const reason = await this.buildPermanentAccountReason(errorDetails.message);
-                const deactivated = await this.deactivateClient(doc.mobile, reason, { permanent: true });
+                // Tagged by rotateSession; other steps run on the users session (connection-manager fallback).
+                const deactivated = await this.deactivateClient(doc.mobile, reason, { permanent: true, evidence: evidenceFromError(error) });
                 this.sendAccountNotice(
                     this.warmupNotice('critical', 'Warmup fatal', doc.mobile, [{ label: 'Step', value: warmupAction.action, code: false }, { label: 'Result', value: deactivated ? 'inactivated' : 'inactivate FAILED', code: false }], undefined, errorDetails.message?.substring(0, 120))
                 );
@@ -3900,7 +3985,12 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
             return null;
         }
 
-        const recoveredClient = await this.createVerifiedSessionClient(mobile, userSession);
+        let recoveredClient: TelegramClient | null;
+        try {
+            recoveredClient = await this.createVerifiedSessionClient(mobile, userSession);
+        } catch (error) {
+            throw withFailedSession(error, userSession);
+        }
         if (!recoveredClient) {
             this.logger.warn(`Users session for ${maskMobile(mobile)} could not be verified as active`);
             return null;
@@ -3925,6 +4015,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
         forbiddenSessions: Array<string | null | undefined>,
         maxAttempts: number = 2,
         path: string = 'new_session',
+        source?: TelegramClient | null,
     ): Promise<string | null> {
         const forbidden = new Set(
             forbiddenSessions
@@ -3935,7 +4026,9 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
         for (let attempt = 0; attempt < maxAttempts; attempt++) {
             let newSession: string | undefined;
             try {
-                newSession = (await this.telegramService.createNewSession(mobile))?.trim();
+                newSession = (source
+                    ? await this.createSessionFromClient(mobile, source)
+                    : await this.telegramService.createNewSession(mobile))?.trim();
             } catch (error) {
                 // createNewSession logs in with OUR password; PASSWORD_HASH_INVALID means the 2FA is foreign.
                 if (isForeign2faError(error)) await this.dropForeign2fa(mobile, path);
@@ -3948,6 +4041,14 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
         }
 
         return null;
+    }
+
+    /**
+     * New login for `mobile`, reading the code with an already connected client (rotation: the live pool client, so a
+     * dead users backup is replaced without connecting it again).
+     */
+    protected async createSessionFromClient(mobile: string, client: TelegramClient): Promise<string> {
+        return createNewSessionFromContext({ client, phoneNumber: mobile, logger: new TelegramLogger('RotateSession') });
     }
 
     protected async hasDistinctUsersBackupSession(mobile: string, activeSession: string | null | undefined): Promise<boolean> {
@@ -3969,7 +4070,14 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
         // Include expired docs: search() would hide an expired-but-present user, causing us to
         // wrongly enter the "orphan" backfill path and try to recreate a user that already exists.
         const users = await this.usersService.findByMobileAnyStatus(mobile);
-        let user = users[0] as User | undefined;
+        // A live row is the backup; findByMobileAnyStatus orders by updatedAt only.
+        let user = (users.find((u) => u?.expired !== true) ?? users[0]) as User | undefined;
+        if (user && user.expired === true) {
+            // An expired row holds no backup (its key was retired). Never hand it out as one (2026-11-30): the swap
+            // would cut over with no recovery path. Rotation / heal log in a fresh key on the pool client and revive it.
+            this.logger.warn(`users-session kind=backup_expired mobile=${maskMobile(mobile)}: every users row expired; no backup until heal or rotation makes a fresh one`);
+            return null;
+        }
         if (!user) {
             // Self-heal: the pool record outlived its users doc (orphan). Rather than
             // throwing "user not found" and breaking session rotation, recreate the user
@@ -4022,13 +4130,18 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
         return !!user?.session?.trim();
     }
 
-    protected async expireUserByMobile(mobile: string): Promise<void> {
+    /**
+     * Cascade after a permanent retirement: the reason and evidence that retired the pool doc. A session-scoped reason
+     * then expires only the users docs holding the failed key; a live backup stays (retire guard, expireAccount).
+     */
+    protected async expireUserByMobile(mobile: string, reason: string, evidence?: RetireEvidence): Promise<void> {
         try {
             // Delegate to the single source of truth: marks the user doc expired
             // AND cascades to deactivate any matching buffer / promote pool
             // records (idempotent — re-deactivating the already-inactive current
             // pool is a no-op).
-            await this.usersService.expireAccount(mobile, 'Client retired (permanent failure)');
+            if (evidence) await this.usersService.expireAccount(mobile, reason, undefined, evidence);
+            else await this.usersService.expireAccount(mobile, reason);
         } catch (error) {
             // Non-fatal: client doc deactivation is the primary retirement action,
             // but a failure to mark the user expired leaves the account selectable
@@ -4532,27 +4645,60 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
         mobile: string,
         activeSession: string,
         user: User,
+        activeClient?: TelegramClient | null,
     ): Promise<{ backupSession: string | null; reusedExisting: boolean }> {
         const existingBackup = user.session?.trim() || null;
+        // The users backup is unusable (not live, or its key is dead): log in again through the live pool client.
+        // The default path would connect that same users backup and fail (2026-11-30: READY forever, never rotated).
+        let source: TelegramClient | null = null;
+        // Every users row expired: its key is not a backup. Log in a NEW key on the live pool client and revive the row
+        // with it (never the pool key: two holders of one key end in SESSION_REVOKED).
+        const expiredRow = user.expired === true;
+        if (expiredRow) {
+            if (!activeClient) return { backupSession: null, reusedExisting: false };
+            this.logger.warn(`users-session kind=backup_expired mobile=${maskMobile(mobile)}: every users row expired; creating a fresh backup on the pool client`);
+            source = activeClient;
+        }
 
-        if (existingBackup && existingBackup !== activeSession) {
-            const backupSessionIsLive = await this.verifySessionLive(mobile, existingBackup);
+        if (!expiredRow && existingBackup && existingBackup !== activeSession) {
+            let backupSessionIsLive = false;
+            try {
+                backupSessionIsLive = await this.verifySessionLive(mobile, existingBackup);
+            } catch (error) {
+                // verifySessionLive throws only permanent errors. Account-wide (ban, deactivated): the rotation fails.
+                // Session-scoped: this backup key is dead, not the account; replace it below.
+                const message = parseError(error, `rotateBackupCheck:${maskMobile(mobile)}`, false).message;
+                if (isAccountWideReason(message) || !isSessionScopedReason(message)) throw withFailedSession(error, existingBackup);
+                this.logger.warn(`users-session kind=backup_dead mobile=${maskMobile(mobile)}: ${message.split('\n')[0].slice(0, 120)}; creating a fresh backup`);
+            }
             if (backupSessionIsLive) {
                 this.logger.log(`Reusing existing users backup session for ${maskMobile(mobile)}`);
                 return { backupSession: existingBackup, reusedExisting: true };
             }
             this.logger.warn(`Existing backup session is not valid for ${maskMobile(mobile)}; creating a fresh backup`);
+            source = activeClient ?? null;
         }
 
         this.logger.log(`Creating fresh backup session for ${maskMobile(mobile)}`);
-        const backupSession = await this.createDistinctSessionString(mobile, [activeSession, existingBackup], 2, 'rotate_session');
+        let backupSession: string | null;
+        try {
+            backupSession = await this.createDistinctSessionString(mobile, [activeSession, existingBackup], 2, 'rotate_session', source);
+        } catch (error) {
+            // On the pool client (source) the error may come from the NEW login's own client, not the pool key (codex
+            // review 2026-11-30): name no real key, so the guard never retires the pool doc for it. The next pool check
+            // decides about the pool key. Default path: the users backup session ran the login.
+            throw withFailedSession(error, source ? NEW_LOGIN_SESSION : existingBackup ?? activeSession);
+        }
         if (!backupSession) {
             return { backupSession: null, reusedExisting: false };
         }
 
         // Write the row rotation read (search()[0], named by its current session); verifyRotationPersistence then
         // checks a live row of this mobile holds the new backup.
-        if (!(await this.usersService.replaceSessionOfRow(mobile, user.session, backupSession, user.tgId))) {
+        const written = expiredRow
+            ? await this.usersService.replaceSessionOfRow(mobile, user.session, backupSession, user.tgId, { revive: true })
+            : await this.usersService.replaceSessionOfRow(mobile, user.session, backupSession, user.tgId);
+        if (!written) {
             return { backupSession: null, reusedExisting: false };
         }
         return { backupSession, reusedExisting: false };
@@ -4614,6 +4760,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
      */
     async rotateSession(mobile: string): Promise<boolean | null> {
         let activeClient: TelegramClient | null = null;
+        let lease: CmsLeaseAcquire | null = null;
         try {
             // Session creation is irreversible operational work. Keep the safety
             // boundary here as well as in the READY scheduler so no alternate
@@ -4662,6 +4809,18 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
                 return false;
             }
 
+            // CMS lease on the pool key for the whole rotation (it connects the pool session).
+            const acquired = await this.acquirePoolLease(mobile);
+            if (!acquired.ok) {
+                if (acquired.reason === 'held') {
+                    this.logger.warn(`Session rotation skipped for ${maskMobile(mobile)}: pool key leased (${acquired.detail ?? 'held'})`);
+                    return null;
+                }
+                this.logger.warn(`Session rotation refused for ${maskMobile(mobile)}: cms lease ${acquired.reason}${acquired.detail ? ` (${acquired.detail})` : ''}`);
+                return false;
+            }
+            lease = acquired;
+
             this.logger.log(`Starting session rotation for ${maskMobile(mobile)}`);
 
             const resolvedActive = await this.resolveActiveSessionForRotation(mobile);
@@ -4672,21 +4831,30 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
             const activeSession = resolvedActive.activeSession;
             activeClient = resolvedActive.activeClient;
             if (!activeClient) {
-                activeClient = await this.createVerifiedSessionClient(mobile, activeSession);
+                try {
+                    activeClient = await this.createVerifiedSessionClient(mobile, activeSession);
+                } catch (error) {
+                    // The pool key itself failed: the guard may retire this doc.
+                    throw withFailedSession(error, activeSession);
+                }
                 if (!activeClient) {
                     this.logger.error(`Active session is not live for the expected mobile ${maskMobile(mobile)}`);
                     return false;
                 }
             }
+            const rotationClient = activeClient;
+            lease.lease?.onLost(() => rotationClient.destroy());
 
-            const users = await this.usersService.search({ mobile });
+            // Live rows first; with none, the expired rows (resolveRotationBackupSession revives one with a NEW key).
+            let users = await this.usersService.search({ mobile });
+            if (!users.length) users = ((await this.usersService.findByMobileAnyStatus(mobile)) ?? []).filter((u) => u?.expired === true);
             if (!users.length) {
                 this.logger.error(`No user record found for ${maskMobile(mobile)}`);
                 return false;
             }
 
             const user = users[0] as User;
-            const { backupSession } = await this.resolveRotationBackupSession(mobile, activeSession, user);
+            const { backupSession } = await this.resolveRotationBackupSession(mobile, activeSession, user, activeClient);
             if (!backupSession) {
                 this.logger.error(`Failed to create distinct backup session for ${maskMobile(mobile)}`);
                 return false;
@@ -4723,6 +4891,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
                 }
             }
             await this.safeUnregisterClient(mobile);
+            await lease?.lease?.release();
         }
     }
 
@@ -4733,12 +4902,103 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
      * and for dead sessions attempt to create a new one from the user's backup.
      * Only marks inactive when backup recovery also fails.
      */
+    /**
+     * Live pool key, every users row expired (2026-11-30: 23 reactivated buffers, 0 swap stock): log in a NEW key on the
+     * live pool client and write it to one expired row, which becomes live again. Never the pool key itself (two
+     * holders of one key end in SESSION_REVOKED). No users row at all: nothing is invented, the caller reports it.
+     */
+    public async repairExpiredBackup(
+        mobile: string,
+        poolSession: string,
+        client: TelegramClient,
+    ): Promise<'none_needed' | 'repaired' | 'no_users_row' | 'create_failed' | 'write_failed'> {
+        const users = ((await this.usersService.findByMobileAnyStatus(mobile)) ?? []) as User[];
+        if (!users.length) {
+            this.logger.warn(`users-session kind=backup_missing mobile=${maskMobile(mobile)}: no users row; not invented`);
+            return 'no_users_row';
+        }
+        const pool = poolSession.trim();
+        const live = users.filter((u) => u?.expired !== true);
+        if (live.some((u) => u.session?.trim() && u.session.trim() !== pool)) return 'none_needed';
+        // No live distinct backup: a live row holding the pool key itself (or blank), else the newest expired row.
+        const row = live[0] ?? users[0];
+        const fresh = await this.createDistinctSessionString(mobile, [pool, row.session], 2, 'heal_backup', client);
+        if (!fresh) return 'create_failed';
+        const written = row.expired === true
+            ? await this.usersService.replaceSessionOfRow(mobile, row.session, fresh, row.tgId, { revive: true })
+            : await this.usersService.replaceSessionOfRow(mobile, row.session, fresh, row.tgId);
+        if (written) this.logger.log(`users-session kind=backup_repaired mobile=${maskMobile(mobile)}`);
+        return written ? 'repaired' : 'write_failed';
+    }
+
+    /**
+     * One mobile (owner go 2026-11-30, for the buffers reactivated with only expired users rows): under the CMS lease,
+     * log in a NEW backup key on the live pool client (code from 777000), revive the users row with it, then connect
+     * the new key once (getMe, 2FA on). confirm: mark the new authorization confirmed from the pool session
+     * (account.changeAuthorizationSettings confirmed=true). Busy (inUse, parked, leased): skipped, nothing connected.
+     * poolError = the pool key itself failed (the caller stops its run).
+     */
+    async repairBackupForMobile(mobile: string, opts: { confirm?: boolean } = {}): Promise<{
+        mobile: string; result: string; poolError?: boolean; newSessionOk?: boolean; twoFA?: boolean; confirmed?: string; detail?: string;
+    }> {
+        const out: { mobile: string; result: string; poolError?: boolean; newSessionOk?: boolean; twoFA?: boolean; confirmed?: string; detail?: string } = { mobile: maskMobile(mobile), result: 'skipped' };
+        const doc = await this.findOne(mobile, false);
+        if (!doc?.session?.trim() || doc.status !== 'active' || doc.inUse === true) return { ...out, detail: 'not an active, idle pool row' };
+        const parked = await this.parkedSessionVerdict(mobile);
+        if (parked.busy) return { ...out, detail: describeParkedVerdict(parked) };
+        const lease = await this.acquirePoolLease(mobile);
+        if (!lease.ok) return { ...out, detail: `cms lease ${lease.reason}${lease.detail ? ` ${lease.detail}` : ''}` };
+        const poolSession = doc.session.trim();
+        let pool: TelegramClient | null = null;
+        let fresh: TelegramClient | null = null;
+        try {
+            try {
+                pool = await this.createVerifiedSessionClient(mobile, poolSession);
+            } catch (error) {
+                return { ...out, result: 'failed', poolError: true, detail: parseError(error, `repairBackup:${maskMobile(mobile)}`, false).message.slice(0, 200) };
+            }
+            if (!pool) return { ...out, result: 'failed', poolError: true, detail: 'pool check returned no client' };
+            const poolClient = pool;
+            lease.lease?.onLost(() => poolClient.destroy());
+            const repair = await this.repairExpiredBackup(mobile, poolSession, pool);
+            if (repair !== 'repaired') return { ...out, result: repair === 'none_needed' ? 'none_needed' : 'failed', detail: repair };
+            const row = ((await this.usersService.findByMobileAnyStatus(mobile)) ?? [])
+                .find((u) => u?.expired !== true && u.session?.trim() && u.session.trim() !== poolSession);
+            if (!row?.session) return { ...out, result: 'failed', detail: 'revived row not found' };
+            out.result = 'repaired';
+            fresh = await this.createVerifiedSessionClient(mobile, row.session.trim());
+            out.newSessionOk = !!fresh;
+            if (!fresh) return out;
+            const password = await fresh.invoke(new Api.account.GetPassword()) as Api.account.Password;
+            out.twoFA = password?.hasPassword === true;
+            if (!opts.confirm) return out;
+            const mine = ((await fresh.invoke(new Api.account.GetAuthorizations())) as Api.account.Authorizations).authorizations.find((a) => a.current);
+            const seen = ((await pool.invoke(new Api.account.GetAuthorizations())) as Api.account.Authorizations).authorizations;
+            const match = mine ? seen.filter((a) => !a.current && a.apiId === mine.apiId && a.dateCreated === mine.dateCreated && a.deviceModel === mine.deviceModel) : [];
+            if (match.length !== 1) {
+                out.confirmed = `not_matched (${match.length})`;
+            } else if (!match[0].unconfirmed) {
+                out.confirmed = 'already_confirmed';
+            } else {
+                await pool.invoke(new Api.account.ChangeAuthorizationSettings({ hash: match[0].hash, confirmed: true }));
+                out.confirmed = 'yes';
+            }
+            return out;
+        } catch (error) {
+            return { ...out, result: out.result === 'repaired' ? 'repaired' : 'failed', detail: parseError(error, `repairBackup:${maskMobile(mobile)}`, false).message.slice(0, 200) };
+        } finally {
+            for (const c of [fresh, pool]) { try { await c?.destroy(); } catch { /* cleanup */ } }
+            await lease.lease?.release();
+        }
+    }
+
     async healDeadSessions(): Promise<{
         total: number;
         healthy: number;
         healed: number;
         deactivated: number;
         skipped: number;
+        backupsRepaired: number;
         errors: Array<{ mobile: string; error: string; action: string }>;
     }> {
         const results = {
@@ -4747,6 +5007,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
             healed: 0,
             deactivated: 0,
             skipped: 0,
+            backupsRepaired: 0,
             errors: [] as Array<{ mobile: string; error: string; action: string }>,
         };
         /** P4 re-review nit: pool docs whose mobile is not a string (the guard cannot check them): counted, logged once. */
@@ -4809,18 +5070,35 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
                 }
             }
 
-            // Step 1: Test session liveness
+            // Step 1: test the POOL key, under a CMS lease (tg-platform must see the key as held while CMS is on it).
+            const lease = await this.acquirePoolLease(mobile);
+            if (!lease.ok) {
+                this.logger.warn(`[HealSessions] ${maskMobile(mobile)}: skipped, cms lease ${lease.reason}${lease.detail ? ` (${lease.detail})` : ''}`);
+                results.skipped++;
+                continue;
+            }
             let isAlive = false;
-            let livenessError = '';
-
+            let poolError: unknown = null;
             try {
                 const client = await this.createVerifiedSessionClient(mobile, session);
                 if (client) {
+                    lease.lease?.onLost(() => client.destroy());
                     isAlive = true;
+                    try {
+                        // Still under the lease: a live pool key whose every users row expired gets a fresh backup.
+                        const repair = await this.repairExpiredBackup(mobile, session, client);
+                        if (repair === 'repaired') results.backupsRepaired++;
+                        else if (repair !== 'none_needed') results.errors.push({ mobile, error: repair, action: 'backup not repaired' });
+                    } catch (error) {
+                        const msg = parseError(error, `healBackup:${maskMobile(mobile)}`, false).message;
+                        results.errors.push({ mobile, error: msg, action: 'backup not repaired' });
+                    }
                     try { await client.destroy(); } catch { /* cleanup */ }
                 }
             } catch (error) {
-                livenessError = parseError(error, `healSession:${mobile}`).message;
+                poolError = error;
+            } finally {
+                await lease.lease?.release();
             }
 
             if (isAlive) {
@@ -4830,9 +5108,36 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
                 continue;
             }
 
-            this.logger.warn(`[HealSessions] ${maskMobile(mobile)}: session dead (${livenessError || 'returned null'}). Attempting recovery...`);
+            // Retire only on a PERMANENT error from the pool-key check itself (2026-11-30 audit). A null check
+            // (transient error, wrong account) or a transient throw says nothing about the pool key: skip and report.
+            const poolDetails = poolError ? parseError(poolError, `healSession:${maskMobile(mobile)}`, false) : null;
+            if (!poolDetails || !isPermanentError(poolDetails)) {
+                const why = poolDetails?.message || 'pool check returned no client (transient or wrong account)';
+                this.logger.warn(`[HealSessions] ${maskMobile(mobile)}: pool check not permanent (${why.split('\n')[0].slice(0, 120)}) — skipped`);
+                results.errors.push({ mobile, error: why, action: 'skipped (pool check not permanent)' });
+                results.skipped++;
+                await sleep(2000);
+                continue;
+            }
+            const poolReason = `Session heal: pool session dead — ${poolDetails.message}`;
+            const retire = async (detail: string, action: string) => {
+                // Reason and evidence are the pool-key check's own: never a users-session error (createSession).
+                const deactivated = await this.deactivateClient(mobile, poolReason, { permanent: true, evidence: { failedSession: session } });
+                if (deactivated) results.deactivated++;
+                results.errors.push({ mobile, error: detail, action: deactivated ? action : 'deactivation failed' });
+            };
 
-            // Step 2: Create new session (service picks best strategy internally)
+            if (isAccountWideReason(poolDetails.message)) {
+                // Ban / deactivated / frozen: a new session cannot help.
+                this.logger.warn(`[HealSessions] ${maskMobile(mobile)}: account-wide error on the pool session — ${poolDetails.message}`);
+                await retire(poolDetails.message, 'deactivated (account-wide)');
+                await sleep(5000);
+                continue;
+            }
+
+            this.logger.warn(`[HealSessions] ${maskMobile(mobile)}: pool session dead (${poolDetails.message}). Attempting recovery...`);
+
+            // Step 2: Create new session (service picks best strategy internally; the users session, not the pool key)
             try {
                 const createResult = await this.sessionService.createSession({ mobile });
 
@@ -4847,16 +5152,12 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
                     results.skipped++;
                 } else {
                     this.logger.warn(`[HealSessions] ${maskMobile(mobile)}: session creation failed — ${createResult.error}`);
-                    const deactivated = await this.deactivateClient(mobile, `Session heal: creation failed — ${createResult.error}`, { permanent: true, evidence: { failedSession: session } });
-                    if (deactivated) results.deactivated++;
-                    else results.errors.push({ mobile, error: createResult.error || 'creation failed', action: 'deactivation failed' });
+                    await retire(createResult.error || 'creation failed', 'deactivated (pool dead, creation failed)');
                 }
             } catch (error) {
-                const errMsg = parseError(error, `healSessionCreate:${mobile}`).message;
+                const errMsg = parseError(error, `healSessionCreate:${maskMobile(mobile)}`, false).message;
                 this.logger.error(`[HealSessions] ${maskMobile(mobile)}: session creation threw — ${errMsg}`);
-                const deactivated = await this.deactivateClient(mobile, `Session heal: creation error — ${errMsg}`, { permanent: true, evidence: { failedSession: session } });
-                if (deactivated) results.deactivated++;
-                results.errors.push({ mobile, error: errMsg, action: deactivated ? 'deactivated (creation error)' : 'deactivation failed (creation error)' });
+                await retire(errMsg, 'deactivated (pool dead, creation error)');
             }
 
             // Rate-limit between session creation attempts
@@ -4868,7 +5169,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
         }
         this.logger.log(
             `[HealSessions] Complete: ${results.total} total, ${results.healthy} healthy, ` +
-            `${results.healed} healed, ${results.deactivated} deactivated, ${results.skipped} skipped`
+            `${results.healed} healed, ${results.deactivated} deactivated, ${results.skipped} skipped, ${results.backupsRepaired} backups repaired`
         );
 
         return results;

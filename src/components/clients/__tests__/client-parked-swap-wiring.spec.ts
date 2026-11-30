@@ -27,6 +27,7 @@ function makeService(over: { createOrUpdate?: jest.Mock; users?: any[] } = {}) {
   };
   const usersService = {
     search: jest.fn(async () => over.users ?? [existingUser]),
+    findByMobileAnyStatus: jest.fn(async () => over.users ?? [existingUser]),
     expireAccount: jest.fn().mockResolvedValue(undefined),
     update: jest.fn().mockResolvedValue(1),
   };

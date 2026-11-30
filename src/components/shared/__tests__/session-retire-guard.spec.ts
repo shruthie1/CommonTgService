@@ -57,6 +57,11 @@ class GuardTestService extends BaseClientService<BaseClientDocument> {
 const statusWrites = (svc: GuardTestService) => svc.updateMock.mock.calls.filter(([, dto]) => 'status' in dto);
 const retiredEvents = (insertOne: jest.Mock) => insertOne.mock.calls.map((c) => c[0]).filter((d: any) => d.event === 'retired');
 
+// The CMS accountLeases lease (2026-11-30) is covered in retire-guard-holes / cms-pool-lease specs; free here.
+beforeEach(() => {
+    jest.spyOn(BaseClientService.prototype as any, 'acquirePoolLease')
+        .mockResolvedValue({ ok: true, lease: { mobile: '', fence: 1, lost: false, onLost: () => undefined, release: async () => undefined } });
+});
 afterEach(() => jest.restoreAllMocks());
 
 describe('guard rule', () => {

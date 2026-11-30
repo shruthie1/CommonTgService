@@ -11,9 +11,17 @@ import {
   TelegramManager,
   UsersService,
 } from '../../components';
-import { contains, parseError } from '../../utils';
+import { parseError } from '../../utils';
 import { getTelegramChannelLiveFacts } from '../../utils/telegram-utils/channel-live-facts';
 import { isEligibleDiscoveredChannel } from './channel-eligibility';
+import { containsToken, isAccountWideReason, isSessionScopedReason, sameSessionKey } from '../../components/shared/session-retire-guard';
+
+type MaintenanceUser = { mobile: string; tgId: string } & Record<string, any>;
+/** A users row of a buffer / promote mobile: its backup key (owner 2026-11-30, the backup keepalive). */
+type PoolBackupRow = MaintenanceUser & { poolOwner: 'buffer' | 'promote'; poolSession: string };
+
+/** Telegram codes that end this users session (or the account). Matched as whole tokens. */
+const MAINTENANCE_DEAD_CODES = ['USER_DEACTIVATED_BAN', 'USER_DEACTIVATED', 'SESSION_REVOKED', 'AUTH_KEY_UNREGISTERED'] as const;
 
 // users holds one doc per session, so one mobile can have several docs. The
 // selection query sorts by mobile and over-fetches by this factor so that `limit`
@@ -55,7 +63,10 @@ export class AccountMaintenanceService {
     try {
       this.logger.log(`Starting raw-user maintenance (limit=${limit}, skip=${skip})`);
       const users = await this.findEligibleUsers(limit, skip);
-      for (const user of users) await this.updateUser(user);
+      for (const user of users) {
+        if ((user as PoolBackupRow).poolOwner) await this.touchPoolBackup(user as PoolBackupRow);
+        else await this.updateUser(user);
+      }
       this.logger.log(`Completed raw-user maintenance: processed=${users.length}`);
       return { processed: users.length, skipped: false };
     } finally {
@@ -91,7 +102,7 @@ export class AccountMaintenanceService {
   private async findEligibleUsers(
     limit: number,
     skip: number,
-  ): Promise<Array<{ mobile: string; tgId: string } & Record<string, any>>> {
+  ): Promise<Array<MaintenanceUser | PoolBackupRow>> {
     const now = new Date();
     const weekAgo = new Date(now);
     weekAgo.setDate(weekAgo.getDate() - 7);
@@ -100,22 +111,26 @@ export class AccountMaintenanceService {
     const threeMonthsAgo = new Date(now);
     threeMonthsAgo.setDate(threeMonthsAgo.getDate() - 70);
 
-    // A mobile in either pool is owned by its lifecycle worker (CMS for
-    // buffer, UMS for promote).  UMS-test must never open that same Telegram
-    // session while it is doing the independent raw-user maintenance pass.
+    // Pool mobiles (owner 2026-11-30, "remove pool filter"): their users rows are the CMS backups. They are kept
+    // alive here on a flat 7-day cadence (no account-age tiers), on the users key only (never the pool key), and a
+    // row holding the pool key itself is never selected (AUTH_KEY_DUPLICATED against tg-aut / promote).
     const [bufferClients, promoteClients] = await Promise.all([
       this.bufferClientService.findAll(),
       this.promoteClientService.findAll(),
     ]);
-    const lifecycleMobiles = [
-      ...new Set(
-        [...bufferClients, ...promoteClients]
-          .map((client) => client.mobile)
-          .filter((mobile): mobile is string => Boolean(mobile)),
-      ),
-    ];
+    const poolOf = new Map<string, { owner: 'buffer' | 'promote'; sessions: string[] }>();
+    for (const [owner, docs] of [['buffer', bufferClients], ['promote', promoteClients]] as const) {
+      for (const doc of docs as Array<{ mobile?: string; session?: string }>) {
+        if (!doc?.mobile) continue;
+        const entry = poolOf.get(doc.mobile) ?? { owner, sessions: [] };
+        if (doc.session?.trim()) entry.sessions.push(doc.session.trim());
+        poolOf.set(doc.mobile, entry);
+      }
+    }
+    const lifecycleMobiles = [...poolOf.keys()];
+    const poolSessions = [...new Set([...poolOf.values()].flatMap((p) => p.sessions))];
     this.logger.log(
-      `Raw-user query excludes lifecycle pool mobiles: buffer=${bufferClients.length}, promote=${promoteClients.length}, unique=${lifecycleMobiles.length}`,
+      `Raw-user query: pool mobiles on the backup cadence: buffer=${bufferClients.length}, promote=${promoteClients.length}, unique=${lifecycleMobiles.length}`,
     );
 
     // Sorted by mobile so a mobile's duplicate docs are adjacent; within a mobile
@@ -124,20 +139,26 @@ export class AccountMaintenanceService {
     const rows = await this.usersService.executeQuery(
       {
         expired: false,
-        ...(lifecycleMobiles.length
-          ? { mobile: { $nin: lifecycleMobiles } }
-          : {}),
         updatedAt: { $lt: weekAgo },
         $or: [
-          { createdAt: { $gt: monthAgo }, updatedAt: { $lt: weekAgo } },
+          // Raw users: account-age tiers.
           {
-            createdAt: { $lte: monthAgo, $gt: threeMonthsAgo },
-            updatedAt: { $lt: monthAgo },
+            ...(lifecycleMobiles.length ? { mobile: { $nin: lifecycleMobiles } } : {}),
+            $or: [
+              { createdAt: { $gt: monthAgo }, updatedAt: { $lt: weekAgo } },
+              {
+                createdAt: { $lte: monthAgo, $gt: threeMonthsAgo },
+                updatedAt: { $lt: monthAgo },
+              },
+              {
+                createdAt: { $lte: threeMonthsAgo },
+                updatedAt: { $lte: threeMonthsAgo },
+              },
+            ],
           },
-          {
-            createdAt: { $lte: threeMonthsAgo },
-            updatedAt: { $lte: threeMonthsAgo },
-          },
+          // Pool backups: every 7 days, whatever the account age.
+          // A row holding a pool key is excluded here, before the limit, so it never fills the page (codex review).
+          ...(lifecycleMobiles.length ? [{ mobile: { $in: lifecycleMobiles }, session: { $nin: [...poolSessions, '', null] } }] : []),
         ],
         // $not also matches docs that never failed (field missing).
         maintenanceRetryAt: { $not: { $gt: now } },
@@ -151,11 +172,22 @@ export class AccountMaintenanceService {
     // One login per mobile per run: both `limit` and `skip` count mobiles.
     const seenMobiles = new Set<string>();
     const representatives: typeof rows = [];
+    let poolKeyRows = 0;
     for (const row of rows) {
       if (seenMobiles.has(row.mobile)) continue;
+      const pool = poolOf.get(row.mobile);
+      if (pool) {
+        // This row holds the pool key (enrolment copies it until rotation): never a second holder. A newer row of
+        // the same mobile may still be its backup, so the mobile stays open.
+        if (!row.session?.trim() || pool.sessions.some((s) => sameSessionKey(s, row.session))) { poolKeyRows++; continue; }
+        seenMobiles.add(row.mobile);
+        representatives.push({ ...row, poolOwner: pool.owner, poolSession: pool.sessions[0] ?? "" } as unknown as (typeof rows)[number]);
+        continue;
+      }
       seenMobiles.add(row.mobile);
       representatives.push(row);
     }
+    if (poolKeyRows) this.logger.log(`Raw-user query: ${poolKeyRows} pool users rows hold the pool key; not touched`);
     return representatives.slice(skip, skip + limit);
   }
 
@@ -273,22 +305,70 @@ export class AccountMaintenanceService {
         `Account maintenance failed for ${user.mobile}`,
         false,
       );
-      if (
-        contains(details.message.toLowerCase(), [
-          'user_deactivated_ban',
-          'user_deactivated',
-          'session_revoked',
-          'auth_key_unregistered',
-        ])
-      ) {
+      // Exact error codes (whole tokens): INPUT_USER_DEACTIVATED is about a peer, not this account, and must not
+      // match USER_DEACTIVATED (2026-11-30 audit: the substring match deleted the user and ran the full cascade).
+      const raw = error as { errorMessage?: unknown; message?: unknown } | null;
+      const errorText = [details.message, raw?.errorMessage, raw?.message].filter((t) => typeof t === 'string').join(' ');
+      if (MAINTENANCE_DEAD_CODES.some((code) => containsToken(errorText, code)) && !containsToken(errorText, 'INPUT_USER_DEACTIVATED')) {
         // The error text goes with the delete: a session-scoped one (AUTH_KEY_UNREGISTERED, SESSION_REVOKED)
         // expires only the users doc whose session failed, never a pool doc on another key (retire guard).
-        await this.usersService.delete(user.tgId, `User deleted: ${details.message.substring(0, 160)}`);
+        const failedSession = connectionManager.lastSessionUsed?.(user.mobile)?.session;
+        const reason = `User deleted: ${details.message.substring(0, 160)}`;
+        if (failedSession) await this.usersService.delete(user.tgId, reason, { failedSession });
+        else await this.usersService.delete(user.tgId, reason);
       } else {
         await this.recordMaintenanceFailure(user);
       }
     } finally {
       if (manager) await connectionManager.unregisterClient(user.mobile);
+      await sleep(2000);
+    }
+  }
+
+  /**
+   * Backup keepalive for a pool mobile (owner 2026-11-30): connect its users row's OWN key (explicit, never the pool
+   * key), getMe, disconnect. No presence change (UpdateStatus would show the account online over tg-aut's own
+   * presence), no profile reads. A permanent error expires that users row only and queues a fresh backup from the
+   * pool session; the pool row is never touched. A CMS flow holding a client on this mobile: skipped.
+   */
+  private async touchPoolBackup(row: PoolBackupRow): Promise<void> {
+    const mobile = row.mobile;
+    const m = `****${String(mobile).slice(-4)}`;
+    if (connectionManager.hasClient(mobile)) {
+      this.logger.log(`users-session kind=backup_touch_skipped mobile=${m} why=client_open`);
+      return;
+    }
+    const owner = row.poolOwner === 'promote' ? this.promoteClientService : this.bufferClientService;
+    try {
+      // A standalone client on the users key (codex review 2026-11-30): the connection manager would cascade an
+      // account-wide error to the pool row. getMe only; the pool key is never connected here.
+      const live = await owner.touchBackupKey(mobile, row.session);
+      if (!live) {
+        await this.recordMaintenanceFailure(row);
+        this.logger.warn(`users-session kind=backup_touch_inconclusive mobile=${m} pool=${row.poolOwner}`);
+        return;
+      }
+      await this.usersService.updateByFilter(
+        { tgId: row.tgId, session: row.session },
+        { maintenanceFailures: 0, maintenanceRetryAt: null } as any,
+      );
+      this.logger.log(`users-session kind=backup_touched mobile=${m} pool=${row.poolOwner}`);
+    } catch (error) {
+      const details = parseError(error, `Backup keepalive failed for ${m}`, false);
+      const raw = error as { errorMessage?: unknown; message?: unknown } | null;
+      const errorText = [details.message, raw?.errorMessage, raw?.message].filter((t) => typeof t === 'string').join(' ');
+      // Every permanent session / account code (shared classification). AUTH_KEY_DUPLICATED is not a dead backup
+      // here: another flow may hold this same backup key right now.
+      const dead = (isSessionScopedReason(errorText) || isAccountWideReason(errorText) || MAINTENANCE_DEAD_CODES.some((code) => containsToken(errorText, code)))
+        && !containsToken(errorText, 'INPUT_USER_DEACTIVATED') && !containsToken(errorText, 'AUTH_KEY_DUPLICATED');
+      if (dead) {
+        await this.usersService.expireSessionRow(mobile, row.session, `Backup keepalive: ${details.message.substring(0, 160)}`);
+        owner.scheduleBackupRecreate(mobile, row.session, row.poolSession);
+        this.logger.warn(`users-session kind=backup_dead mobile=${m} pool=${row.poolOwner}: row expired, fresh backup queued`);
+      } else {
+        await this.recordMaintenanceFailure(row);
+      }
+    } finally {
       await sleep(2000);
     }
   }

@@ -382,7 +382,7 @@ describe('UsersController', () => {
     describe('expire', () => {
         it('calls service.delete', async () => {
             await expect(controller.expire('id1')).resolves.toBe('deleted');
-            expect(stub.delete).toHaveBeenCalledWith('id1');
+            expect(stub.delete).toHaveBeenCalledWith('id1', 'User deleted', { operator: true });
         });
     });
 

@@ -475,7 +475,13 @@ describe('pool onboarding parity (buffer vs promote)', () => {
             (h.telegramService.getChannelInfo as jest.Mock).mockImplementationOnce(async () => { throw Object.assign(new Error('USER_DEACTIVATED_BAN'), { errorMessage: 'USER_DEACTIVATED_BAN' }); });
             const err = await setAs(pool, '919100000064').catch((e) => e);
             expect(err.constructor.name).toBe('HttpException');
-            expect(h.usersService.expireAccount).toHaveBeenCalledWith('919100000064', B ? 'Permanent error during buffer enrollment' : 'Permanent error during promote enrollment');
+            // Audit 2026-11-30: the Telegram error and the failed (users) session go with it, never a token-free reason.
+            expect(h.usersService.expireAccount).toHaveBeenCalledWith(
+                '919100000064',
+                expect.stringMatching(new RegExp(`^Permanent error during ${B ? 'buffer' : 'promote'} enrollment: .*USER_DEACTIVATED_BAN`)),
+                undefined,
+                { failedSession: expect.any(String) },
+            );
             expect({ message: err.message, status: err.status }).toEqual(SETAS_PERMANENT_ERROR[pool]);
             expect(await h.models[pool].countDocuments({ mobile: '919100000064' })).toBe(0);
 
@@ -572,7 +578,7 @@ describe('pool onboarding parity (buffer vs promote)', () => {
             const bots = (h.services[pool] as any).botsService.sendMessageByCategory as jest.Mock;
             await h.models[pool].create(poolDoc(pool, { mobile: '919100000040', inUse: true }));
 
-            await h.services[pool].markAsInactive('919100000040', 'gone');
+            await h.services[pool].markAsInactive('919100000040', 'gone', undefined, { operator: true }); // the HTTP route; a token-free reason alone is refused (retire guard)
             let doc = await h.models[pool].findOne({ mobile: '919100000040' }).lean<any>();
             expect(doc).toMatchObject({ status: 'inactive', inUse: false, message: 'gone' });
             expect(bots.mock.calls).toEqual([[ 'ACCOUNT_NOTIFICATIONS', {

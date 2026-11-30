@@ -19,6 +19,7 @@ import { enrolmentEligibilityFilter, enrolmentIneligibilityReasons } from './can
 import { ONBOARDING_PACING, type PoolProfile } from './pool-profile';
 import { accountRoleEventsCollectionOf, recordAccountRoleEventSoon } from '../../clients/account-role-events';
 import { POOL_CLAIM_BODY_MAX_TIME_MS } from './pool-claim';
+import type { RetireEvidence } from '../session-retire-guard';
 
 export interface SetAsPort {
     profile: Readonly<PoolProfile>;
@@ -26,7 +27,7 @@ export interface SetAsPort {
     usersService: {
         search(filter: { mobile: string; expired: boolean }): Promise<Array<{ tgId?: string; session?: string | null }>>;
         executeQuery(query: object, sort?: Record<string, 1 | -1>, limit?: number): Promise<unknown[]>;
-        expireAccount(mobile: string, reason: string): Promise<unknown>;
+        expireAccount(mobile: string, reason: string, roleEvent?: { opId?: string | null }, evidence?: RetireEvidence): Promise<unknown>;
     };
     clientService: { findAll(): Promise<Array<{ clientId: string; mobile: string }>> };
     telegramService: { getChannelInfo(mobile: string, sendIds: boolean): Promise<{ ids: unknown[] }> };
@@ -151,7 +152,11 @@ export async function setAsPoolClient(
             : parseError(error);
         // Retire permanently dead accounts at the source (cascades to pools)
         if (isPermanentError(errorDetails)) {
-            try { await port.usersService.expireAccount(canonicalMobile, cfg.permanentErrorReason); } catch { /* best effort, as before */ }
+            // The Telegram error and the session it ran on (the users session) go with it: a token-free reason expired
+            // every users doc and retired the pool doc whatever key failed (2026-11-30 audit).
+            try {
+                await port.usersService.expireAccount(canonicalMobile, `${cfg.permanentErrorReason}: ${errorDetails.message}`, undefined, { failedSession: connectionManager.lastSessionUsed?.(canonicalMobile)?.session ?? sourceSession });
+            } catch { /* best effort, as before */ }
         }
         throw new HttpException(errorDetails.message, errorDetails.status);
     } finally {

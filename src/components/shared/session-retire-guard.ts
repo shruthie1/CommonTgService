@@ -18,7 +18,7 @@ import { connectionManager } from '../Telegram/utils/connection-manager';
 
 /** Whole-token match (letters, digits, '_' are word chars). Same rule as utils/isPermanentError, kept local so a
  * mocked isPermanentError never disables the guard. */
-function containsToken(text: string, token: string): boolean {
+export function containsToken(text: string, token: string): boolean {
     const hay = text.toUpperCase();
     const needle = token.toUpperCase();
     const word = (c: string | undefined) => !!c && /[A-Z0-9_]/.test(c);
@@ -49,6 +49,11 @@ export const ACCOUNT_WIDE_ERRORS = [
     'FROZEN_METHOD_INVALID',
     'FROZEN_PARTICIPANT_MISSING',
 ] as const;
+
+/** True when `reason` names an account-wide error (ban, deactivated, frozen). */
+export function isAccountWideReason(reason: string | null | undefined): boolean {
+    return typeof reason === 'string' && ACCOUNT_WIDE_ERRORS.some((t) => containsToken(reason, t));
+}
 
 /** True when `reason` names a session-scoped error and no account-wide one. */
 export function isSessionScopedReason(reason: string | null | undefined): boolean {
@@ -83,27 +88,72 @@ export function sameSessionKey(a: string | null | undefined, b: string | null | 
 export interface RetireEvidence {
     failedSession?: string | null;
     operator?: boolean;
+    /**
+     * The caller's own account-level verdict for a reason that carries no Telegram error token (foreign 2FA, a main the
+     * rescue pass already found retired). Never overrides a session-scoped token.
+     */
+    accountWide?: boolean;
 }
 
 export type RetireDecision =
-    | { allow: true; why: 'not_session_scoped' | 'operator' | 'no_pool_session' | 'pool_session_failed' }
-    | { allow: false; why: 'failed_session_unknown' | 'failed_session_not_pool' };
+    | { allow: true; why: 'not_session_scoped' | 'operator' | 'account_wide_verdict' | 'no_pool_session' | 'pool_session_failed' }
+    | { allow: false; why: 'failed_session_unknown' | 'failed_session_not_pool' | 'reason_unscoped' };
 
-/** The one decision every retire path asks. */
+/**
+ * The one decision every retire path asks.
+ * - operator: allow. Account-wide token (ban, deactivated, frozen): allow.
+ * - session-scoped token: allow only when the failed session is the pool session.
+ * - no token at all ("Client retired", "Permanent error during enrollment", "User deleted"): the reason says nothing
+ *   about the account. Allow only with an explicit account-level verdict (`accountWide`) or when the failed session is
+ *   the pool session; otherwise refuse (2026-11-30 audit: token-free reasons bypassed the guard).
+ */
 export function decidePoolRetire(input: {
     reason: string | null | undefined;
     poolSession: string | null | undefined;
     evidence?: RetireEvidence | null;
 }): RetireDecision {
     if (input.evidence?.operator) return { allow: true, why: 'operator' };
-    if (!isSessionScopedReason(input.reason)) return { allow: true, why: 'not_session_scoped' };
+    if (isAccountWideReason(input.reason)) return { allow: true, why: 'not_session_scoped' };
+    const scoped = isSessionScopedReason(input.reason);
+    if (!scoped && input.evidence?.accountWide) return { allow: true, why: 'account_wide_verdict' };
     // A pool doc without a session string has no key a process could run on: nothing to protect.
     if (!sessionKey(input.poolSession)) return { allow: true, why: 'no_pool_session' };
     const failed = input.evidence?.failedSession;
+    if (!scoped) {
+        return sessionKey(failed) && sameSessionKey(failed, input.poolSession)
+            ? { allow: true, why: 'pool_session_failed' }
+            : { allow: false, why: 'reason_unscoped' };
+    }
     if (!sessionKey(failed)) return { allow: false, why: 'failed_session_unknown' };
     return sameSessionKey(failed, input.poolSession)
         ? { allow: true, why: 'pool_session_failed' }
         : { allow: false, why: 'failed_session_not_pool' };
+}
+
+/** Property a thrown error carries to name the session that failed (rotateSession, heal). */
+const FAILED_SESSION = 'retireFailedSession';
+
+/** Tag `error` with the session that produced it. Returns the same error. Non-objects are wrapped in an Error. */
+export function withFailedSession<E>(error: E, session: string | null | undefined): E {
+    if (!session) return error;
+    const target = (error !== null && typeof error === 'object') ? error : new Error(String(error));
+    try {
+        Object.defineProperty(target, FAILED_SESSION, { value: session, enumerable: false, configurable: true, writable: true });
+    } catch { /* frozen object: no evidence, the guard fails closed */ }
+    return target as E;
+}
+
+/** The session a thrown error was tagged with, or undefined. */
+export function failedSessionOf(error: unknown): string | undefined {
+    if (error === null || typeof error !== 'object') return undefined;
+    const value = (error as Record<string, unknown>)[FAILED_SESSION];
+    return typeof value === 'string' && value ? value : undefined;
+}
+
+/** Evidence from a thrown error: `{ failedSession }` when tagged, else undefined (the caller's fallback applies). */
+export function evidenceFromError(error: unknown): RetireEvidence | undefined {
+    const failedSession = failedSessionOf(error);
+    return failedSession ? { failedSession } : undefined;
 }
 
 /** Greppable log line for a refused retirement. Mobile is masked by the caller. */
@@ -114,9 +164,12 @@ export function retireGuardLine(path: string, maskedMobile: string, pool: string
 /**
  * Evidence for a retire decision: the caller's, else the session the last default connect for this mobile used
  * (connection manager, 30 min), else the caller's object as given (no failed session = unknown = fail closed).
+ * With `reason`: the fallback applies only to a session-scoped reason.
  */
-export function retireEvidenceFor(mobile: string, evidence?: RetireEvidence): RetireEvidence | undefined {
-    if (evidence && (evidence.operator || evidence.failedSession)) return evidence;
+export function retireEvidenceFor(mobile: string, evidence?: RetireEvidence, reason?: string | null): RetireEvidence | undefined {
+    if (evidence && (evidence.operator || evidence.failedSession || evidence.accountWide)) return evidence;
+    // The fallback names the session of a session-scoped error only. A token-free reason gets explicit evidence or none.
+    if (reason !== undefined && !isSessionScopedReason(reason)) return evidence;
     const lookup = (connectionManager as { lastSessionUsed?: (m: string) => { session: string } | null } | undefined)?.lastSessionUsed;
     const use = typeof lookup === 'function' ? lookup.call(connectionManager, mobile) : null;
     return use ? { ...evidence, failedSession: use.session } : evidence;

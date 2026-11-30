@@ -182,10 +182,22 @@ const rows: Row[] = [
     setup: async (fx) => { await fx.world(); await sibling(fx, ['919000920001', '919000920002'].slice(0, n)); await fx.addBuffer(T3, limited(5)); },
     run: (fx) => setup(fx), expect: swappedTo(T3, 3),
   })),
+  // Owner rule 2026-11-30 ("must ensure working backup session, also it must not be dependency"): a spare with an
+  // expired users doc or no distinct backup still counts (2FA on); the cutover makes the backup.
   ...([
     ['DS-28', 'expired users doc', () => ({ expired: true })],
+  ] as Array<[string, string, (m: string) => Record<string, unknown>]>).map(([id, label, user]): Row => ({
+    id,
+    name: `sibling spare with ${label} still counts (3 usable) -> lends`,
+    setup: async (fx) => {
+      await fx.world();
+      await sibling(fx, ['919000920001', '919000920002', '919000920003'], () => ({}), (m) => (m.endsWith('3') ? user(m) : {}));
+      await fx.addBuffer(T3, limited(5));
+    },
+    run: (fx) => setup(fx), expect: swappedTo('919000920001', null),
+  })),
+  ...([
     ['DS-29', 'no 2FA', () => ({ twoFA: false })],
-    ['DS-30', 'no distinct backup session', (m: string) => ({ session: `s-${m}` })],
   ] as Array<[string, string, (m: string) => Record<string, unknown>]>).map(([id, label, user]): Row => ({
     id,
     name: `sibling spare with ${label} is not counted (3 rows, 2 usable) -> no lend, tier 3`,
@@ -195,6 +207,18 @@ const rows: Row[] = [
       await fx.addBuffer(T3, limited(5));
     },
     run: (fx) => setup(fx), expect: swappedTo(T3, 3),
+  })),
+  ...([
+    ['DS-30', 'no distinct backup session', (m: string) => ({ session: `s-${m}` })],
+  ] as Array<[string, string, (m: string) => Record<string, unknown>]>).map(([id, label, user]): Row => ({
+    id,
+    name: `sibling spare with ${label} still counts (3 usable) -> lends`,
+    setup: async (fx) => {
+      await fx.world();
+      await sibling(fx, ['919000920001', '919000920002', '919000920003'], () => ({}), (m) => (m.endsWith('3') ? user(m) : {}));
+      await fx.addBuffer(T3, limited(5));
+    },
+    run: (fx) => setup(fx), expect: swappedTo('919000920001', null),
   })),
   { id: 'DS-31', name: 'another persona (different dbcoll) never lends',
     setup: async (fx) => {
@@ -244,7 +268,28 @@ const rows: Row[] = [
     ['DS-45', 'channels < 200', { channels: 199 }],
     ['DS-46', 'status inactive', { status: 'inactive' }],
     ['DS-47', 'inUse', { inUse: true, clientId: 'other9' }],
-    ['DS-48', 'users doc expired', {}, { expired: true }],
+  ] as Array<[string, string, Record<string, unknown>, Record<string, unknown>?]>).map(([id, label, extra, user]): Row => ({
+    id,
+    name: `exclusion: ${label} -> never swapped in (any tier)`,
+    setup: async (fx) => {
+      await fx.world();
+      await fx.addBuffer('919000970001', { ...limited(3), ...extra }, user || {});
+      await fx.addBuffer('919000970002', { ...harsh(), ...extra, ...(extra.inUse ? { clientId: 'other8' } : {}) }, user || {});
+    },
+    run: (fx) => setup(fx), expect: noSwap(0),
+  })),
+  { id: 'DS-48', name: 'owner rule 2026-11-30: users doc expired (2FA on) is still swapped in; the cutover makes the backup',
+    setup: async (fx) => {
+      await fx.world();
+      await fx.addBuffer('919000970001', { ...limited(3) }, { expired: true });
+      await fx.addBuffer('919000970002', { ...harsh() }, { expired: true });
+    },
+    run: (fx) => setup(fx),
+    expect: async (out) => {
+      expect(out).toMatchObject({ status: 'swapped', swapped: true });
+      expect(['919000970001', '919000970002']).toContain(out.newMobile);
+    } },
+  ...([
     ['DS-49', 'users doc without 2FA', {}, { twoFA: false }],
     ['DS-50', 'other dbcoll pool (other clientId)', { clientId: 'kavya1' }],
   ] as Array<[string, string, Record<string, unknown>, Record<string, unknown>?]>).map(([id, label, extra, user]): Row => ({
@@ -523,7 +568,7 @@ const rows: Row[] = [
   { id: 'DS-88', name: 'current-mobile guard: client mobile changed mid-flow -> ConflictException, no client/marker/ownership writes',
     setup: async (fx) => {
       await fx.world(); await fx.addBuffer(T3, limited(5));
-      (connectionManager.getClient as jest.Mock).mockImplementationOnce(async () => { await fx.writeClient(CLIENT, { mobile: '919000977777' }); return {}; });
+      (connectionManager.getClient as jest.Mock).mockImplementationOnce(async () => { await fx.writeClient(CLIENT, { mobile: '919000977777' }); return { getMe: async () => ({ username: 'u' }) }; });
     },
     run: (fx) => setup(fx),
     expect: async (out, fx) => {
@@ -1042,7 +1087,7 @@ const rows: Row[] = [
       expect(r.out.upgrade.filter((x: any) => x.status === 'no_candidate')).toHaveLength(3);
       expect(r.out.upgrade).toContainEqual({ clientId: 'degok', fromTier: 3, status: 'cleared' });
     } },
-  { id: 'DS-124', name: 'job passes never create a backup session: a candidate without a stored distinct one is skipped, the next one is taken',
+  { id: 'DS-124', name: 'job passes never create a backup session at scan time; a candidate without a stored distinct one is still taken (owner rule 2026-11-30)',
     setup: async (fx) => {
       await deadWorld(fx);
       await fx.addBuffer(T1, {}, { session: `s-${T1}` }); // users backup == the buffer's own session
@@ -1050,9 +1095,8 @@ const rows: Row[] = [
     },
     run: (fx) => maintain(fx),
     expect: async (out, fx) => {
-      expect(out.rescue).toEqual([expect.objectContaining({ status: 'swapped', newMobile: '919000911112' })]);
+      expect(out.rescue).toEqual([expect.objectContaining({ status: 'swapped', newMobile: T1 })]);
       expect(fx.buffer.getOrEnsureDistinctUsersBackupSession).not.toHaveBeenCalled();
-      expect(mockProbe.mock.calls.map(([m]: any[]) => m)).not.toContain(T1);
     } },
   { id: 'DS-125', name: 'refill trusts the main\'s stored SpamBot verdict only when <= 7 days old (60-day-old harsh: no swap, no restart)',
     setup: async (fx) => {
@@ -1919,7 +1963,7 @@ const rows: Row[] = [
       await noSwap(0)(out, fx);
       expect(out.status).toBe('no_candidate');
       expect(out.moreCandidatesPending).toBeUndefined();
-      expect(fx.buffer.getOrEnsureDistinctUsersBackupSession).toHaveBeenCalledTimes(10);
+      expect(fx.buffer.getOrEnsureDistinctUsersBackupSession).not.toHaveBeenCalled();
       expect(out.logs).toContain(`swap-candidate kind=skip reason=backup_cap client=${CLIENT} mobile=****0010 cap=10`);
       expect(out.logs).toContain(`swap-candidate kind=result status=no_candidate client=${CLIENT} pending=false detail=backup_cap`);
     } },

@@ -241,7 +241,7 @@ describe('accountRoleEvents: old main after the cutover (handleReplacedClient)',
     const { service, insertOne, usersService } = makeService();
     await service.handleReplacedClient(existingClient, OLD, false, true, 5, 'USER_DEACTIVATED');
     await flush();
-    expect(usersService.expireAccount).toHaveBeenCalledWith(OLD, 'USER_DEACTIVATED');
+    expect(usersService.expireAccount).toHaveBeenCalledWith(OLD, 'USER_DEACTIVATED', undefined, { failedSession: 'old-session' });
     expect(insertOne).not.toHaveBeenCalled();
   });
 
@@ -291,19 +291,21 @@ describe('accountRoleEvents: permanent retire of the old main carries the cutove
   it('permanent replace reason: expireAccount gets { opId }', async () => {
     const { service, usersService } = makeService();
     await service.handleReplacedClient(existingClient, OLD, false, true, 5, 'USER_DEACTIVATED', { swappedAt, persona: 'shruthi' });
-    expect(usersService.expireAccount).toHaveBeenCalledWith(OLD, 'USER_DEACTIVATED', { opId });
+    expect(usersService.expireAccount).toHaveBeenCalledWith(OLD, 'USER_DEACTIVATED', { opId }, { failedSession: 'old-session' });
   });
 
-  it('user doc missing: expireAccount gets { opId }', async () => {
+  // 2026-11-30 audit: a missing users doc says nothing about the old main's own (pool) key: never retired for it.
+  it('user doc missing: the old main is not retired for it', async () => {
     const { service, usersService } = makeService();
     usersService.search.mockResolvedValueOnce([]);
+    usersService.findByMobileAnyStatus.mockResolvedValueOnce([]);
     await service.handleReplacedClient(existingClient, OLD, false, true, 5, 'POOL_REFILL', { swappedAt, persona: 'shruthi' });
-    expect(usersService.expireAccount).toHaveBeenCalledWith(OLD, expect.stringContaining('user document missing'), { opId });
+    expect(usersService.expireAccount).not.toHaveBeenCalled();
   });
 
   it('permanent error while returning (outer catch): expireAccount gets { opId }', async () => {
     const { service, usersService } = makeService();
-    usersService.search.mockRejectedValueOnce(new Error('USER_DEACTIVATED_BAN'));
+    usersService.findByMobileAnyStatus.mockRejectedValueOnce(new Error('USER_DEACTIVATED_BAN'));
     await service.handleReplacedClient(existingClient, OLD, false, true, 5, 'POOL_REFILL', { swappedAt, persona: 'shruthi' });
     expect(usersService.expireAccount).toHaveBeenCalledWith(OLD, expect.any(String), { opId });
   });
@@ -314,11 +316,10 @@ describe('accountRoleEvents: permanent retire of the old main carries the cutove
     expect(usersService.expireAccount).toHaveBeenCalledWith(OLD, expect.any(String), { opId });
   });
 
-  it('no swappedAt (no cutover opId): the 2-argument call is unchanged', async () => {
+  it('no swappedAt (no cutover opId): no role-event arg, the main session is the evidence', async () => {
     const { service, usersService } = makeService();
     await service.handleReplacedClient(existingClient, OLD, false, true, 5, 'USER_DEACTIVATED');
-    expect(usersService.expireAccount).toHaveBeenCalledWith(OLD, 'USER_DEACTIVATED');
-    expect(usersService.expireAccount.mock.calls[0]).toHaveLength(2);
+    expect(usersService.expireAccount).toHaveBeenCalledWith(OLD, 'USER_DEACTIVATED', undefined, { failedSession: 'old-session' });
   });
 });
 
@@ -353,15 +354,16 @@ describe('old main pool return: foreign 2FA stays dropped (owner rule)', () => {
     expect(bufferClientService.update).not.toHaveBeenCalledWith(OLD, expect.objectContaining({ status: 'active' }));
     expect(bufferClientService.update).not.toHaveBeenCalled();
     expect(events(insertOne).filter((e) => e.event === 'returned')).toEqual([]);
-    expect(usersService.expireAccount).toHaveBeenCalledWith(OLD, expect.stringContaining('PASSWORD_HASH_INVALID'));
+    expect(usersService.expireAccount).toHaveBeenCalledWith(OLD, expect.stringContaining('PASSWORD_HASH_INVALID'), undefined, { accountWide: true });
   });
 
-  it('a transient backup-login error (FLOOD_WAIT) still releases the old main for a retry', async () => {
+  // Owner rule 2026-11-30: the backup is never a dependency. A transient backup error returns the old main in full.
+  it('a transient backup-login error (FLOOD_WAIT) still returns the old main (backup left to the pool check)', async () => {
     const { service, insertOne, bufferClientService, usersService } = withRealBackupCheck(rpc('FLOOD_WAIT_60'));
     await service.returnOldClientToBufferPool(existingClient, existingUser, OLD, 5, 'POOL_REFILL');
     await flush();
-    expect(bufferClientService.update).toHaveBeenCalledWith(OLD, expect.objectContaining({ status: 'active', inUse: false }));
-    expect(events(insertOne)).toEqual([expect.objectContaining({ event: 'returned', by: 'cms:pool-return-retry' })]);
+    expect(bufferClientService.createOrUpdate).toHaveBeenCalledWith(OLD, expect.objectContaining({ status: 'active', inUse: false }), { suppressEnrolledEvent: true });
+    expect(events(insertOne).map((e) => e.event)).toEqual(['returned']);
     expect(usersService.expireAccount).not.toHaveBeenCalled();
   });
 });

@@ -166,6 +166,8 @@ export interface ProbeOptions {
   pollIntervalMs?: number;
   totalTimeoutMs?: number;
   now?: () => Date;
+  /** Connect with THIS session (the pool key, under the caller's CMS lease) instead of the users session. */
+  session?: string;
 }
 
 /**
@@ -219,7 +221,7 @@ export async function probeSpamBot(mobile: string, options: ProbeOptions = {}): 
     }
   };
 
-  const connecting = connectionManager.getClient(mobile, { handler: false });
+  const connecting = connectionManager.getClient(mobile, { handler: false, ...(options.session ? { session: options.session } : {}) });
   connecting.catch(() => undefined); // a timed-out connect may reject later; never leave it unhandled
   let manager: Awaited<typeof connecting>;
   try {

@@ -248,6 +248,12 @@ afterAll(async () => {
 // ════════════════════════════════════════════════════════════════════════════
 // Lifecycle / cleanup / map helpers
 // ════════════════════════════════════════════════════════════════════════════
+// The CMS accountLeases lease (2026-11-30) is covered in retire-guard-holes / cms-pool-lease specs; free here.
+beforeEach(() => {
+    jest.spyOn(BaseClientService.prototype as any, 'acquirePoolLease')
+        .mockResolvedValue({ ok: true, lease: { mobile: '', fence: 1, lost: false, onLost: () => undefined, release: async () => undefined } });
+});
+
 describe('lifecycle & map helpers', () => {
     test('onModuleDestroy -> cleanup clears maps, counters, scope and intervals', async () => {
         const service = new TestBaseService();
@@ -1593,7 +1599,7 @@ describe('healDeadSessions', () => {
 
     test('heals a dead session via sessionService', async () => {
         const service = new TestBaseService(makeHealModel([{ mobile: 'm2', session: 'dead-session' }]));
-        jest.spyOn(service as any, 'createVerifiedSessionClient').mockResolvedValue(null);
+        jest.spyOn(service as any, 'createVerifiedSessionClient').mockRejectedValue(Object.assign(new Error('AUTH_KEY_UNREGISTERED'), { errorMessage: 'AUTH_KEY_UNREGISTERED' })); // retire only on a permanent pool-key error (2026-11-30)
         service.sessionServiceMock.createSession.mockResolvedValueOnce({ success: true, session: 'new-session' });
         const r = await service.healDeadSessions();
         expect(r.healed).toBe(1);
@@ -1602,7 +1608,7 @@ describe('healDeadSessions', () => {
 
     test('deactivates when session creation fails', async () => {
         const service = new TestBaseService(makeHealModel([{ mobile: 'm3', session: 'dead-session' }]));
-        jest.spyOn(service as any, 'createVerifiedSessionClient').mockResolvedValue(null);
+        jest.spyOn(service as any, 'createVerifiedSessionClient').mockRejectedValue(Object.assign(new Error('AUTH_KEY_UNREGISTERED'), { errorMessage: 'AUTH_KEY_UNREGISTERED' })); // retire only on a permanent pool-key error (2026-11-30)
         service.sessionServiceMock.createSession.mockResolvedValueOnce({ success: false, error: 'cannot create' });
         const r = await service.healDeadSessions();
         expect(r.deactivated).toBe(1);
@@ -1611,7 +1617,7 @@ describe('healDeadSessions', () => {
 
     test('deactivates when session creation throws', async () => {
         const service = new TestBaseService(makeHealModel([{ mobile: 'm4', session: 'dead-session' }]));
-        jest.spyOn(service as any, 'createVerifiedSessionClient').mockResolvedValue(null);
+        jest.spyOn(service as any, 'createVerifiedSessionClient').mockRejectedValue(Object.assign(new Error('AUTH_KEY_UNREGISTERED'), { errorMessage: 'AUTH_KEY_UNREGISTERED' })); // retire only on a permanent pool-key error (2026-11-30)
         service.sessionServiceMock.createSession.mockRejectedValueOnce(new Error('create exploded'));
         const r = await service.healDeadSessions();
         expect(r.deactivated).toBe(1);
@@ -2376,7 +2382,7 @@ describe('healDeadSessions deactivation-failed bookkeeping', () => {
 
     test('records an error entry when creation fails AND deactivation also fails', async () => {
         const service = new TestBaseService(makeHealModel([{ mobile: 'm-heal-fail', session: 'dead-session' }]));
-        jest.spyOn(service as any, 'createVerifiedSessionClient').mockResolvedValue(null);
+        jest.spyOn(service as any, 'createVerifiedSessionClient').mockRejectedValue(Object.assign(new Error('AUTH_KEY_UNREGISTERED'), { errorMessage: 'AUTH_KEY_UNREGISTERED' })); // retire only on a permanent pool-key error (2026-11-30)
         service.sessionServiceMock.createSession.mockResolvedValueOnce({ success: false, error: 'no strategy worked' });
         // deactivateClient returns false (updateStatus fails) -> hits the else error-push branch (line 2738).
         service.updateStatusMock.mockRejectedValueOnce(new Error('db down'));
@@ -2914,7 +2920,7 @@ describe('P4 re-review: heal and orphan backfill around the parked guard', () =>
 
     test('SB: createSession refused by the parked guard (retryable, PARKED_SESSION_BUSY) → skipped, never deactivated', async () => {
         const service = new TestBaseService(makeHealModel([{ mobile: '919000000011', session: 'dead-pool-key' }]));
-        jest.spyOn(service as any, 'createVerifiedSessionClient').mockResolvedValue(null);
+        jest.spyOn(service as any, 'createVerifiedSessionClient').mockRejectedValue(Object.assign(new Error('AUTH_KEY_UNREGISTERED'), { errorMessage: 'AUTH_KEY_UNREGISTERED' })); // retire only on a permanent pool-key error (2026-11-30)
         const deactivate = jest.spyOn(service as any, 'deactivateClient').mockResolvedValue(true);
         service.sessionServiceMock.createSession.mockResolvedValueOnce({
             success: false, error: 'Account is in use by the parked responder (open_episode); try again later', retryable: true, code: 'PARKED_SESSION_BUSY',
@@ -2929,7 +2935,7 @@ describe('P4 re-review: heal and orphan backfill around the parked guard', () =>
 
     test('SB: any retryable creation failure (rate limit) → skipped; a non-retryable one still deactivates', async () => {
         const service = new TestBaseService(makeHealModel([{ mobile: '919000000012', session: 'k1' }, { mobile: '919000000013', session: 'k2' }]));
-        jest.spyOn(service as any, 'createVerifiedSessionClient').mockResolvedValue(null);
+        jest.spyOn(service as any, 'createVerifiedSessionClient').mockRejectedValue(Object.assign(new Error('AUTH_KEY_UNREGISTERED'), { errorMessage: 'AUTH_KEY_UNREGISTERED' })); // retire only on a permanent pool-key error (2026-11-30)
         const deactivate = jest.spyOn(service as any, 'deactivateClient').mockResolvedValue(true);
         service.sessionServiceMock.createSession
             .mockResolvedValueOnce({ success: false, error: 'Rate limit exceeded', retryable: true })
@@ -3002,7 +3008,7 @@ describe('foreign 2FA drops the mobile (owner rule)', () => {
         const n = await service.pub.set2fa({ mobile: '919990000501', tgId: 'tg-501', warmupPhase: WarmupPhase.SETTLING }, 0);
         expect(n).toBe(0);
         expect(service.updateStatusMock).toHaveBeenCalledWith('919990000501', 'inactive', expect.stringMatching(/^\[UNSAFE\] foreign_2fa: Foreign 2FA/));
-        expect(service.usersServiceMock.expireAccount).toHaveBeenCalledWith('919990000501', expect.any(String));
+        expect(service.usersServiceMock.expireAccount).toHaveBeenCalledWith('919990000501', expect.any(String), undefined, { accountWide: true });
         expect(dropLines(warn)).toEqual(['mobile-drop reason=foreign_2fa mobile=••••0501 pool=buffer path=warmup_set2fa']);
     });
 
@@ -3040,7 +3046,7 @@ describe('foreign 2FA drops the mobile (owner rule)', () => {
         service.telegramServiceMock.createNewSession.mockRejectedValueOnce(rpc('PASSWORD_HASH_INVALID'));
         await expect(service.pub.createDistinctSessionString('919990000504', ['old'])).rejects.toThrow('PASSWORD_HASH_INVALID');
         expect(service.updateStatusMock).toHaveBeenCalledWith('919990000504', 'inactive', expect.stringContaining('foreign_2fa'));
-        expect(service.usersServiceMock.expireAccount).toHaveBeenCalledWith('919990000504', expect.any(String));
+        expect(service.usersServiceMock.expireAccount).toHaveBeenCalledWith('919990000504', expect.any(String), undefined, { accountWide: true });
         expect(dropLines(warn)).toEqual(['mobile-drop reason=foreign_2fa mobile=••••0504 pool=buffer path=new_session']);
     });
 
@@ -3081,7 +3087,7 @@ describe('foreign 2FA drops the mobile (owner rule)', () => {
         service.telegramServiceMock.createNewSession.mockRejectedValueOnce(rpc('PASSWORD_HASH_INVALID'));
         await expect(service.pub.createDistinctSessionString('919990000509', ['old'])).rejects.toThrow();
         expect(service.updateStatusMock).not.toHaveBeenCalled();
-        expect(service.usersServiceMock.expireAccount).toHaveBeenCalledWith('919990000509', expect.any(String));
+        expect(service.usersServiceMock.expireAccount).toHaveBeenCalledWith('919990000509', expect.any(String), undefined, { accountWide: true });
         const text = JSON.stringify(notice.mock.calls);
         expect(notice).toHaveBeenCalledTimes(1);
         expect(text).toContain('retired via users cascade');
@@ -3094,6 +3100,6 @@ describe('foreign 2FA drops the mobile (owner rule)', () => {
         service.updateStatusMock.mockRejectedValueOnce(new Error('not found'));
         service.telegramServiceMock.createNewSession.mockRejectedValueOnce(rpc('PASSWORD_HASH_INVALID'));
         await expect(service.pub.createDistinctSessionString('919990000508', ['old'])).rejects.toThrow();
-        expect(service.usersServiceMock.expireAccount).toHaveBeenCalledWith('919990000508', expect.any(String));
+        expect(service.usersServiceMock.expireAccount).toHaveBeenCalledWith('919990000508', expect.any(String), undefined, { accountWide: true });
     });
 });

@@ -178,6 +178,12 @@ describe('Service flow reliability', () => {
         await connectionManager.shutdown();
     });
 
+    // The CMS accountLeases lease (2026-11-30) is covered in retire-guard-holes / cms-pool-lease specs; free here.
+    beforeEach(() => {
+        jest.spyOn(BaseClientService.prototype as any, 'acquirePoolLease')
+            .mockResolvedValue({ ok: true, lease: { mobile: '', fence: 1, lost: false, onLost: () => undefined, release: async () => undefined } });
+    });
+
     afterEach(() => {
         delete process.env.BUFFER_SUPPLY_MODE;
         jest.restoreAllMocks();
@@ -340,7 +346,8 @@ describe('Service flow reliability', () => {
         const rotated = await service.rotateSession('919990090002');
 
         expect(rotated).toBe(true);
-        expect(createDistinctSpy).toHaveBeenCalledWith('919990090002', ['active-session', 'dead-backup-session'], 2, 'rotate_session');
+        // 2026-11-30: a stale backup cannot log in a new key itself; the live pool client does.
+        expect(createDistinctSpy).toHaveBeenCalledWith('919990090002', ['active-session', 'dead-backup-session'], 2, 'rotate_session', expect.objectContaining({ destroy: expect.any(Function) }));
         expect(service.usersServiceMock.replaceSessionOfRow).toHaveBeenCalledWith('919990090002', 'dead-backup-session', 'fresh-backup-session', 'tg-rotate-2');
         expect(service.updateMock).toHaveBeenCalledWith(
             '919990090002',
@@ -364,7 +371,7 @@ describe('Service flow reliability', () => {
         const rotated = await service.rotateSession('919990090004');
 
         expect(rotated).toBe(true);
-        expect(createDistinctSpy).toHaveBeenCalledWith('919990090004', ['active-session', 'active-session'], 2, 'rotate_session');
+        expect(createDistinctSpy).toHaveBeenCalledWith('919990090004', ['active-session', 'active-session'], 2, 'rotate_session', null);
         expect(service.usersServiceMock.replaceSessionOfRow).toHaveBeenCalledWith('919990090004', 'active-session', 'fresh-duplicate-replacement', 'tg-rotate-dup');
     });
 

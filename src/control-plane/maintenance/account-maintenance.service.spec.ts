@@ -45,19 +45,21 @@ describe('AccountMaintenanceService lifecycle ownership', () => {
     return { service, usersService, channelsService, activeChannelsService, bufferClientService, promoteClientService };
   }
 
-  it('excludes all buffer and promote pool mobiles from raw-user processing', async () => {
+  it('raw users keep the age tiers and exclude pool mobiles; pool mobiles get a flat 7-day branch', async () => {
     const { service, usersService } = createService();
 
     await service.processEligibleUsers(400, 0);
 
-    expect(usersService.executeQuery).toHaveBeenCalledWith(
-      expect.objectContaining({
-        mobile: { $nin: ['10000000001', '10000000002'] },
-      }),
-      { mobile: 1, updatedAt: -1, _id: 1 },
-      2000,
-      0,
-    );
+    const [query, sort, fetch, skip] = usersService.executeQuery.mock.calls[0];
+    expect(sort).toEqual({ mobile: 1, updatedAt: -1, _id: 1 });
+    expect([fetch, skip]).toEqual([2000, 0]);
+    expect(query.expired).toBe(false);
+    expect(query.updatedAt.$lt).toBeInstanceOf(Date);
+    const [raw, pool] = query.$or;
+    expect(raw.mobile).toEqual({ $nin: ['10000000001', '10000000002'] });
+    expect(raw.$or).toHaveLength(3);
+    // Guard 2: no createdAt tier on the pool branch; the top-level updatedAt < 7 days ago is its only cadence.
+    expect(pool).toEqual({ mobile: { $in: ['10000000001', '10000000002'] }, session: { $nin: ['', null] } });
   });
 
   it('does not trigger a promote join after a raw-user processing run', async () => {
@@ -106,6 +108,102 @@ describe('AccountMaintenanceService lifecycle ownership', () => {
     const persisted = activeChannelsService.createMultiple.mock.calls[0][0][0];
     expect(persisted).toHaveProperty('private', false);
     expect(persisted).toHaveProperty('forbidden', false);
+  });
+
+  // Owner 2026-11-30: "remove pool filter from it". The users job is the backup keepalive for pool mobiles.
+  describe('pool backup keepalive', () => {
+    const POOL_M = '10000000001';
+    const rpc = (code: string) => Object.assign(new Error(code), { errorMessage: code });
+
+    function poolSetup(rows: any[], opts: { touch?: (m: string, s: string) => Promise<boolean>; hasClient?: boolean } = {}) {
+      const ctx = createService();
+      (ctx.bufferClientService.findAll as jest.Mock).mockResolvedValue([{ mobile: POOL_M, session: 'pool-key' }]);
+      (ctx.promoteClientService.findAll as jest.Mock).mockResolvedValue([]);
+      ctx.usersService.executeQuery.mockResolvedValue(rows);
+      const users = Object.assign(ctx.usersService, {
+        updateByFilter: jest.fn().mockResolvedValue(1),
+        expireSessionRow: jest.fn().mockResolvedValue(1),
+        delete: jest.fn(),
+        expireAccount: jest.fn(),
+      });
+      const schedule = jest.fn();
+      const touch = jest.fn(opts.touch ?? (async () => true));
+      Object.assign(ctx.bufferClientService as any, { scheduleBackupRecreate: schedule, touchBackupKey: touch });
+      const getClient = jest.spyOn(connectionManager, 'getClient');
+      jest.spyOn(connectionManager, 'hasClient').mockReturnValue(opts.hasClient ?? false);
+      jest.spyOn(connectionManager, 'unregisterClient').mockResolvedValue(undefined as any);
+      return { ...ctx, users, schedule, touch, getClient };
+    }
+    afterEach(() => jest.restoreAllMocks());
+
+    it('guard 1: rows holding the pool key are excluded in the query (before the limit) and never connected', async () => {
+      const { service, usersService, touch } = poolSetup([{ mobile: POOL_M, tgId: '77', session: 'pool-key' }]);
+      await service.processEligibleUsers(400, 0);
+      const pool = usersService.executeQuery.mock.calls[0][0].$or[1];
+      expect(pool.session).toEqual({ $nin: ['pool-key', '', null] });
+      expect(touch).not.toHaveBeenCalled();
+
+      const second = poolSetup([
+        { mobile: POOL_M, tgId: '77', session: 'pool-key' },
+        { mobile: POOL_M, tgId: '77', session: 'backup-key' },
+      ]);
+      await second.service.processEligibleUsers(400, 0);
+      expect(second.touch).toHaveBeenCalledTimes(1);
+      expect(second.touch).toHaveBeenCalledWith(POOL_M, 'backup-key');
+    });
+
+    it('guard 3 + 5: one standalone touch of the users key; no connection manager, no presence change', async () => {
+      const { service, touch, users, getClient } = poolSetup([{ mobile: POOL_M, tgId: '77', session: 'backup-key' }]);
+      await service.processEligibleUsers(400, 0);
+      expect(touch).toHaveBeenCalledTimes(1);
+      expect(touch.mock.calls.every((c: any[]) => c[1] !== 'pool-key')).toBe(true);
+      // The connection manager (default users[0] connect, UpdateStatus, retire cascade) is never used for a pool mobile.
+      expect(getClient).not.toHaveBeenCalled();
+      // Only that row is stamped (its updatedAt is the 7-day cadence).
+      expect(users.updateByFilter).toHaveBeenCalledWith({ tgId: '77', session: 'backup-key' }, expect.objectContaining({ maintenanceFailures: 0 }));
+    });
+
+    it.each(['AUTH_KEY_UNREGISTERED', 'SESSION_EXPIRED', 'AUTH_KEY_INVALID', 'SESSION_REVOKED'])(
+      'guard 4: %s expires that users row only and queues a fresh backup; no delete, no cascade', async (code) => {
+        const { service, users, schedule } = poolSetup(
+          [{ mobile: POOL_M, tgId: '77', session: 'backup-key' }],
+          { touch: async () => { throw rpc(code); } },
+        );
+        await service.processEligibleUsers(400, 0);
+        expect(users.expireSessionRow).toHaveBeenCalledWith(POOL_M, 'backup-key', expect.stringContaining(code));
+        expect(schedule).toHaveBeenCalledWith(POOL_M, 'backup-key', 'pool-key');
+        expect(users.delete).not.toHaveBeenCalled();
+        expect(users.expireAccount).not.toHaveBeenCalled();
+      });
+
+    it('guard 4: even an account-wide code on the backup never reaches the pool row', async () => {
+      const { service, users } = poolSetup(
+        [{ mobile: POOL_M, tgId: '77', session: 'backup-key' }],
+        { touch: async () => { throw rpc('USER_DEACTIVATED_BAN'); } },
+      );
+      await service.processEligibleUsers(400, 0);
+      expect(users.expireSessionRow).toHaveBeenCalledTimes(1);
+      expect(users.delete).not.toHaveBeenCalled();
+      expect(users.expireAccount).not.toHaveBeenCalled();
+    });
+
+    it.each(['FLOOD_WAIT_30', 'AUTH_KEY_DUPLICATED'])('%s backs off like any user; nothing expired', async (code) => {
+      const { service, users, schedule } = poolSetup(
+        [{ mobile: POOL_M, tgId: '77', session: 'backup-key' }],
+        { touch: async () => { throw rpc(code); } },
+      );
+      await service.processEligibleUsers(400, 0);
+      expect(users.expireSessionRow).not.toHaveBeenCalled();
+      expect(schedule).not.toHaveBeenCalled();
+      expect(users.updateByFilter).toHaveBeenCalledWith({ tgId: '77' }, expect.objectContaining({ maintenanceFailures: 1 }));
+    });
+
+    it('a client already open on the mobile: skipped, never unregistered', async () => {
+      const { service, touch } = poolSetup([{ mobile: POOL_M, tgId: '77', session: 'backup-key' }], { hasClient: true });
+      await service.processEligibleUsers(400, 0);
+      expect(touch).not.toHaveBeenCalled();
+      expect(connectionManager.unregisterClient).not.toHaveBeenCalled();
+    });
   });
 
   describe('updateUser online presence', () => {
@@ -227,6 +325,26 @@ describe('AccountMaintenanceService lifecycle ownership', () => {
       await (service as any).updateUser({ mobile: '10000000009', tgId: '99' });
 
       expect(usersService.delete).toHaveBeenCalledWith('99', expect.stringContaining('SESSION_REVOKED'));
+    });
+
+    // Audit 2026-11-30: contains('user_deactivated') matched INPUT_USER_DEACTIVATED (a peer error) and deleted the user.
+    it('INPUT_USER_DEACTIVATED is not this account dying: no delete', async () => {
+      const manager = makeManager({ getContacts: jest.fn().mockRejectedValue(Object.assign(new Error('400: INPUT_USER_DEACTIVATED'), { errorMessage: 'INPUT_USER_DEACTIVATED' })) });
+      const { service, usersService } = setup(manager);
+
+      await (service as any).updateUser({ mobile: '10000000009', tgId: '99' });
+
+      expect(usersService.delete).not.toHaveBeenCalled();
+    });
+
+    it('passes the users session that failed as evidence', async () => {
+      const manager = makeManager({ getMe: jest.fn().mockRejectedValue(Object.assign(new Error('401: AUTH_KEY_UNREGISTERED'), { errorMessage: 'AUTH_KEY_UNREGISTERED' })) });
+      const { service, usersService } = setup(manager);
+      jest.spyOn(connectionManager, 'lastSessionUsed').mockReturnValue({ session: 'users-session-B', at: Date.now() });
+
+      await (service as any).updateUser({ mobile: '10000000009', tgId: '99' });
+
+      expect(usersService.delete).toHaveBeenCalledWith('99', expect.stringContaining('AUTH_KEY_UNREGISTERED'), { failedSession: 'users-session-B' });
     });
   });
 });

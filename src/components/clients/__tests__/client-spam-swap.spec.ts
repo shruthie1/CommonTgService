@@ -17,17 +17,20 @@ const DAY = 24 * HOUR;
 
 describe('spam-aware setupClient swap', () => {
   let bufferClientService: any;
+  let usersService: any;
+  let leases: any;
 
   function makeService() {
     const existingClient = { clientId: 'c1', mobile: '911', session: 'main-session', username: 'u' };
     const clientModel = {
       findOne: jest.fn().mockReturnValue({ lean: () => ({ exec: jest.fn().mockResolvedValue(existingClient) }) }),
+      db: { collection: jest.fn(() => leases) },
     };
     const svc = new ClientService(
       clientModel as any,
       { setActiveClientSetup: jest.fn(), clearActiveClientSetup: jest.fn(), getActiveClientSetup: jest.fn(), getActiveClientSetupMobiles: jest.fn(() => []) } as any,
       bufferClientService,
-      { search: jest.fn(), update: jest.fn(), expireAccount: jest.fn() } as any,
+      usersService,
     );
     (svc as any).isInitialized = true;
     jest.spyOn(svc as any, 'updateClientSession').mockResolvedValue(undefined);
@@ -43,10 +46,50 @@ describe('spam-aware setupClient swap', () => {
       findOne: jest.fn(),
       getOrEnsureDistinctUsersBackupSession: jest.fn(async (mobile: string) => ({ tgId: `tg-${mobile}`, mobile, session: `backup-${mobile}` })),
     };
+    // Every candidate has a live, distinct users backup unless a test says otherwise.
+    usersService = {
+      search: jest.fn(), update: jest.fn(), expireAccount: jest.fn(),
+      findByMobileAnyStatus: jest.fn(async (mobile: string) => [{ tgId: `tg-${mobile}`, mobile, session: `backup-${mobile}`, twoFA: true }]),
+    };
+    leases = {
+      findOne: jest.fn(async () => null),
+      updateOne: jest.fn(async () => ({ matchedCount: 1 })),
+      findOneAndUpdate: jest.fn(async (): Promise<any> => ({ holder: null, fence: 0 })),
+    };
   });
 
   const cand = (mobile: string, extra: Record<string, unknown> = {}) => ({
     mobile, session: `s-${mobile}`, availableDate: '2026-10-01', ...extra,
+  });
+
+  // Codex review 2026-11-30: a candidate without a live backup is probed on its pool key under a CMS lease.
+  describe('probe without a live backup', () => {
+    test('no live backup: SpamBot probe on the pool key, under a cms lease that is released after', async () => {
+      usersService.findByMobileAnyStatus.mockResolvedValue([{ tgId: 't', mobile: '9190001001', session: 'dead', expired: true, twoFA: true }]);
+      mockProbe.mockResolvedValueOnce({ status: 'free', limitedUntil: null });
+      const got = await (makeService() as any).findSafeSetupBufferCandidate([cand('9190001001')], 'main-session');
+      expect(got).toEqual(expect.objectContaining({ mobile: '9190001001', backupUser: null }));
+      expect(mockProbe).toHaveBeenCalledWith('9190001001', expect.objectContaining({ session: 's-9190001001' }));
+      expect(leases.findOneAndUpdate).toHaveBeenCalledTimes(1);
+      const released = leases.updateOne.mock.calls.some(([, u]: any[]) => Array.isArray(u) && u[0].$set.holder === null);
+      expect(released).toBe(true);
+    });
+
+    test('pool key held by another holder: not probed, not picked, retry flagged', async () => {
+      usersService.findByMobileAnyStatus.mockResolvedValue([{ tgId: 't', mobile: '9190001002', session: 'dead', expired: true, twoFA: true }]);
+      leases.findOneAndUpdate.mockResolvedValue(null);
+      const svc = makeService() as any;
+      const got = await svc.findSafeSetupBufferCandidate([cand('9190001002')], 'main-session');
+      expect(got).toBeNull();
+      expect(mockProbe).not.toHaveBeenCalled();
+    });
+
+    test('live backup: the probe keeps the default users session (no explicit session, no lease)', async () => {
+      mockProbe.mockResolvedValueOnce({ status: 'free', limitedUntil: null });
+      await (makeService() as any).findSafeSetupBufferCandidate([cand('9190001003')], 'main-session');
+      expect(mockProbe.mock.calls[0][1]).not.toHaveProperty('session');
+      expect(leases.findOneAndUpdate).not.toHaveBeenCalled();
+    });
   });
 
   describe('picker query', () => {

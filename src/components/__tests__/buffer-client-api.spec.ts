@@ -411,7 +411,7 @@ describe('Buffer Client API', () => {
                 mobile: '15550700001', inUse: true, status: 'active',
             }));
 
-            const result = await service.markAsInactive('15550700001', 'health check failed');
+            const result = await service.markAsInactive('15550700001', 'health check failed', undefined, { operator: true });
             expect(result.status).toBe('inactive');
             expect(result.inUse).toBe(false);
             expect(result.message).toBe('health check failed');

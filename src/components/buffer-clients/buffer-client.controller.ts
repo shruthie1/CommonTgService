@@ -331,6 +331,16 @@ export class BufferClientController {
     return this.clientService.createOrUpdate(mobile, updateClientDto);
   }
 
+  @Post('repairBackup/:mobile')
+  @ApiOperation({
+    summary: 'Fresh users backup for one buffer whose users rows are all expired',
+    description: 'Under the CMS lease: logs in a NEW key on the live pool session, revives the users row with it, checks it once (getMe, 2FA). confirm=true also confirms the new authorization from the pool session. Busy mobiles are skipped.'
+  })
+  @ApiQuery({ name: 'confirm', required: false, type: Boolean })
+  async repairBackup(@Param('mobile') mobile: string, @Query('confirm') confirm?: string) {
+    return this.clientService.repairBackupForMobile(mobile, { confirm: confirm === 'true' });
+  }
+
   @Post('healDeadSessions')
   @ApiOperation({
     summary: 'Heal dead sessions for buffer clients',
