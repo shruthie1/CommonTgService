@@ -70,31 +70,3 @@ export class PaginationDto {
     @ApiPropertyOptional({ description: 'Last message ID in current page'})
     lastMessageId?: number;
 }
-
-export class MediaFiltersDto {
-    @ApiProperty({ description: 'Chat ID'})
-    chatId: string;
-
-    @ApiPropertyOptional({ description: 'Media types filter', type: [String], enum: MediaType})
-    types?: MediaType[];
-
-    @ApiPropertyOptional({ description: 'Start date filter (ISO 8601)'})
-    startDate?: string;
-
-    @ApiPropertyOptional({ description: 'End date filter (ISO 8601)'})
-    endDate?: string;
-}
-
-export class MediaGroupDto {
-    @ApiProperty({ description: 'Media type', enum: MediaType})
-    type: MediaType;
-
-    @ApiProperty({ description: 'Number of items of this type'})
-    count: number;
-
-    @ApiProperty({ description: 'Media items of this type', type: [MediaItemDto] })
-    items: MediaItemDto[];
-
-    @ApiProperty({ description: 'Pagination information for this type', type: PaginationDto })
-    pagination: PaginationDto;
-}

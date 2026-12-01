@@ -2015,6 +2015,21 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
         }
     }
 
+    protected normalizeSessionForWrite(session: unknown): string | undefined {
+        if (session === undefined) return undefined;
+        if (session === null) {
+            throw new BadRequestException('session cannot be blank');
+        }
+        if (typeof session !== 'string') {
+            throw new BadRequestException('session must be a string');
+        }
+        const normalized = session.trim();
+        if (!normalized) {
+            throw new BadRequestException('session cannot be blank');
+        }
+        return normalized;
+    }
+
     protected mobilesMatch(a?: string | null, b?: string | null): boolean {
         return mobilesEqual(a, b);
     }
@@ -4116,15 +4131,6 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
      */
     protected async createSessionFromClient(mobile: string, client: TelegramClient, timeoutMs?: number): Promise<string> {
         return createNewSessionFromContext({ client, phoneNumber: mobile, logger: new TelegramLogger('RotateSession') }, timeoutMs !== undefined ? { timeoutMs } : {});
-    }
-
-    protected async hasDistinctUsersBackupSession(mobile: string, activeSession: string | null | undefined): Promise<boolean> {
-        const users = await this.usersService.search({ mobile });
-        if (!users.length) return false;
-
-        const backupSession = users[0].session?.trim();
-        const active = activeSession?.trim();
-        return !!backupSession && !!active && backupSession !== active;
     }
 
     public async getOrEnsureDistinctUsersBackupSession(

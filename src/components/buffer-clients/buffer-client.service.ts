@@ -523,21 +523,6 @@ export class BufferClientService extends BaseClientService<BufferClientDocument>
 
     // ---- CRUD (buffer-specific) ----
 
-    private normalizeSessionForWrite(session: unknown): string | undefined {
-        if (session === undefined) return undefined;
-        if (session === null) {
-            throw new BadRequestException('session cannot be blank');
-        }
-        if (typeof session !== 'string') {
-            throw new BadRequestException('session must be a string');
-        }
-        const normalized = session.trim();
-        if (!normalized) {
-            throw new BadRequestException('session cannot be blank');
-        }
-        return normalized;
-    }
-
     /**
      * `opts.suppressEnrolledEvent`: the caller records its own accountRoleEvents row for this write (the old main's
      * pool return records `returned`), so no `enrolled` is appended here. Default: recorded as before.

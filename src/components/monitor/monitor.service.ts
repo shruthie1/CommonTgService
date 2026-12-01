@@ -244,9 +244,6 @@ export const PREWARM_DELAY_MS = 5_000;
 export const MIDNIGHT_PREWARM_AFTER_MS = 2 * 60_000;
 /** Pages rebuilt by the prewarm (they share every fleet-wide part). */
 export const PREWARM_PAGES = ['fleet:today', 'fleet:7d', 'fleet:30d', 'detail:all:7', 'detail:all:30'] as const;
-/** @deprecated kept for callers of the old names; see TODAY_FRESH_MS. */
-export const FLEET_TTL_MS = TODAY_FRESH_MS;
-export const CLIENT_TTL_MS = TODAY_FRESH_MS;
 export const HEARTBEAT_INDEX_KEY = 'heartbeat::index';
 export const LIVE_SVCS = ['tg-aut', 'promote'] as const;
 export type LiveSvc = (typeof LIVE_SVCS)[number];

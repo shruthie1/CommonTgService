@@ -217,21 +217,6 @@ export class PromoteClientService extends BaseClientService<PromoteClientDocumen
 
     // ---- CRUD (promote-specific) ----
 
-    private normalizeSessionForWrite(session: unknown): string | undefined {
-        if (session === undefined) return undefined;
-        if (session === null) {
-            throw new BadRequestException('session cannot be blank');
-        }
-        if (typeof session !== 'string') {
-            throw new BadRequestException('session must be a string');
-        }
-        const normalized = session.trim();
-        if (!normalized) {
-            throw new BadRequestException('session cannot be blank');
-        }
-        return normalized;
-    }
-
     async create(promoteClient: CreatePromoteClientDto): Promise<PromoteClient> {
         const canonicalMobile = this.canonicalMobile(promoteClient.mobile);
         const status = promoteClient.status || 'active';

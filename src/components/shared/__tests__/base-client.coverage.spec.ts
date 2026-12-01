@@ -191,7 +191,6 @@ class TestBaseService extends BaseClientService<BaseClientDocument> {
         scheduleNextLeaveRound: () => (this as any).scheduleNextLeaveRound(),
         getStoredActiveSession: (m: string) => (this as any).getStoredActiveSession(m),
         createDistinctSessionString: (m: string, f: any[], n?: number) => (this as any).createDistinctSessionString(m, f, n),
-        hasDistinctUsersBackupSession: (m: string, s: any) => (this as any).hasDistinctUsersBackupSession(m, s),
         getOrEnsureDistinctUsersBackupSession: (m: string, s: any) => (this as any).getOrEnsureDistinctUsersBackupSession(m, s),
         ensureDistinctUsersBackupSession: (m: string, s: any) => (this as any).ensureDistinctUsersBackupSession(m, s),
         expireUserByMobile: (m: string) => (this as any).expireUserByMobile(m),
@@ -1161,20 +1160,6 @@ describe('session helpers', () => {
         const s = await service.pub.createDistinctSessionString('m1', ['dup'], 2);
         expect(s).toBeNull();
         expect(service.telegramServiceMock.createNewSession).toHaveBeenCalledTimes(2);
-    });
-
-    test('hasDistinctUsersBackupSession true when backup differs from active', async () => {
-        const service = new TestBaseService();
-        service.usersServiceMock.search.mockResolvedValueOnce([{ session: 'backup' }]);
-        expect(await service.pub.hasDistinctUsersBackupSession('m1', 'active')).toBe(true);
-    });
-
-    test('hasDistinctUsersBackupSession false when same or no users', async () => {
-        const service = new TestBaseService();
-        service.usersServiceMock.search.mockResolvedValueOnce([]);
-        expect(await service.pub.hasDistinctUsersBackupSession('m1', 'active')).toBe(false);
-        service.usersServiceMock.search.mockResolvedValueOnce([{ session: 'same' }]);
-        expect(await service.pub.hasDistinctUsersBackupSession('m1', 'same')).toBe(false);
     });
 
     test('getOrEnsureDistinctUsersBackupSession returns null for empty active', async () => {

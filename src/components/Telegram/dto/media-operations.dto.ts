@@ -39,20 +39,6 @@ export class MediaSearchDto extends BaseMediaOperationDto {
   limit?: number = 50;
 }
 
-export class MediaFilterDto extends MediaSearchDto {
-  @ApiProperty({ description: 'Start date for filtering', required: false })
-  @IsOptional()
-  @IsString()
-  @Transform(({ value }) => value ? new Date(value).toISOString() : undefined)
-  startDate?: string;
-
-  @ApiProperty({ description: 'End date for filtering', required: false })
-  @IsOptional()
-  @IsString()
-  @Transform(({ value }) => value ? new Date(value).toISOString() : undefined)
-  endDate?: string;
-}
-
 export class SendMediaDto extends BaseMediaOperationDto {
   @ApiProperty({ description: 'URL of the media file' })
   @IsString()
