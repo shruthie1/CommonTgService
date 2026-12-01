@@ -391,6 +391,11 @@ describe('assembleHistory', () => {
 });
 
 describe('MonitorService.history', () => {
+  // The fixtures hold rows for 2026-10 and 2026-11; the service reads Date.now(), so pin it to NOW.
+  // Only Date is faked: timers stay real so the async Postgres fakes resolve.
+  const REAL_TIMERS = ['hrtime', 'nextTick', 'performance', 'queueMicrotask', 'setImmediate', 'clearImmediate', 'setInterval', 'clearInterval', 'setTimeout', 'clearTimeout'] as const;
+  beforeEach(() => jest.useFakeTimers({ now: NOW, doNotFake: [...REAL_TIMERS] }));
+  afterEach(() => jest.useRealTimers());
   function fakePg(fail = false) {
     const calls: string[] = [];
     return {
