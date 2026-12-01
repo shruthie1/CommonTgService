@@ -3711,7 +3711,8 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
 
                     // Human-like delay between joins: Gaussian mean=120s, stddev=30s, min=90s, max=180s
                     if (joinCount < roundLimit && channels.length > 0) {
-                        const delay = ClientHelperUtils.gaussianRandom(120000, 30000, 90000, 180000);
+                        const gap = ONBOARDING_PACING.joinSweep.betweenJoins;
+                        const delay = ClientHelperUtils.gaussianRandom(gap.mean, gap.sd, gap.min, gap.max);
                         await sleep(delay);
                     }
                 }

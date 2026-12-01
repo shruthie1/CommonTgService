@@ -45,6 +45,8 @@ export const ONBOARDING_PACING = Object.freeze({
         joinQueueStart: Object.freeze({ kind: 'uniform', base: 4000, spread: 2000 }) as PacingDraw,
         leaveQueueStart: Object.freeze({ kind: 'gaussian', mean: 12500, sd: 1250, min: 10000, max: 15000 }) as PacingDraw,
         refillLeaveQueueStart: Object.freeze({ kind: 'gaussian', mean: 6500, sd: 1000, min: 5000, max: 8000 }) as PacingDraw,
+        /** Join round: human-like gap between two joins on one connect (mean 120 s, sd 30 s, 90-180 s). Sizes the CMS lease cap. */
+        betweenJoins: Object.freeze({ mean: 120000, sd: 30000, min: 90000, max: 180000 }) as Readonly<GaussianPacing>,
     }),
 });
 
@@ -120,6 +122,8 @@ export interface PoolProfile {
      * packages/tg-db promote.repository.ts), NOT by this repo; recorded here so both sit side by side.
      */
     consumerMinAgeDays: number;
+    /** Joins per mobile per round-robin turn, all on one connect (ClientConfig.joinsPerMobilePerRound). Sizes the CMS lease cap. */
+    joinsPerMobilePerRound: number;
 }
 
 /** Warmup maintenance run per-pool values (the loop itself is shared: BaseClientService.runWarmupMaintenance). */
@@ -165,6 +169,7 @@ export const BUFFER_PROFILE: Readonly<PoolProfile> = Object.freeze({
     }),
     warmupRun: Object.freeze({ logGoodIdsCount: true, healthCheckShare: HEALTH_CHECK_CONNECTIONS_PER_RUN }),
     consumerMinAgeDays: 15,
+    joinsPerMobilePerRound: 4,
 }) as Readonly<PoolProfile>;
 
 export const PROMOTE_PROFILE: Readonly<PoolProfile> = Object.freeze({
@@ -199,6 +204,7 @@ export const PROMOTE_PROFILE: Readonly<PoolProfile> = Object.freeze({
     }),
     warmupRun: Object.freeze({ logGoodIdsCount: false, healthCheckShare: 4 }),
     consumerMinAgeDays: 15, // Q8 2026-10-27 (was 7)
+    joinsPerMobilePerRound: 4,
 }) as Readonly<PoolProfile>;
 
 /**

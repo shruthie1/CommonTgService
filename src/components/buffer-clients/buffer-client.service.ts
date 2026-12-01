@@ -461,7 +461,7 @@ export class BufferClientService extends BaseClientService<BufferClientDocument>
             cooldownHours: 2,
             clientProcessingDelay: ONBOARDING_PACING.clientProcessingDelayMs, // 10 s, shared (Q3)
             maxChannelJoinsPerDay: 25,
-            joinsPerMobilePerRound: 4,
+            joinsPerMobilePerRound: BUFFER_PROFILE.joinsPerMobilePerRound,
             operationalChannelThreshold: BUFFER_PROFILE.operationalFloor,
         };
     }

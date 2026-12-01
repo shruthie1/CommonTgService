@@ -56,6 +56,9 @@ interface GetClientOptions {
 
 /** Thrown when a mobile already has a client on a different session. Not permanent: callers retry later. */
 export const CLIENT_BUSY_OTHER_SESSION = 'CLIENT_BUSY_OTHER_SESSION';
+/** Idle cutoff and cleanup tick. The CMS lease cap (CMS_LEASE_MAX_LIFETIME_MS) must stay above their sum. */
+export const CONNECTION_IDLE_TIMEOUT_MS = 300000; // 5 minutes
+export const CONNECTION_CLEANUP_INTERVAL_MS = 60000; // 1 minute
 
 class ConnectionManager {
     private static instance: ConnectionManager | null = null;
@@ -77,8 +80,8 @@ class ConnectionManager {
 
     // Configuration
     private readonly MAX_CONNECTIONS = 50;
-    private readonly IDLE_TIMEOUT = 300000; // 5 minutes
-    private readonly CLEANUP_INTERVAL = 60000; // 1 minute
+    private readonly IDLE_TIMEOUT = CONNECTION_IDLE_TIMEOUT_MS;
+    private readonly CLEANUP_INTERVAL = CONNECTION_CLEANUP_INTERVAL_MS;
     private readonly MAX_RETRY_ATTEMPTS = 3;
 
     private constructor() {

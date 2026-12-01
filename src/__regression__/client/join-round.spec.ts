@@ -1,5 +1,6 @@
 /**
- * Design 9.4 N9 family: a CMS join round on a pool key versus the 5 min CMS lease cap (CMS_LEASE_MAX_LIFETIME_MS).
+ * Design 9.4 N9 family: a CMS join round on a pool key versus the CMS lease cap (CMS_LEASE_MAX_LIFETIME_MS, 13 min
+ * since 2026-12-01, derived from the join config; it was 5 min).
  *
  * Real: BufferClientService.processJoinChannelSequentially (the round loop), TelegramService.tryJoiningChannel,
  * connectionManager + UsersService.defaultConnectVerdict (takes the lease), acquireCmsPoolLease with its renew loop and
@@ -23,7 +24,7 @@ import { TelegramService } from '../../components/Telegram/Telegram.service';
 import { connectionManager } from '../../components/Telegram/utils/connection-manager';
 import { CMS_LEASE_MAX_LIFETIME_MS } from '../../components/shared/cms-pool-lease';
 import { CmsWorld, resetWorld, startCmsWorld, stopCmsWorld } from '../support/cms-world';
-import { makeSession } from '../support/fake-telegram';
+import { keyIdOf, makeSession } from '../support/fake-telegram';
 import { readLease } from '../support/lease-docs';
 import { must, pinnedBug } from '../support/pinned-bug';
 
@@ -100,26 +101,28 @@ test('join round (keep): 4 queued joins all reach Telegram, the queue empties, n
     w.server.assertNoDuplicate('keep');
 }, 60_000);
 
-// Today (measured): all 4 joins reach Telegram, but the pool key stays connected through each 150 s gap, and the cap
-// cuts the hold mid-round (destroy, then a fresh connect and lease for the next join). The fix holds a lease and a
-// socket per join step only.
-pinnedBug('N9', 'join round with gaps past 5 min finishes every join, holds no lease or socket across a gap, each hold under the cap', '1', async () => {
+// N9 (fixed 2026-12-01): the 5 min cap cut a join round mid-way (destroy, then a fresh connect and lease for the next
+// join; 79 such cuts in live logs). The cap is now derived from the join config (max joins x max gap + 60 s = 13 min),
+// so the longest round (4 joins, 180 s gaps) runs on one connect and one lease. Holding the key across the gaps is the
+// owner's design (disconnecting between joins was ruled out).
+test('N9 join round at the max gap (4 joins, 180 s apart) runs past the old 5 min cap on one connect, never cut (keep)', async () => {
     const A = await seedPool();
-    forceJoinGap(150_000);
-    let socketAcrossGap = false;
-    (w.buffer as any).joinChannelMap.set(MOBILE, channels(4));
-    virtualClock();
-    const adv = (global as any).__advanceVirtual;
-    // Only the inter-join gap (the 150 s draw) counts; connect stabilisation and organic pauses are short sleeps.
-    (global as any).__advanceVirtual = (ms: number) => { if (ms === 150_000 && w.server.openSockets(A) > 0) socketAcrossGap = true; adv(ms); };
-    await (w.buffer as any).processJoinChannelSequentially();
-    must(virtualMs > CMS_LEASE_MAX_LIFETIME_MS, 'N9-setup', `round time ${virtualMs} ms did not pass the cap`);
-    must(joinRpcs() === 4, 'N9-keep', `only ${joinRpcs()} of 4 joins reached Telegram`);
-    w.server.assertNoDuplicate('N9-keep');
-    must(!socketAcrossGap, 'N9', 'a socket on the pool key stayed open across a join gap');
+    forceJoinGap(180_000);
+    const warn = jest.spyOn(require('../../utils/logger').Logger.prototype, 'warn');
+    await runRound();
+    const connects = w.server.log.filter((e) => e.type === 'connect' && e.keyId === keyIdOf(A)).length;
+    const cuts = warn.mock.calls.filter((c) => /cms-lease kind=lost/.test(String(c[0]))).length;
+    expect(virtualMs).toBeGreaterThanOrEqual(3 * 180_000);
+    expect(virtualMs).toBeGreaterThan(5 * 60_000);
+    expect(joinRpcs()).toBe(4);
+    expect(cuts).toBe(0);
+    expect(connects).toBe(1);
+    expect(virtualMs).toBeLessThan(CMS_LEASE_MAX_LIFETIME_MS);
+    expect(w.server.openSockets(A)).toBe(0);
     const lease = await readLease(w.db, MOBILE);
-    must(!lease?.holder || lease.until.getTime() <= realNow(), 'N9', 'the lease is still held after the round');
-}, /^\[N9\] a socket on the pool key stayed open across a join gap/, 60_000);
+    expect(!lease?.holder || lease.until.getTime() <= realNow()).toBe(true);
+    w.server.assertNoDuplicate('N9');
+}, 60_000);
 
 /** Another holder (tg-aut) takes the key between two joins: our renew CAS then matches nothing. */
 async function liveTakesKey(): Promise<void> {
@@ -153,6 +156,8 @@ test('N9c lease refused after two joins keeps the rest queued, no quarantine (ke
 }, 60_000);
 
 // N9b: no step deadline today. A join RPC that never settles holds the round, the lease and the socket.
+// Not fixed by the 2026-12-01 cap change: only a step deadline fixes it. Since then the cap closes a hung round's
+// socket after 13 min (was 5); the round itself still never settles.
 // TIMER CONTRACT for the stage-1 fix (review 2026-11-30 MED 5, codex r1 #5): setTimeout stays real here (the Mongo
 // driver needs it), so the step deadline MUST run on setInterval or on Date.now polling (both virtual in this test).
 // A deadline on a real setTimeout would leave this pin green after the fix; the spy below catches that: any

@@ -16,11 +16,18 @@
 import { hostname } from 'os';
 import { randomUUID } from 'crypto';
 import { parkedMobileForms, PARKED_GUARD_DEADLINE_MS, PARKED_GUARD_OP_MAX_TIME_MS } from '../clients/parked-session-guard';
+import { BUFFER_PROFILE, ONBOARDING_PACING, PROMOTE_PROFILE } from './onboarding/pool-profile';
 
 export const CMS_LEASE_TTL_MS = 2 * 60 * 1000;
 export const CMS_LEASE_RENEW_MS = 60 * 1000;
-/** M2 (review 2026-11-30): no CMS lease is renewed past this. Then it counts as lost (the caller disconnects) and expires by TTL. */
-export const CMS_LEASE_MAX_LIFETIME_MS = 5 * 60 * 1000;
+/**
+ * M2 (review 2026-11-30): no CMS lease is renewed past this. Then it counts as lost (the caller disconnects) and expires by TTL.
+ * 2026-12-01: sized to outlast the longest join round (one connect, up to joinsPerMobilePerRound joins with a
+ * betweenJoins gap each) plus a 60 s margin: 4 x 180 s + 60 s = 13 min today. The 5 min literal cut rounds mid-way.
+ */
+export const CMS_LEASE_MAX_LIFETIME_MS =
+    Math.max(BUFFER_PROFILE.joinsPerMobilePerRound, PROMOTE_PROFILE.joinsPerMobilePerRound) * ONBOARDING_PACING.joinSweep.betweenJoins.max
+    + 60 * 1000;
 /**
  * A `live` holder (tg-aut / promote TelegramManager) renewed within this window is busy even when its `until` passed
  * (hotfix 2026-11-30): a stalled renewal does not mean the process dropped the key. CMS never takes it over.

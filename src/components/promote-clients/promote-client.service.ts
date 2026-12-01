@@ -164,7 +164,7 @@ export class PromoteClientService extends BaseClientService<PromoteClientDocumen
             cooldownHours: 2,
             clientProcessingDelay: ONBOARDING_PACING.clientProcessingDelayMs, // 10 s, shared (Q3)
             maxChannelJoinsPerDay: 25,
-            joinsPerMobilePerRound: 4,
+            joinsPerMobilePerRound: PROMOTE_PROFILE.joinsPerMobilePerRound,
             // promote-clients selects runtime mobiles at >=230 channels.
             operationalChannelThreshold: PROMOTE_PROFILE.operationalFloor,
         };

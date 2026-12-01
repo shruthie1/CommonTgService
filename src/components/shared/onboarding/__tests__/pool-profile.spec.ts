@@ -19,6 +19,7 @@ describe('pool profiles (M4)', () => {
             },
             warmupRun: { logGoodIdsCount: true, healthCheckShare: 20 }, // 2026-11-21: cap backlog = due slot steps, rotated never counts
             consumerMinAgeDays: 15,
+            joinsPerMobilePerRound: 4,
         });
         expect(PROMOTE_PROFILE).toEqual({
             kind: 'promote', collection: 'promoteClients', label: 'Promote', operationalFloor: 230, legacyHealthyCap: 30,
@@ -37,6 +38,7 @@ describe('pool profiles (M4)', () => {
             },
             warmupRun: { logGoodIdsCount: false, healthCheckShare: 4 }, // Q2: a few per run
             consumerMinAgeDays: 15, // Q8 2026-10-27 (tg-platform fef4006)
+            joinsPerMobilePerRound: 4,
         });
         expect(Object.isFrozen(BUFFER_PROFILE)).toBe(true);
         expect(Object.isFrozen(PROMOTE_PROFILE.joinSweep)).toBe(true);
@@ -57,6 +59,7 @@ describe('pool profiles (M4)', () => {
                 joinQueueStart: { kind: 'uniform', base: 4000, spread: 2000 },        // buffer (promote fixed 2 s)
                 leaveQueueStart: { kind: 'gaussian', mean: 12500, sd: 1250, min: 10000, max: 15000 }, // buffer (promote fixed 5 s)
                 refillLeaveQueueStart: { kind: 'gaussian', mean: 6500, sd: 1000, min: 5000, max: 8000 },
+                betweenJoins: { mean: 120000, sd: 30000, min: 90000, max: 180000 }, // join round gap, unchanged
             },
         });
         expect(Object.isFrozen(ONBOARDING_PACING.joinSweep)).toBe(true);

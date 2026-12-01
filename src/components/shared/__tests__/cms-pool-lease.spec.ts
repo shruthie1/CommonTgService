@@ -1,7 +1,9 @@
 // CMS lease on a pool session (2026-11-30): the doc CMS writes must look held to tg-platform's lease CAS
 // (tg-db account-leases.repository.ts: held = holder != null and until > $$NOW).
-import { acquireCmsPoolLease, CMS_LEASE_HOLDER, CMS_LEASE_TTL_MS, LIVE_HOLDER_RECENT_EXPR, LIVE_RECENT_RENEW_MS } from '../cms-pool-lease';
+import { acquireCmsPoolLease, CMS_LEASE_HOLDER, CMS_LEASE_MAX_LIFETIME_MS, CMS_LEASE_TTL_MS, LIVE_HOLDER_RECENT_EXPR, LIVE_RECENT_RENEW_MS } from '../cms-pool-lease';
 import { checkPoolSessionInUse } from '../pool-session-in-use';
+import { BUFFER_PROFILE, ONBOARDING_PACING, PROMOTE_PROFILE } from '../onboarding/pool-profile';
+import { CONNECTION_CLEANUP_INTERVAL_MS, CONNECTION_IDLE_TIMEOUT_MS } from '../../Telegram/utils/connection-manager';
 
 function makeColl(opts: { prev?: unknown; insertError?: unknown; current?: unknown } = {}) {
     const updateOne = jest.fn(async (..._a: unknown[]) => {
@@ -125,13 +127,34 @@ describe('lease loss', () => {
         await r.lease!.release();
     });
 
-    it('M2: never renewed past the 5 min lifetime cap; then lost and the caller disconnects', async () => {
+    // 2026-12-01: the cap must outlast a CMS join round (one connect, up to 4 joins, 90-180 s apart). At 5 min it cut
+    // rounds mid-way (79 max_lifetime cuts in live logs, each a needless reconnect).
+    it('the cap is derived from the join config: max joins per round x max gap + 60 s (13 min today), above idle + cleanup tick', () => {
+        const joins = Math.max(BUFFER_PROFILE.joinsPerMobilePerRound, PROMOTE_PROFILE.joinsPerMobilePerRound);
+        expect(CMS_LEASE_MAX_LIFETIME_MS).toBe(joins * ONBOARDING_PACING.joinSweep.betweenJoins.max + 60_000);
+        expect(CMS_LEASE_MAX_LIFETIME_MS).toBe(13 * 60_000);
+        expect(CMS_LEASE_MAX_LIFETIME_MS).toBeGreaterThan(CONNECTION_IDLE_TIMEOUT_MS + CONNECTION_CLEANUP_INTERVAL_MS);
+    });
+
+    it('a lease held for the longest join round (4 joins at the max 180 s wait) is not cut', async () => {
+        jest.useFakeTimers();
+        const { db } = makeColl();
+        const r = await acquireCmsPoolLease(db, '919876543210');
+        const disconnect = jest.fn();
+        r.lease!.onLost(disconnect);
+        await tick(4 * 180_000);
+        expect(r.lease!.lost).toBe(false);
+        expect(disconnect).not.toHaveBeenCalled();
+        await r.lease!.release();
+    });
+
+    it('M2: a lease held past the lifetime cap is cut once and never renewed after', async () => {
         jest.useFakeTimers();
         const { db, updateOne } = makeColl();
         const r = await acquireCmsPoolLease(db, '919876543210');
         const disconnect = jest.fn();
         r.lease!.onLost(disconnect);
-        await tick(4 * 60_000);
+        await tick(CMS_LEASE_MAX_LIFETIME_MS - 60_000);
         expect(disconnect).not.toHaveBeenCalled();
         const renewsBefore = updateOne.mock.calls.length;
         await tick(60_000);
