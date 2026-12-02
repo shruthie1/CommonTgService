@@ -26,6 +26,8 @@ export class UpdateBufferClientDto extends PartialType(CreateBufferClientDto) {
     usernameUpdatedAt?: Date;
     @ApiPropertyOptional({ description: 'Timestamp of the most recent health check.'})
     lastChecked?: Date;
+    @ApiPropertyOptional({ description: 'Last successful connect by a join turn or a health/reconnect check.'})
+    lastConnectedAt?: Date;
     @ApiPropertyOptional({ description: 'Timestamp of the most recent warmup processing attempt.'})
     lastUpdateAttempt?: Date;
     @ApiPropertyOptional({ description: 'Current consecutive warmup failure count.'})

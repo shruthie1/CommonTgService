@@ -413,9 +413,10 @@ describe('8. backup is kept alive and recreated, never a dependency', () => {
     it('M5: runPeriodicHealthChecks sets a budget of 5 for the run and clears it after', async () => {
         const svc = svcWith([]);
         const seen: unknown[] = [];
-        jest.spyOn(svc as any, 'selectHealthCheckCandidates').mockResolvedValue([{ mobile: M }]);
-        jest.spyOn(svc as any, 'getHealthCheckBusyMobiles').mockReturnValue(new Set());
-        jest.spyOn(svc as any, 'performHealthCheck').mockImplementation(async () => { seen.push({ ...(svc as any).healthCheckBackupBudget }); return { passed: true, performed: true }; });
+        jest.spyOn(svc as any, 'selectReconnectCandidates').mockResolvedValue({ population: 1, due: [{ mobile: M }] });
+        jest.spyOn(svc as any, 'getReconnectBusyMobiles').mockReturnValue(new Set());
+        jest.spyOn(svc as any, 'isReconnectStillDue').mockResolvedValue(true);
+        jest.spyOn(svc as any, 'runHealthCheck').mockImplementation(async () => { seen.push({ ...(svc as any).healthCheckBackupBudget }); return { passed: true, performed: true, reason: 'ok' }; });
         await (svc as any).runPeriodicHealthChecks();
         expect(seen).toEqual([{ left: 5 }]);
         expect((svc as any).healthCheckBackupBudget).toBeUndefined();

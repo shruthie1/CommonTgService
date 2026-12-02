@@ -73,7 +73,7 @@ export const CURRENT = {
         createKeepsCallerLifecycle: false,  // D21 (deferred to master-plan W-E)
         warmupRunHealthChecksSessionRotated: true, // D32/D34 (owner-gated)
         joinSweepExcludesPrimaryMobiles: true,     // D37
-        joinSweepSleepsPerAccount: 4,       // D38, Q3 2026-10-27 (was 1; 3 promote sleeps + gap, gap after the last too)
+        joinSweepSleepsPerAccount: 0,       // D38: select is DB only since 2026-12-02 (was 4 connect sleeps per account)
         joinSweepErrorWipesQueues: false,   // D39
         manualBulkEnrolCapsFromZero: false, // D10 (M12 commit)
         warmupRunHealthCheckConnects: 20,   // owner 2026-10-27: per-run cap on health-check connects
@@ -94,7 +94,7 @@ export const CURRENT = {
         createKeepsCallerLifecycle: false,
         warmupRunHealthChecksSessionRotated: true, // Q2 2026-10-27 (was false)
         joinSweepExcludesPrimaryMobiles: false,
-        joinSweepSleepsPerAccount: 4,
+        joinSweepSleepsPerAccount: 0,
         joinSweepErrorWipesQueues: false,   // M11
         manualBulkEnrolCapsFromZero: false, // D10 (M12 commit)
         warmupRunHealthCheckConnects: 4,    // Q2 2026-10-27: promote share of the per-run cap (was 0)
@@ -821,15 +821,15 @@ describe('pool onboarding parity (buffer vs promote)', () => {
                 expect(await runWarmup(svc)).toEqual(['919100000422', '919100000424', '919100000423']);
             });
 
-            test('P1-2: periodic candidates skip a check that failed in the last 24 h and put repeat failures behind the rest', async () => {
+            test('P1-2: reconnect candidates skip a check attempted in the last 24 h; the rest go oldest last connect first', async () => {
                 const svc = h.services[pool];
                 const now = Date.now();
                 await rotated('919100000430', { lastChecked: new Date(now - 10 * day), lastHealthCheckAttemptAt: new Date(now - hour) });     // failed 1 h ago: skip
                 await rotated('919100000431', { lastChecked: new Date(now - 20 * day), lastHealthCheckAttemptAt: new Date(now - 6 * day) });  // failed 6 d ago: last
                 await rotated('919100000432', { lastChecked: new Date(now - 8 * day), lastHealthCheckAttemptAt: new Date(now - 8 * day - 5000) }); // passed 8 d ago
                 await rotated('919100000433', { lastChecked: new Date(now - 30 * day) });                                                      // no attempt stamp: oldest
-                const picked = await svc.selectHealthCheckCandidates([], 10);
-                expect(picked.map((d: any) => d.mobile)).toEqual(['919100000433', '919100000432', '919100000431']);
+                const { due } = await svc.selectReconnectCandidates([]);
+                expect(due.map((d: any) => d.mobile)).toEqual(['919100000433', '919100000431', '919100000432']);
             });
 
             test('P2-a: warmup-run checks skip accounts busy in the join/leave queue, like the periodic run', async () => {
@@ -859,11 +859,13 @@ describe('pool onboarding parity (buffer vs promote)', () => {
 
             await svc[pool === 'buffer' ? 'joinchannelForBufferClients' : 'joinchannelForPromoteClients'](true);
 
-            const connected = ledger.filter((e) => e.startsWith('getClient:')).map((e) => e.slice('getClient:'.length));
-            expect(connected.includes(MAIN_MOBILE)).toBe(!want.joinSweepExcludesPrimaryMobiles);
-            // Sleeps: 1 in prepareJoinChannelRefresh + per-account sleeps (both pools gap after the
-            // last account too since Q3) + 1 trailing settle sleep.
-            const accounts = connected.length;
+            // Select is DB only (2026-12-02): no connects; the main is kept out of the queue itself.
+            expect(ledger.filter((e) => e.startsWith('getClient:'))).toEqual([]);
+            const queued = [...svc.joinChannelMap.keys()];
+            expect(queued.includes(MAIN_MOBILE)).toBe(!want.joinSweepExcludesPrimaryMobiles);
+            // Sleeps: 1 in prepareJoinChannelRefresh + per-account sleeps (none since select is DB only)
+            // + 1 trailing settle sleep.
+            const accounts = queued.length;
             const perAccount = want.joinSweepSleepsPerAccount;
             const expectedSleeps = 1 + accounts * perAccount + 1;
             expect(ledger.filter((e) => e === 'sleep').length).toBe(expectedSleeps);
@@ -905,11 +907,18 @@ describe('pool onboarding parity (buffer vs promote)', () => {
             };
             try {
                 ledger.length = 0; sleepMs.length = 0; pacing.length = 0;
+                // Select is DB only (owner 2026-12-02); each queued account connects at its round turn.
+                const turns = async () => {
+                    for (const mobile of svc.orderJoinRound([...svc.joinChannelMap.keys()])) await svc.prepareJoinTurn(mobile);
+                    return snapshot('turns');
+                };
                 const sweep = await snapshot(await svc[pool === 'buffer' ? 'joinchannelForBufferClients' : 'joinchannelForPromoteClients'](true));
+                const sweepTurns = await turns();
                 svc.joinChannelMap.clear(); svc.leaveChannelMap.clear();
                 await h.models[pool].updateOne({ mobile: '919100000070' }, { $set: { channels: 60 } });
                 const refill = await snapshot(await svc.refillJoinQueue());
-                const trace = { sweep, refill };
+                const refillTurns = await turns();
+                const trace = { sweep, sweepTurns, refill, refillTurns };
                 const file = require('path').join(__dirname, 'fixtures', `join-sweep-trace.${pool}.json`);
                 if (process.env.CAPTURE_JOIN_TRACE) require('fs').writeFileSync(file, JSON.stringify(trace, null, 2) + '\n');
                 expect(JSON.parse(JSON.stringify(trace))).toEqual(JSON.parse(require('fs').readFileSync(file, 'utf8')));

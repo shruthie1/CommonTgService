@@ -122,6 +122,11 @@ export class ScheduledJobsService implements OnModuleInit, OnModuleDestroy {
     this.register('cms-buffer-join', '0 */3 * * *', () =>
       this.appService.joinBufferClients(),
     );
+    // Weekly reconnect (owner 2026-12-02): every buffer entry connected at least once a week, paced
+    // hourly on this process's join lane (BaseClientService.runReconnectChecks).
+    this.register('cms-buffer-reconnect', '17 * * * *', () =>
+      this.appService.runBufferReconnectChecks(),
+    );
     // Postgres analytics health for YESTERDAY (IST): read-only counts, Telegram alert on a gap
     // (review L8). 02:30 IST leaves the tg-platform sink and the 00:xx rollups time to land.
     // Run-claimed per IST day (controlPlaneJobRuns) so two processes with the CMS scheduler send one alert.
@@ -187,6 +192,10 @@ export class ScheduledJobsService implements OnModuleInit, OnModuleDestroy {
     // intentionally not chained to UMS-test's raw-user processing run.
     this.register('maintenance-promote-client-join', '20 */3 * * *', async () => {
       await this.maintenance.preparePromoteClientJoin();
+    });
+    // Weekly reconnect for promote entries, on the same UMS process (and lane) as promote joins.
+    this.register('maintenance-promote-reconnect', '37 * * * *', async () => {
+      await this.maintenance.runPromoteReconnectChecks();
     });
     this.register('maintenance-promote-info-refresh', '25 0 * * *', async () => {
       // Original UMS-test used the UTC calendar day with an IST schedule.

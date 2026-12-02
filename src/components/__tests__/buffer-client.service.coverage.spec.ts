@@ -46,6 +46,15 @@ jest.mock('../../utils/isPermanentError', () => ({
 
 const isPermanentError = isPermanentErrorDefault as unknown as jest.Mock;
 
+
+/** Run each queued account's turn start (select is DB only; the round connects at the turn). */
+async function prepareTurns(svc: any) {
+    const map: Map<string, any[]> = svc.joinChannelMap;
+    for (const mobile of [...map.keys()]) {
+        if (map.get(mobile)?.length === 0) await svc.prepareJoinTurn(mobile);
+    }
+}
+
 describe('BufferClientService coverage', () => {
     let ctx: MongoTestContext;
     let connection: Connection;
@@ -492,6 +501,8 @@ describe('BufferClientService coverage', () => {
             activeChannelsService.getActiveChannels.mockResolvedValue([{ channelId: 'n1', username: 'n1', canSendMsgs: true }]);
 
             const added = await service.refillJoinQueue('test-client-1');
+
+            await prepareTurns(service);
             expect(added).toBe(1);
             expect((service as any).joinChannelMap.get('15551500001')).toEqual([{ channelId: 'n1', username: 'n1', canSendMsgs: true }]);
         });
@@ -509,6 +520,8 @@ describe('BufferClientService coverage', () => {
             activeChannelsService.getActiveChannels.mockResolvedValue([{ channelId: 'n1', username: 'n1', canSendMsgs: true }]);
 
             await service.refillJoinQueue('test-client-1');
+
+            await prepareTurns(service);
 
             const notIds = activeChannelsService.getActiveChannels.mock.calls[0][2] as string[];
             expect(notIds).toEqual(expect.arrayContaining(['x1', 'pending1']));
@@ -530,6 +543,8 @@ describe('BufferClientService coverage', () => {
             ]);
 
             await service.refillJoinQueue('test-client-1');
+
+            await prepareTurns(service);
 
             const queued = ((service as any).joinChannelMap.get('15551500092') || []).map((c: any) => c.channelId);
             expect(queued).toEqual(['i1', 'i2', 'a1', 'a2']);
@@ -579,7 +594,10 @@ describe('BufferClientService coverage', () => {
                 .mockResolvedValueOnce({ ids: idsAtFloor, canSendFalseCount: 0, canSendFalseChats: [] } as any);
             activeChannelsService.getActiveChannels.mockResolvedValue([{ channelId: 'n1', username: 'n1', canSendMsgs: true }]);
 
-            expect(await service.refillJoinQueue('test-client-1')).toBe(1);
+            // Select is DB only: both below-floor records queue without a connect; each turn reads live.
+            expect(await service.refillJoinQueue('test-client-1')).toBe(2);
+            expect(getClient).not.toHaveBeenCalled();
+            await prepareTurns(service);
             expect(getClient.mock.calls.map(([mobile]) => mobile)).toEqual(['15551500014', '15551500016']);
             expect((service as any).joinChannelMap.has('15551500014')).toBe(true);
             expect((service as any).joinChannelMap.has('15551500015')).toBe(false);
@@ -602,7 +620,8 @@ describe('BufferClientService coverage', () => {
                 canSendFalseChats: ['leave-1', 'leave-2'],
             } as any);
 
-            expect(await service.refillJoinQueue('test-client-1')).toBe(0);
+            expect(await service.refillJoinQueue('test-client-1')).toBe(1);
+            await prepareTurns(service);
             expect((service as any).joinChannelMap.has('15551500017')).toBe(false);
             expect((service as any).leaveChannelMap.get('15551500017')).toEqual(['leave-1', 'leave-2']);
         });
@@ -621,6 +640,8 @@ describe('BufferClientService coverage', () => {
             activeChannelsService.getActiveChannels.mockResolvedValue([{ channelId: 'n1', username: 'n1', canSendMsgs: true }]);
 
             await service.refillJoinQueue('test-client-1');
+
+            await prepareTurns(service);
 
             // Rotated ...08 (recovery tier), then growing closest to the floor: ...10 (40 channels), then ...09 (0).
             expect(getClient.mock.calls.map(([mobile]) => mobile)).toEqual(['15551500008', '15551500010', '15551500009']);
@@ -649,6 +670,7 @@ describe('BufferClientService coverage', () => {
             jest.spyOn(connectionManager, 'lastSessionUsed').mockReturnValue({ session: sharedKey, at: Date.now() });
             isPermanentError.mockReturnValue(true);
             await service.refillJoinQueue('test-client-1');
+            await prepareTurns(service);
             // Real deactivateClient ran on the permanent error — assert persisted inactive state.
             const after = await service.findOne('15551500003');
             expect(after!.status).toBe('inactive');
@@ -718,8 +740,13 @@ describe('BufferClientService coverage', () => {
             activeChannelsService.getActiveChannels.mockResolvedValue([{ channelId: 'n1', username: 'n1', canSendMsgs: true }]);
 
             const result = await service.joinchannelForBufferClients(true, 'test-client-1');
-            expect(result).toContain('Buffer Join queued for: 1');
-            expect(result).toContain('Leave queued for: 1');
+
+            // Select queues both without a connect; the turns split them into a join and a leave.
+            expect(result).toContain('Buffer Join queued for: 2, Leave queued for: 0');
+            await prepareTurns(service);
+            // Closest to the floor first: ...02 (20) takes the first channelInfo (join), ...01 the leave one.
+            expect([...(service as any).joinChannelMap.keys()]).toEqual(['15551600002']);
+            expect([...(service as any).leaveChannelMap.keys()]).toEqual(['15551600001']);
         });
 
         it('deactivates a buffer client on permanent error during join sweep', async () => {
@@ -733,6 +760,7 @@ describe('BufferClientService coverage', () => {
             jest.spyOn(connectionManager, 'lastSessionUsed').mockReturnValue({ session: sharedKey, at: Date.now() });
             isPermanentError.mockReturnValue(true);
             await service.joinchannelForBufferClients(true, 'test-client-1');
+            await prepareTurns(service);
             // Real deactivateClient ran during the sweep — assert persisted inactive state.
             const after = await service.findOne('15551600003');
             expect(after!.status).toBe('inactive');
@@ -782,6 +810,8 @@ describe('BufferClientService coverage', () => {
             activeChannelsService.getActiveChannels.mockResolvedValue([{ channelId: 'n1', username: 'n1', canSendMsgs: true }]);
 
             const result = await service.joinchannelForBufferClients(true, 'test-client-1');
+
+            await prepareTurns(service);
             expect(getClient.mock.calls.map(([mobile]) => mobile)).toEqual(['15551600011']);
             expect((service as any).joinChannelMap.has('15551600011')).toBe(true);
             expect((service as any).joinChannelMap.has('15551600012')).toBe(false);
@@ -1171,193 +1201,113 @@ describe('BufferClientService coverage', () => {
     // ─── updateInfo ──────────────────────────────────────────────────────────
 
     describe('updateInfo()', () => {
-        it('runs health checks for stale active buffer clients (skipping primary)', async () => {
-            await service.create(makeBufferClientData({
-                mobile: '15551900001', status: 'active', clientId: 'test-client-1',
-                lastChecked: new Date('2020-01-01'),
-            }));
-            await BufferClientModel.collection.updateMany({}, { $set: { warmupPhase: WarmupPhase.READY } });
-            const healthSpy = jest.spyOn(service as any, 'performHealthCheck').mockResolvedValue({ passed: true, performed: true });
+        // updateInfo runs the weekly reconnect (runPeriodicHealthChecks; owner 2026-12-02): every active,
+        // not-inUse entry connected within 6 days is skipped; due entries go oldest last connect first.
+        const DAY = 24 * 3600 * 1000;
+        const ago = (days: number) => new Date(Date.now() - days * DAY);
+        const mk = (mobile: string, extra: Record<string, unknown> = {}) =>
+            service.create(makeBufferClientData({ mobile, status: 'active', clientId: 'test-client-1', channels: 100, lastChecked: null, ...extra }));
+        const setFields = (mobile: string, fields: Record<string, unknown>) =>
+            BufferClientModel.collection.updateOne({ mobile }, { $set: fields });
+        const spyHealth = () => jest.spyOn(service as any, 'runHealthCheck').mockResolvedValue({ passed: true, performed: true, reason: 'ok' });
+        const calledMobiles = (spy: jest.SpyInstance) => spy.mock.calls.map(([m]) => m);
+        const pinQuota = (n: number) => jest.spyOn(service as any, 'reconnectQuotaFor').mockReturnValue(n);
+
+        it('connects a stale active buffer client, any warmup phase', async () => {
+            await mk('15551900001', { lastChecked: new Date('2020-01-01') });
+            await mk('15551900002', { lastChecked: new Date('2020-01-01') });
+            await setFields('15551900001', { warmupPhase: WarmupPhase.READY });
+            await setFields('15551900002', { warmupPhase: WarmupPhase.GROWING });
+            const spy = spyHealth();
+            pinQuota(20);
             await service.updateInfo();
-            expect(healthSpy).toHaveBeenCalledWith('15551900001', expect.any(Number), expect.any(Number));
+            expect(calledMobiles(spy).sort()).toEqual(['15551900001', '15551900002']);
         });
 
-        it('updateInfo selects never-checked buffer clients (lastChecked null or missing)', async () => {
-            await service.create(makeBufferClientData({ mobile: '15559400001', status: 'active', clientId: 'test-client-1', lastChecked: null }));
-            await service.create(makeBufferClientData({ mobile: '15559400002', status: 'active', clientId: 'test-client-1', lastChecked: null }));
-            await BufferClientModel.collection.updateOne({ mobile: '15559400002' }, { $unset: { lastChecked: '' } });
-            await BufferClientModel.collection.updateMany({}, { $set: { warmupPhase: WarmupPhase.READY } });
-            const healthSpy = jest.spyOn(service as any, 'performHealthCheck').mockResolvedValue({ passed: true, performed: true });
+        it('never-connected entries are due; entries connected within 6 days and inactive entries are not', async () => {
+            await mk('15559400011');
+            await mk('15559400012', { lastChecked: ago(7) });
+            await mk('15559400013', { lastChecked: ago(5) });
+            await mk('15559400014');
+            await setFields('15559400014', { lastConnectedAt: ago(1) });
+            await mk('15559400015');
+            await setFields('15559400015', { organicActivityAt: ago(2) });
+            await mk('15559400016', { status: 'inactive' });
+            const spy = spyHealth();
+            pinQuota(20);
             await service.updateInfo();
-            const called = healthSpy.mock.calls.map(([mobile]) => mobile);
-            expect(called).toEqual(expect.arrayContaining(['15559400001', '15559400002']));
-            expect(healthSpy).toHaveBeenCalledWith('15559400001', 0, expect.any(Number));
+            expect(calledMobiles(spy)).toEqual(['15559400011', '15559400012']);
         });
 
-        it('updateInfo orders never-checked buffer clients first, then stale oldest-checked first, and skips recently-checked', async () => {
-            await service.create(makeBufferClientData({ mobile: '15559400011', status: 'active', clientId: 'test-client-1', channels: 300, lastChecked: null }));
-            await service.create(makeBufferClientData({ mobile: '15559400012', status: 'active', clientId: 'test-client-1', channels: 250, lastChecked: null }));
-            await service.create(makeBufferClientData({ mobile: '15559400013', status: 'active', clientId: 'test-client-1', channels: 10, lastChecked: new Date('2020-01-01') }));
-            await service.create(makeBufferClientData({ mobile: '15559400014', status: 'active', clientId: 'test-client-1', channels: 5, lastChecked: new Date('2020-06-01') }));
-            await service.create(makeBufferClientData({ mobile: '15559400015', status: 'active', clientId: 'test-client-1', channels: 1, lastChecked: new Date() }));
-            await service.create(makeBufferClientData({ mobile: '15559400016', status: 'inactive', clientId: 'test-client-1', channels: 1, lastChecked: null }));
-            await BufferClientModel.collection.updateMany({}, { $set: { warmupPhase: WarmupPhase.READY } });
-            const healthSpy = jest.spyOn(service as any, 'performHealthCheck').mockResolvedValue({ passed: true, performed: true });
+        it('orders due entries by last connect, oldest first, and stops at the run quota', async () => {
+            await mk('15559400021', { lastChecked: ago(8) });
+            await mk('15559400022', { lastChecked: ago(30) });
+            await mk('15559400023', { lastChecked: ago(9) });
+            await setFields('15559400023', { lastConnectedAt: ago(20) });
+            const spy = spyHealth();
+            pinQuota(2);
             await service.updateInfo();
-            const called = healthSpy.mock.calls.map(([mobile]) => mobile);
-            expect(called).toEqual(['15559400012', '15559400011', '15559400013', '15559400014']);
+            expect(calledMobiles(spy)).toEqual(['15559400022', '15559400023']);
         });
 
-        it('updateInfo keeps the per-run cap (20, owner 2026-10-27), filling it with never-checked buffer clients before stale ones', async () => {
-            for (let i = 0; i < 26; i++) {
-                await service.create(makeBufferClientData({ mobile: `155594010${String(i).padStart(2, '0')}`, status: 'active', clientId: 'test-client-1', channels: 200, lastChecked: null }));
+        it('mobiles in the leave queue or an active client setup are skipped and do not use the quota', async () => {
+            for (const mobile of ['15559620001', '15559620002', '15559620003', '15559620004']) await mk(mobile);
+            (service as any).leaveChannelMap.set('15559620004', []);
+            telegramService.hasActiveClientSetup.mockReturnValue(true);
+            telegramService.getActiveClientSetupMobiles = jest.fn(() => ['15559620001', '15559620002']);
+            const spy = spyHealth();
+            pinQuota(1);
+            try {
+                await service.updateInfo();
+            } finally {
+                (service as any).leaveChannelMap.clear();
             }
-            await service.create(makeBufferClientData({ mobile: '15559402000', status: 'active', clientId: 'test-client-1', channels: 0, lastChecked: new Date('2020-01-01') }));
-            await BufferClientModel.collection.updateMany({}, { $set: { warmupPhase: WarmupPhase.READY } });
-            const healthSpy = jest.spyOn(service as any, 'performHealthCheck').mockResolvedValue({ passed: true, performed: true });
-            await service.updateInfo();
-            const called = healthSpy.mock.calls.map(([mobile]) => mobile);
-            expect(called).toHaveLength(20);
-            expect(called).not.toContain('15559402000');
+            expect(calledMobiles(spy)).toEqual(['15559620003']);
         });
 
-        describe('updateInfo() review fixes', () => {
-            const mkNever = (mobile: string, extra: Record<string, unknown> = {}) =>
-                service.create(makeBufferClientData({ mobile, status: 'active', clientId: 'test-client-1', channels: 100, lastChecked: null, ...extra }));
-            const setFields = (mobile: string, fields: Record<string, unknown>) =>
-                BufferClientModel.collection.updateOne({ mobile }, { $set: fields });
-            const spyHealth = () => jest.spyOn(service as any, 'performHealthCheck').mockResolvedValue({ passed: true, performed: true });
-            const calledMobiles = (spy: jest.SpyInstance) => spy.mock.calls.map(([m]) => m);
+        it('the live (inUse) account is never selected', async () => {
+            await mk('15559640001');
+            await mk('15559640002');
+            await setFields('15559640001', { warmupPhase: WarmupPhase.SESSION_ROTATED, inUse: true });
+            const spy = spyHealth();
+            pinQuota(20);
+            await service.updateInfo();
+            expect(calledMobiles(spy)).toEqual(['15559640002']);
+        });
 
-            it('H1: only ready/session_rotated accounts are selected, in both the never-checked and stale groups', async () => {
-                const phases: Array<[string, string, Date | null]> = [
-                    ['15559600001', WarmupPhase.READY, null],
-                    ['15559600002', WarmupPhase.SESSION_ROTATED, null],
-                    ['15559600003', WarmupPhase.GROWING, null],
-                    ['15559600004', WarmupPhase.MATURING, null],
-                    ['15559600005', WarmupPhase.READY, new Date('2020-01-01')],
-                    ['15559600006', WarmupPhase.GROWING, new Date('2020-01-01')],
-                    ['15559600007', WarmupPhase.ENROLLED, new Date('2020-01-01')],
-                ];
-                for (const [mobile, phase, lastChecked] of phases) {
-                    await mkNever(mobile, { lastChecked });
-                    await setFields(mobile, { warmupPhase: phase });
-                }
-                const spy = spyHealth();
-                await service.updateInfo();
-                expect(calledMobiles(spy).sort()).toEqual(['15559600001', '15559600002', '15559600005']);
-            });
+        it('skips an entry whose check was attempted within 24 h (a failing key does not hold the head)', async () => {
+            await mk('15559650001');
+            await mk('15559650002');
+            await setFields('15559650001', { lastHealthCheckAttemptAt: ago(0.04) });
+            await setFields('15559650002', { lastHealthCheckAttemptAt: ago(2) });
+            const spy = spyHealth();
+            pinQuota(20);
+            await service.updateInfo();
+            expect(calledMobiles(spy)).toEqual(['15559650002']);
+        });
 
-            it('H2: mobiles in the join/leave queues are excluded and the 20 slots (per-run cap) are filled from the rest', async () => {
-                for (let i = 0; i < 30; i++) {
-                    const mobile = `155596100${String(i).padStart(2, '0')}`;
-                    await mkNever(mobile, { channels: i });
-                    await setFields(mobile, { warmupPhase: WarmupPhase.READY });
-                }
-                (service as any).joinChannelMap.set('15559610000', []);
-                (service as any).joinChannelMap.set('15559610001', []);
-                (service as any).leaveChannelMap.set('15559610002', []);
-                const spy = spyHealth();
-                try {
-                    await service.updateInfo();
-                } finally {
-                    (service as any).joinChannelMap.clear();
-                    (service as any).leaveChannelMap.clear();
-                }
-                const called = calledMobiles(spy);
-                expect(called).toHaveLength(20);
-                expect(called).not.toContain('15559610000');
-                expect(called).not.toContain('15559610001');
-                expect(called).not.toContain('15559610002');
-                expect(called).toContain('15559610022');
-            });
+        it('a failed health-check attempt stamps lastHealthCheckAttemptAt without setting lastChecked', async () => {
+            await mk('15559660001');
+            await setFields('15559660001', { warmupPhase: WarmupPhase.READY });
+            jest.spyOn(connectionManager, 'getClient').mockRejectedValue(new Error('connect boom'));
+            jest.spyOn(connectionManager, 'unregisterClient').mockResolvedValue();
+            const before = Date.now();
+            await service.updateInfo();
+            const after: any = await BufferClientModel.findOne({ mobile: '15559660001' }).lean();
+            expect(after.lastHealthCheckAttemptAt).toBeInstanceOf(Date);
+            expect(after.lastHealthCheckAttemptAt.getTime()).toBeGreaterThanOrEqual(before - 1000);
+            expect(after.lastChecked ?? null).toBeNull();
+            expect(after.lastConnectedAt ?? null).toBeNull();
+        });
 
-            it('H2: mobiles in an active client setup (new and existing) are excluded', async () => {
-                for (const mobile of ['15559620001', '15559620002', '15559620003']) {
-                    await mkNever(mobile);
-                    await setFields(mobile, { warmupPhase: WarmupPhase.READY });
-                }
-                telegramService.hasActiveClientSetup.mockReturnValue(true);
-                telegramService.getActiveClientSetupMobiles = jest.fn(() => ['15559620001', '15559620002']);
-                const spy = spyHealth();
-                await service.updateInfo();
-                expect(calledMobiles(spy)).toEqual(['15559620003']);
-            });
-
-            it('H2: a mobile that enters the join queue mid-round is skipped and does not use a slot', async () => {
-                for (let i = 0; i < 26; i++) {
-                    const mobile = `155596300${String(i).padStart(2, '0')}`;
-                    await mkNever(mobile, { channels: i });
-                    await setFields(mobile, { warmupPhase: WarmupPhase.READY });
-                }
-                const spy = jest.spyOn(service as any, 'performHealthCheck').mockImplementation(async () => {
-                    (service as any).joinChannelMap.set('15559630001', []);
-                    return { passed: true, performed: true };
-                });
-                try {
-                    await service.updateInfo();
-                } finally {
-                    (service as any).joinChannelMap.clear();
-                }
-                const called = calledMobiles(spy);
-                expect(called).toHaveLength(20);
-                expect(called).not.toContain('15559630001');
-                expect(called).toContain('15559630020');
-            });
-
-            it('M3: the live (inUse) account is never selected', async () => {
-                await mkNever('15559640001', { channels: 1 });
-                await mkNever('15559640002', { channels: 2 });
-                await setFields('15559640001', { warmupPhase: WarmupPhase.SESSION_ROTATED, inUse: true });
-                await setFields('15559640002', { warmupPhase: WarmupPhase.READY });
-                const spy = spyHealth();
-                await service.updateInfo();
-                expect(calledMobiles(spy)).toEqual(['15559640002']);
-            });
-
-            it('M3: never-checked group orders by last attempt (nulls first) then channels, and skips attempts within 24 h', async () => {
-                const now = Date.now();
-                await mkNever('15559650001', { channels: 1 });
-                await mkNever('15559650002', { channels: 50 });
-                await mkNever('15559650003', { channels: 10 });
-                await mkNever('15559650004', { channels: 0 });
-                await setFields('15559650001', { warmupPhase: WarmupPhase.READY, lastHealthCheckAttemptAt: new Date(now - 2 * 24 * 3600 * 1000) });
-                await setFields('15559650002', { warmupPhase: WarmupPhase.READY });
-                await setFields('15559650003', { warmupPhase: WarmupPhase.READY });
-                await setFields('15559650004', { warmupPhase: WarmupPhase.READY, lastHealthCheckAttemptAt: new Date(now - 3600 * 1000) });
-                const spy = spyHealth();
-                await service.updateInfo();
-                expect(calledMobiles(spy)).toEqual(['15559650003', '15559650002', '15559650001']);
-            });
-
-            it('M3: a failed health-check attempt stamps lastHealthCheckAttemptAt without setting lastChecked', async () => {
-                await mkNever('15559660001');
-                await setFields('15559660001', { warmupPhase: WarmupPhase.READY });
-                jest.spyOn(connectionManager, 'getClient').mockRejectedValue(new Error('connect boom'));
-                jest.spyOn(connectionManager, 'unregisterClient').mockResolvedValue();
-                const before = Date.now();
-                await service.updateInfo();
-                const after: any = await BufferClientModel.findOne({ mobile: '15559660001' }).lean();
-                expect(after.lastHealthCheckAttemptAt).toBeInstanceOf(Date);
-                expect(after.lastHealthCheckAttemptAt.getTime()).toBeGreaterThanOrEqual(before - 1000);
-                expect(after.lastChecked ?? null).toBeNull();
-            });
-
-            it('M3: the live client mobile is excluded in the query, so it does not use one of the 20 slots (per-run cap)', async () => {
-                for (let i = 0; i < 25; i++) {
-                    const mobile = `155596700${String(i).padStart(2, '0')}`;
-                    await mkNever(mobile, { channels: 10 + i });
-                    await setFields(mobile, { warmupPhase: WarmupPhase.READY });
-                }
-                await mkNever('15559670099', { channels: 0 });
-                await setFields('15559670099', { warmupPhase: WarmupPhase.READY });
-                clientService.findAll.mockResolvedValue([{ clientId: 'test-client-1', mobile: '15559670099' }]);
-                const spy = spyHealth();
-                await service.updateInfo();
-                const called = calledMobiles(spy);
-                expect(called).toHaveLength(20);
-                expect(called).not.toContain('15559670099');
-            });
+        it('the live client mobile is excluded in the query, so it does not use the quota', async () => {
+            await mk('15559670001', { lastChecked: ago(10) });
+            await mk('15559670099', { lastChecked: ago(40) });
+            clientService.findAll.mockResolvedValue([{ clientId: 'test-client-1', mobile: '15559670099' }]);
+            const spy = spyHealth();
+            pinQuota(1);
+            await service.updateInfo();
+            expect(calledMobiles(spy)).toEqual(['15559670001']);
         });
     });
 
@@ -1710,7 +1660,10 @@ describe('BufferClientService coverage', () => {
             } as any);
 
             const added = await service.refillJoinQueue('test-client-1');
-            expect(added).toBe(0);
+
+            await prepareTurns(service);
+            expect(added).toBe(1);
+            expect((service as any).joinChannelMap.has('15553100001')).toBe(false);
             expect((service as any).leaveChannelMap.has('15553100001')).toBe(true);
             expect((service as any).createTimeout).toHaveBeenCalled();
         });
@@ -2032,32 +1985,6 @@ describe('BufferClientService coverage', () => {
     });
 
     // ─── updateInfo: empty pool ──────────────────────────────────────────────
-
-    describe('updateInfo() additional', () => {
-        it('runs health checks across multiple stale clients with inter-client sleep', async () => {
-            await service.create(makeBufferClientData({
-                mobile: '15553800001', status: 'active', clientId: 'test-client-1', lastChecked: new Date('2020-01-01'),
-            }));
-            await service.create(makeBufferClientData({
-                mobile: '15553800002', status: 'active', clientId: 'test-client-1', lastChecked: new Date('2020-01-02'),
-            }));
-            await BufferClientModel.collection.updateMany({}, { $set: { warmupPhase: WarmupPhase.READY } });
-            const healthSpy = jest.spyOn(service as any, 'performHealthCheck').mockResolvedValue({ passed: true, performed: true });
-            await service.updateInfo();
-            expect(healthSpy).toHaveBeenCalledTimes(2);
-        });
-
-        it('skips the primary client mobile during the health sweep', async () => {
-            await service.create(makeBufferClientData({
-                mobile: '15553800003', status: 'active', clientId: 'test-client-1', lastChecked: new Date('2020-01-01'),
-            }));
-            clientService.findAll.mockResolvedValue([{ clientId: 'test-client-1', mobile: '15553800003' }]);
-            await BufferClientModel.collection.updateMany({}, { $set: { warmupPhase: WarmupPhase.READY } });
-            const healthSpy = jest.spyOn(service as any, 'performHealthCheck').mockResolvedValue({ passed: true, performed: true });
-            await service.updateInfo();
-            expect(healthSpy).not.toHaveBeenCalled();
-        });
-    });
 
     // ─── addNewUserstoBufferClientsDynamic: dedup + create-throw branches ─────
 

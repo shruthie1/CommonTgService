@@ -1177,10 +1177,11 @@ describe('Service flow reliability', () => {
         expect((service as any).joinScopeClientId).toBeNull();
     });
 
-    test('buffer refillJoinQueue uses fresh channel exclusions from live channelInfo', async () => {
+    test('buffer refill queues without connecting; the turn uses fresh channel exclusions from live channelInfo', async () => {
         const doc = { mobile: '919990011111', channels: 10, status: 'active' };
         const bufferModel: any = {
             find: jest.fn(() => createQueryChain(() => [doc])),
+            findOne: jest.fn(() => ({ lean: () => ({ exec: async () => doc }) })),
         };
 
         const service = makeBufferService(bufferModel);
@@ -1195,7 +1196,11 @@ describe('Service flow reliability', () => {
         } as any);
         jest.spyOn(service, 'update').mockResolvedValue({} as any);
 
+        const getClient = connectionManager.getClient as jest.Mock;
         const added = await service.refillJoinQueue();
+        expect(getClient).not.toHaveBeenCalled();
+        expect((service as any).joinChannelMap.get('919990011111')).toEqual([]);
+        await (service as any).prepareJoinTurn('919990011111');
 
         // `remaining` = maxChannelJoinsPerDay - dailyJoinCount (0 here). Assert against the
         // live config value so the test doesn't go stale when the daily cap is retuned.
@@ -1205,10 +1210,11 @@ describe('Service flow reliability', () => {
         expect((service as any).joinChannelMap.get('919990011111')).toEqual([{ channelId: 'new-1', username: 'new-1', canSendMsgs: true }]);
     });
 
-    test('buffer refillJoinQueue queues leave work when live channelInfo says the mobile should leave', async () => {
+    test('buffer join turn queues leave work when live channelInfo says the mobile should leave', async () => {
         const doc = { mobile: '919990012222', channels: 50, status: 'active', warmupPhase: WarmupPhase.GROWING };
         const bufferModel: any = {
             find: jest.fn(() => createQueryChain(() => [doc])),
+            findOne: jest.fn(() => ({ lean: () => ({ exec: async () => doc }) })),
         };
 
         const service = makeBufferService(bufferModel);
@@ -1223,8 +1229,10 @@ describe('Service flow reliability', () => {
         jest.spyOn(service, 'update').mockResolvedValue({} as any);
 
         const added = await service.refillJoinQueue();
+        expect(added).toBe(1);
+        await (service as any).prepareJoinTurn('919990012222');
 
-        expect(added).toBe(0);
+        expect((service as any).joinChannelMap.has('919990012222')).toBe(false);
         expect((service as any).leaveChannelMap.get('919990012222')).toEqual(['leave-1', 'leave-2']);
         expect(timeoutSpy).toHaveBeenCalled();
     });

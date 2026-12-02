@@ -38,6 +38,9 @@ function makePromote(docs: any[], opts: { health?: any[] | Error; lowTry?: numbe
     const find = jest.fn(() => chain(() => docs));
     const model: any = {
         find,
+        findOne: jest.fn((query: { mobile: string }) => ({
+            lean: () => ({ exec: async () => docs.find((doc) => doc.mobile === query.mobile) ?? null }),
+        })),
         findOneAndUpdate: jest.fn(async () => ({ channels: 300 })),
         updateOne: jest.fn(async () => ({})),
         db: { collection: jest.fn((name: string) => (name === 'accountHealth' ? { find: healthFind } : { find: jest.fn() })) },
@@ -70,6 +73,19 @@ function makePromote(docs: any[], opts: { health?: any[] | Error; lowTry?: numbe
     jest.spyOn(svc, 'update').mockResolvedValue({});
     jest.spyOn(svc, 'createTimeout').mockImplementation(() => 1 as any);
     jest.spyOn(svc, 'getPendingJoinRequestChannelIds').mockResolvedValue(['pending-1']);
+    // Select is DB only (owner 2026-12-02): supply is decided at each account's round turn. These tests
+    // check what each sender ends up with, so the select entry points also run every queued turn start
+    // (round order) before they return.
+    for (const name of ['refillJoinQueue', 'joinchannelForPromoteClients', 'joinSweepAccounts']) {
+        const select = svc[name].bind(svc);
+        svc[name] = async (...args: unknown[]) => {
+            const out = await select(...args);
+            for (const mobile of svc.orderJoinRound([...svc.joinChannelMap.keys()])) {
+                if (svc.joinChannelMap.get(mobile)?.length === 0) await svc.prepareJoinTurn(mobile);
+            }
+            return out;
+        };
+    }
     const logs: string[] = [];
     for (const level of ['log', 'warn', 'debug', 'error'] as const) {
         jest.spyOn(svc.logger, level).mockImplementation((msg: unknown) => { logs.push(String(msg)); });
@@ -196,7 +212,9 @@ describe('channel supply in the promote join sweep', () => {
         const { svc, logs } = makePromote([runtimeDoc('919000000003')], { lowTry: CHANNEL_SUPPLY.MIN_LOW_TRY });
         jest.spyOn(channelInfoModule, 'channelInfo').mockResolvedValue(pool(260) as any);
 
-        expect(await svc.refillJoinQueue()).toBe(0);
+        // Queued at select (1, DB only); its turn connects once and skips it as stocked.
+        expect(await svc.refillJoinQueue()).toBe(1);
+        expect(svc.joinChannelMap.has('919000000003')).toBe(false);
         expect(logs).toContainEqual(expect.stringMatching(/^\[channel-supply\] kind=skip pool=promote mobile=••••0003 reason=stocked lowTry=10$/));
         expect(connectionManager.getClient).toHaveBeenCalledTimes(1);
 
@@ -229,6 +247,21 @@ describe('channel supply in the promote join sweep', () => {
         expect(logs).toContainEqual(expect.stringMatching(/kind=skip pool=promote mobile=••••0005 reason=limited$/));
     });
 
+    it('a recovery account that reaches the floor at its turn gets supply only past the health gate (harsh: none)', async () => {
+        const now = Date.now();
+        const { svc, logs, active } = makePromote([runtimeDoc('919000000014', { channels: 100 })], {
+            lowTry: 0,
+            health: [{ _id: '919000000014', spamStatus: 'harsh', verdictAt: new Date(now - DAY) }],
+        });
+        jest.spyOn(channelInfoModule, 'channelInfo').mockResolvedValue(pool(260) as any);
+
+        await svc.refillJoinQueue();
+
+        expect(svc.joinChannelMap.has('919000000014')).toBe(false);
+        expect(active.getChannelSupplyCandidates).not.toHaveBeenCalled();
+        expect(logs).toContainEqual(expect.stringMatching(/kind=skip pool=promote mobile=••••0014 reason=harsh$/));
+    });
+
     it('an unreadable accountHealth skips supply mobiles (fail closed) but warming accounts still join', async () => {
         const warming = { mobile: '919000000008', status: 'active', warmupPhase: WarmupPhase.GROWING, channels: 50 };
         const { svc, logs } = makePromote([runtimeDoc('919000000007'), warming], { health: new Error('socket hang up') });
@@ -256,7 +289,8 @@ describe('channel supply in the promote join sweep', () => {
         active.getChannelSupplyCandidates.mockRejectedValue(new Error('lookup failed'));
         jest.spyOn(channelInfoModule, 'channelInfo').mockResolvedValue(pool(260) as any);
 
-        await expect(svc.refillJoinQueue()).resolves.toBe(0);
+        await expect(svc.refillJoinQueue()).resolves.toBe(1);
+        expect(svc.joinChannelMap.has('919000000010')).toBe(false);
         expect(logs).toContainEqual(expect.stringMatching(/kind=skip pool=promote mobile=••••0010 reason=candidates_failed error=lookup failed$/));
     });
 
@@ -360,7 +394,7 @@ describe('channel supply in the promote join sweep', () => {
         expect(logs).toContainEqual(expect.stringMatching(/^\[channel-supply\] kind=joined pool=promote mobile=••••0011 joined=2 left=0$/));
     });
 
-    it('the select summary counts supply decisions per round', async () => {
+    it('the round summary counts the supply decisions made at the turns', async () => {
         const { svc, logs } = makePromote([runtimeDoc('919000000012'), runtimeDoc('919000000013')], {
             lowTry: (ids: string[]) => (ids.length === 260 ? 0 : 15),
         });
@@ -369,7 +403,9 @@ describe('channel supply in the promote join sweep', () => {
             .mockResolvedValueOnce(pool(250) as any);
 
         await svc.refillJoinQueue();
+        expect(logs.filter((l) => l.includes('kind=summary'))).toEqual([]);
+        await svc.processJoinChannelSequentially();
 
-        expect(logs).toContainEqual(expect.stringMatching(/^\[channel-supply\] kind=summary pool=promote source=refill join=1 channels=20 rejoin=1 skip=stocked:1$/));
+        expect(logs).toContainEqual(expect.stringMatching(/^\[channel-supply\] kind=summary pool=promote source=round join=1 channels=20 rejoin=1 skip=stocked:1$/));
     });
 });

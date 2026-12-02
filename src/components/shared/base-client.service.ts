@@ -131,6 +131,8 @@ export interface BaseClientDocument extends Document {
     lastChecked?: Date;
     /** Last periodic health-check attempt (success or failure); orders/limits never-checked retries. */
     lastHealthCheckAttemptAt?: Date;
+    /** Last successful connect by a join turn or a health/reconnect check (the weekly reconnect orders by it). */
+    lastConnectedAt?: Date;
     /** Last light touch of the users backup (its own key, never the pool key); orders the backup keepalive. */
     inUse?: boolean;
     privacyUpdatedAt?: Date;
@@ -178,6 +180,7 @@ export type BaseClientUpdate = Partial<Pick<
     | 'lastUsed'
     | 'lastChecked'
     | 'lastHealthCheckAttemptAt'
+    | 'lastConnectedAt'
     | 'inUse'
     | 'privacyUpdatedAt'
     | 'twoFASetAt'
@@ -287,6 +290,22 @@ export function rotateAfterCursor<T extends { mobile?: unknown }>(docs: readonly
 
 /** M5: accounts healDeadSessions connects per run unless the caller passes `limit`. */
 export const HEAL_DEFAULT_LIMIT = 50;
+
+/**
+ * Weekly reconnect (owner 2026-12-02: "reconnects of every entry at least once a week"). An entry is
+ * due once its last connect (lastConnectedAt, lastChecked or organicActivityAt, whichever is latest)
+ * is 6 days old, so the hourly runs reach it before 7 days.
+ */
+export const RECONNECT_DUE_MS = 6 * 24 * 60 * 60 * 1000;
+
+/**
+ * Connects per hourly reconnect run: the population spread over 144 h (6 days), or the due backlog
+ * over 12 h, whichever is larger; at most HEALTH_CHECK_CONNECTIONS_PER_RUN. The 12 h backlog term
+ * keeps any due entry under 7 days after a burst (a restart, a backlog at launch).
+ */
+export function reconnectQuota(population: number, due: number, cap: number = HEALTH_CHECK_CONNECTIONS_PER_RUN): number {
+    return Math.min(cap, Math.max(Math.ceil(population / 144), Math.ceil(due / 12)));
+}
 
 export abstract class BaseClientService<TDoc extends BaseClientDocument> implements OnModuleInit, OnModuleDestroy {
     protected readonly logger: Logger;
@@ -1427,7 +1446,8 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
         this.logger.log(formatSupplyLine('skip', { pool: this.clientType, mobile, reason, ...extra }));
     }
 
-    protected logSupplySummary(source: 'refill' | 'sweep'): void {
+    /** Logged at round end: supply is decided at each turn (prepareJoinTurn), after the DB-only select. */
+    protected logSupplySummary(source: 'round'): void {
         if (!this.poolProfile.channelSupply) return;
         const r = this.supplyRound;
         const skip = Object.keys(r.skips).sort().map((k) => `${k}:${r.skips[k]}`).join(',') || 'none';
@@ -1638,6 +1658,94 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
     }
 
     /**
+     * Queue an account for a round turn without connecting (owner 2026-12-02). An empty list means
+     * "build it at the turn" (prepareJoinTurn). Supply senders are marked from the stored count so the
+     * round orders them last and reads their health at round start.
+     */
+    protected queueForTurn(doc: TDoc): boolean {
+        if (this.joinChannelMap.has(doc.mobile)) return false;
+        if (this.joinChannelMap.size >= this.config.maxMapSize) return false;
+        this.joinChannelMap.set(doc.mobile, []);
+        if (this.isChannelSupplyDoc(doc)) this.supplyMobiles.add(doc.mobile);
+        return true;
+    }
+
+    /**
+     * Start of a round turn for an account queued without a list: connect, read its channels, write the
+     * live count and lastConnectedAt, then queue its joins (or supply, or leaves). Leaves the account
+     * out of the join map when it needs no joins. Permanent Telegram errors deactivate as before. The
+     * caller's turn keeps the client registered for the joins and unregisters it at the end.
+     */
+    protected async prepareJoinTurn(mobile: string): Promise<void> {
+        let client: TelegramManager | null = null;
+        try {
+            // Fresh phase and status (codex review 2026-12-02): warmup can move an account, or it can be
+            // retired or go live, between select and its turn. Never connect it then.
+            const current = await this.model
+                .findOne({ mobile }, { warmupPhase: 1, status: 1, inUse: 1 })
+                .lean<{ warmupPhase?: string; status?: string; inUse?: boolean }>()
+                .exec();
+            if (!current || current.status !== 'active' || current.inUse === true) {
+                this.removeFromJoinMap(mobile);
+                return;
+            }
+            const phase = current.warmupPhase ?? this.joinCandidatePhase.get(mobile);
+            if (phase) this.joinCandidatePhase.set(mobile, phase);
+            client = await connectionManager.getClient(mobile, { autoDisconnect: false, handler: false });
+            const channels = await channelInfo(client.client, true);
+            const count = channels.ids.length;
+            await this.update(mobile, { channels: count, lastConnectedAt: new Date() });
+            this.joinCandidateChannels.set(mobile, count);
+            const doc = { mobile, warmupPhase: phase as BaseClientDocument['warmupPhase'], channels: count };
+            if (this.isTerminalOperationalAfterRefresh(doc, count)) {
+                // Supply decided here was not health-checked at round start unless select marked it:
+                // apply the same backoff + accountHealth gate (fail closed) before queuing.
+                const supplyOk = this.isChannelSupplyDoc(doc)
+                    && (this.supplyMobiles.has(mobile) || (await this.filterSupplyCandidates([doc as unknown as TDoc])).length > 0);
+                if (!(supplyOk && await this.queueChannelSupply(mobile, channels))) this.removeFromJoinMap(mobile);
+                return;
+            }
+            if (this.isGrowingAtTarget(doc, count)) {
+                this.removeFromJoinMap(mobile);
+                return;
+            }
+            if (channels.canSendFalseCount < 10) {
+                await this.pace(ONBOARDING_PACING.joinSweep.beforeFetchCandidates);
+                const remaining = this.config.maxChannelJoinsPerDay - this.getDailyJoinCount(mobile);
+                const list = await this.fetchJoinCandidates(mobile, count, remaining, this.getJoinedChannelIdsFromInfo(channels));
+                if (list.length === 0 || !this.safeSetJoinChannelMap(mobile, list)) this.removeFromJoinMap(mobile);
+                return;
+            }
+            this.removeFromJoinMap(mobile);
+            if (!this.leaveChannelMap.has(mobile) && this.queueLeaveChannelsIfAllowed(doc, channels.canSendFalseChats) && !this.leaveChannelIntervalId) {
+                this.createTimeout(() => this.leaveChannelQueue(), this.drawPacing(ONBOARDING_PACING.joinSweep.refillLeaveQueueStart));
+            }
+        } catch (error) {
+            this.removeFromJoinMap(mobile);
+            const errorDetails = parseError(error, `JoinTurnPrepErr: ${mobile}`);
+            if (isPermanentError(errorDetails)) {
+                // Pass the live client so the freeze window is captured (see buildPermanentAccountReason).
+                const reason = await this.buildPermanentAccountReason(errorDetails.message, client);
+                await this.deactivateClient(mobile, reason, { permanent: true });
+            }
+        }
+    }
+
+    /**
+     * One Telegram lane per process (owner 2026-12-02): round turns and reconnect checks take it in
+     * turn, so a reconnect check never runs during a join turn. FIFO; release exactly once.
+     */
+    private laneTail: Promise<void> = Promise.resolve();
+    protected async acquireLane(): Promise<() => void> {
+        let release!: () => void;
+        const held = new Promise<void>((resolve) => { release = resolve; });
+        const previous = this.laneTail;
+        this.laneTail = previous.then(() => held);
+        await previous;
+        return release;
+    }
+
+    /**
      * Round order: fewest joins left to the floor first (owner 2026-12-02), accounts at or above
      * the floor after those, supply senders last.
      * A mobile with no known count sorts as 0 channels. Ties keep queue order.
@@ -1697,16 +1805,16 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
             });
         }
 
-        // Free slots first (review 2026-11-22): connect at most that many accounts, and stop as
-        // soon as the map is full, so a nearly full queue does not cost ~100 Telegram connects.
         const freeSlots = this.config.maxMapSize - this.joinChannelMap.size;
         this.joinPendingSkipped = 0;
         const eligible = freeSlots > 0 ? await this.findPrioritizedJoinCandidates(query, freeSlots) : [];
 
+        // DB only (owner 2026-12-02): no connects here. Each account connects at its own round turn
+        // (prepareJoinTurn), which reads its channels and builds its list then.
         let added = 0;
-        let leaveAdded = 0;
         let capped = 0;
-        let connects = 0;
+        const connects = 0;
+        const leaveAdded = 0;
         const addedMobiles: string[] = [];
         for (const doc of eligible) {
             if (this.isPrimaryClientMobile(doc.mobile, primaryClientMobiles)) {
@@ -1714,51 +1822,10 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
                 continue;
             }
             if (this.isMobileDailyCapped(doc.mobile)) { capped++; continue; }
-            if (connects >= freeSlots || this.joinChannelMap.size >= this.config.maxMapSize) break;
-            connects++;
-            // Hoisted so the catch can hand the live client to buildPermanentAccountReason —
-            // freeze metadata (freeze_until_date / appeal_url) can only be read from Telegram
-            // while the connection is still open.
-            let client: TelegramManager | null = null;
-            try {
-                client = await connectionManager.getClient(doc.mobile, { autoDisconnect: false, handler: false });
-                const channels = await channelInfo(client.client, true);
-                await this.update(doc.mobile, { channels: channels.ids.length });
-                this.joinCandidateChannels.set(doc.mobile, channels.ids.length);
-                if (this.isTerminalOperationalAfterRefresh(doc, channels.ids.length)) {
-                    if (this.isChannelSupplyDoc(doc) && await this.queueChannelSupply(doc.mobile, channels)) {
-                        added++;
-                        addedMobiles.push(doc.mobile);
-                    }
-                    continue;
-                }
-                if (this.isGrowingAtTarget(doc, channels.ids.length)) continue;
-
-                if (channels.canSendFalseCount < 10) {
-                    const remaining = this.config.maxChannelJoinsPerDay - this.getDailyJoinCount(doc.mobile);
-                    const channelsToJoin = await this.fetchJoinCandidates(doc.mobile, channels.ids.length, remaining, this.getJoinedChannelIdsFromInfo(channels));
-                    if (channelsToJoin.length === 0) continue;
-
-                    if (this.safeSetJoinChannelMap(doc.mobile, channelsToJoin)) {
-                        added++;
-                        addedMobiles.push(doc.mobile);
-                    }
-                } else if (!this.leaveChannelMap.has(doc.mobile)) {
-                    if (this.queueLeaveChannelsIfAllowed(doc, channels.canSendFalseChats)) {
-                        leaveAdded++;
-                    }
-                }
-            } catch (error) {
-                const errorDetails = parseError(error, `RefillJoinQueueErr: ${doc.mobile}`);
-                if (isPermanentError(errorDetails)) {
-                    // Pass the live client: without it buildPermanentAccountReason short-circuits and
-                    // the freeze window is lost. Measured 2026-09-05: 0 of 433 frozen accounts had
-                    // freeze_until captured because this path omitted the client.
-                    const reason = await this.buildPermanentAccountReason(errorDetails.message, client);
-                    await this.deactivateClient(doc.mobile, reason, { permanent: true });
-                }
-            } finally {
-                await this.safeUnregisterClient(doc.mobile);
+            if (this.joinChannelMap.size >= this.config.maxMapSize) break;
+            if (this.queueForTurn(doc)) {
+                added++;
+                addedMobiles.push(doc.mobile);
             }
         }
 
@@ -1766,10 +1833,6 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
             `join-sweep kind=select source=refill pool=${this.clientType} free=${Math.max(0, freeSlots)} candidates=${eligible.length} connects=${connects} picked=${added} ` +
             `byPhase=${this.formatJoinByPhase(addedMobiles)} capped=${capped} leave=${leaveAdded} pendingSkipped=${this.joinPendingSkipped}`,
         );
-        this.logSupplySummary('refill');
-        if (leaveAdded > 0 && !this.leaveChannelIntervalId) {
-            this.createTimeout(() => this.leaveChannelQueue(), this.drawPacing(ONBOARDING_PACING.joinSweep.refillLeaveQueueStart));
-        }
 
         return added;
     }
@@ -1885,76 +1948,23 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
             });
         }
 
-        // Recovery tier first (share-limited), then warming accounts fairest first. Connects are
-        // bounded by the slots the preserved queue leaves free (same rule as refillJoinQueue).
+        // Recovery tier first (share-limited), then warming accounts fairest first, up to the slots the
+        // preserved queue leaves free (same rule as refillJoinQueue).
         const freeSlots = this.config.maxMapSize - this.joinChannelMap.size;
         this.joinPendingSkipped = 0;
         const clients = freeSlots > 0 ? await this.findPrioritizedJoinCandidates(query, freeSlots) : [];
 
+        // DB only (owner 2026-12-02): no connects here; see refillJoinQueue.
         const joinSet = new Set<string>();
         const leaveSet = new Set<string>();
         let capped = 0;
-        let connects = 0;
+        const connects = 0;
 
-        for (let i = 0; i < clients.length; i++) {
-            const document = clients[i];
+        for (const document of clients) {
             const mobile = document.mobile;
-            // Same guard as refillJoinQueue: a capped mobile can't join today, so don't connect it.
             if (this.isMobileDailyCapped(mobile)) { capped++; continue; }
-            if (connects >= freeSlots || this.joinChannelMap.size >= this.config.maxMapSize) break;
-            connects++;
-            // Hoisted so the catch can hand the live client to buildPermanentAccountReason.
-            let client: TelegramManager | null = null;
-
-            try {
-                client = await connectionManager.getClient(mobile, { autoDisconnect: false, handler: false });
-                await this.pace(pacing.afterConnect);
-                const channels = await channelInfo(client.client, true);
-                await this.pace(pacing.afterChannelInfo);
-                await this.update(mobile, { channels: channels.ids.length });
-                this.joinCandidateChannels.set(mobile, channels.ids.length);
-                if (this.isTerminalOperationalAfterRefresh(document, channels.ids.length)) {
-                    if (this.isChannelSupplyDoc(document) && !this.joinChannelMap.has(mobile) && await this.queueChannelSupply(mobile, channels)) {
-                        joinSet.add(mobile);
-                    }
-                    continue;
-                }
-                if (this.isGrowingAtTarget(document, channels.ids.length)) continue;
-
-                if (channels.canSendFalseCount < 10) {
-                    const excludedIds = this.getJoinedChannelIdsFromInfo(channels);
-                    await this.pace(pacing.beforeFetchCandidates);
-                    // activeChannels below 220, channels above; skips pending join requests, approval-only last.
-                    const remaining = this.config.maxChannelJoinsPerDay - this.getDailyJoinCount(mobile);
-                    const result = await this.fetchJoinCandidates(mobile, channels.ids.length, remaining, excludedIds);
-
-                    if (!this.joinChannelMap.has(mobile)) {
-                        if (this.safeSetJoinChannelMap(mobile, result)) {
-                            joinSet.add(mobile);
-                        }
-                    }
-                    // No session creation during warmup — use existing old session
-                } else {
-                    if (!this.leaveChannelMap.has(mobile)) {
-                        if (this.queueLeaveChannelsIfAllowed(document, channels.canSendFalseChats)) {
-                            leaveSet.add(mobile);
-                        }
-                    }
-                }
-            } catch (error) {
-                const errorDetails = cfg.errorContext
-                    ? parseError(error, `${cfg.errorContext}: ${mobile}`)
-                    : parseError(error);
-                if (isPermanentError(errorDetails)) {
-                    await this.pace(pacing.beforePermanentHandling);
-                    // Pass the live client so the freeze window is captured — see refillJoinQueue.
-                    const reason = await this.buildPermanentAccountReason(errorDetails.message, client);
-                    await this.deactivateClient(mobile, reason, { permanent: true });
-                }
-            } finally {
-                await this.safeUnregisterClient(mobile);
-                await this.pace(pacing.betweenAccounts);
-            }
+            if (this.joinChannelMap.size >= this.config.maxMapSize) break;
+            if (this.queueForTurn(document)) joinSet.add(mobile);
         }
 
         await this.pace(pacing.settle);
@@ -1963,7 +1973,6 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
             `join-sweep kind=select source=sweep pool=${this.clientType} free=${Math.max(0, freeSlots)} candidates=${clients.length} connects=${connects} picked=${joinSet.size} ` +
             `byPhase=${this.formatJoinByPhase(joinSet)} capped=${capped} leave=${leaveSet.size} preserved=${preservedMobiles.size} pendingSkipped=${this.joinPendingSkipped}`,
         );
-        this.logSupplySummary('sweep');
 
         if (joinSet.size > 0) {
             this.createTimeout(() => this.joinChannelQueue(), this.drawPacing(pacing.joinQueueStart));
@@ -2440,8 +2449,6 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
 
     /** Per-run health-check connects (owner 2026-10-27; was 25). */
     protected readonly PERIODIC_HEALTH_CHECK_LIMIT = HEALTH_CHECK_CONNECTIONS_PER_RUN;
-    /** Extra candidates fetched so mobiles that become busy mid-round can be skipped without shrinking the round. */
-    protected readonly PERIODIC_HEALTH_CHECK_SPARE = 10;
     /** A failed health check is not retried for this long (both runs, every tier). */
     protected readonly HEALTH_CHECK_RETRY_AFTER_MS = 24 * 60 * 60 * 1000;
 
@@ -2454,52 +2461,85 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
         return busy;
     }
 
-    /**
-     * Periodic health-check candidates. Only ready/session_rotated accounts that are not live
-     * (inUse) and not busy. Never-checked accounts (lastChecked null/missing; `$lt` never matches
-     * those) go first, ordered by last attempt (nulls first) then channels, excluding accounts
-     * attempted in the last 24 h; then accounts last checked more than 5 days ago, also excluding
-     * those attempted in the last 24 h, least recently attempted first (an attempt older than
-     * lastChecked only exists with it; no attempt stamp = checked before stamps existed = oldest),
-     * then oldest-checked (owner 2026-10-27: a capped run defers the newest, so nothing starves;
-     * post-review P1-2: a check that keeps failing no longer holds the head of the queue).
-     */
-    protected async selectHealthCheckCandidates(excludedMobiles: Iterable<string>, fetchLimit: number): Promise<TDoc[]> {
-        const excluded = Array.from(new Set(excludedMobiles));
-        const base: MongoQuery = {
-            status: 'active',
-            warmupPhase: { $in: [WarmupPhase.READY, WarmupPhase.SESSION_ROTATED] },
-            inUse: { $ne: true },
-            ...(excluded.length > 0 ? { mobile: { $nin: excluded } } : {}),
-        };
-        const now = Date.now();
-        const notAttemptedRecently: MongoQuery = {
-            $or: [{ lastHealthCheckAttemptAt: null }, { lastHealthCheckAttemptAt: { $lt: new Date(now - this.HEALTH_CHECK_RETRY_AFTER_MS) } }],
-        };
-        const neverChecked = await this.model
-            .find({
-                ...base,
-                $and: [
-                    { $or: [{ lastChecked: null }, { lastChecked: { $exists: false } }] },
-                    notAttemptedRecently,
-                ],
-            })
-            .sort({ lastHealthCheckAttemptAt: 1, channels: 1 })
-            .limit(fetchLimit);
-        const stale = neverChecked.length < fetchLimit
-            ? await this.model
-                .find({ ...base, $and: [{ lastChecked: { $lt: new Date(now - 5 * this.ONE_DAY_MS) } }, notAttemptedRecently] })
-                .sort({ lastHealthCheckAttemptAt: 1, lastChecked: 1, channels: 1 })
-                .limit(fetchLimit - neverChecked.length)
-            : [];
-        return [...neverChecked, ...stale];
+    /** Mobiles a reconnect check must not touch now: leave queue (runs off the lane) and in-flight client setups. */
+    protected getReconnectBusyMobiles(): Set<string> {
+        const busy = new Set<string>(this.leaveChannelMap.keys());
+        if (this.telegramService.hasActiveClientSetup()) {
+            for (const mobile of this.telegramService.getActiveClientSetupMobiles()) busy.add(mobile);
+        }
+        return busy;
     }
 
     /**
-     * Opens at most PERIODIC_HEALTH_CHECK_LIMIT health-check connections; busy mobiles and checks that
-     * were not due (no connection) do not count.
+     * Weekly reconnect candidates (owner 2026-12-02). Population: every active entry that is not
+     * inUse (a live main) and not excluded (buffer passes the live client mobiles). Due: last connect
+     * (latest of lastConnectedAt / lastChecked / organicActivityAt) at least RECONNECT_DUE_MS ago or
+     * never, and no check attempt in the last 24 h (a failing or busy key does not hold the head).
+     * Oldest last connect first. Inactive entries are not connected (same as the health check before).
      */
-    protected async runPeriodicHealthChecks(extraExcludedMobiles: Iterable<string> = []): Promise<number> {
+    protected async selectReconnectCandidates(excludedMobiles: Iterable<string>): Promise<{ population: number; due: TDoc[] }> {
+        const excluded = Array.from(new Set(excludedMobiles));
+        const base = this.reconnectPopulationFilter(excluded);
+        const population = await this.model.countDocuments(base);
+        const docs = await this.model.find(
+            { ...base, ...this.reconnectDueFilter(Date.now()) },
+            { mobile: 1, lastConnectedAt: 1, lastChecked: 1, organicActivityAt: 1 },
+        );
+        const ts = (value: unknown) => ClientHelperUtils.getTimestamp(value as Date) || 0;
+        const lastConnect = (doc: TDoc) => Math.max(ts(doc.lastConnectedAt), ts(doc.lastChecked), ts(doc.organicActivityAt));
+        return { population, due: [...docs].sort((x, y) => lastConnect(x) - lastConnect(y)) };
+    }
+
+    private reconnectPopulationFilter(excluded: string[]): MongoQuery {
+        return {
+            status: 'active',
+            inUse: { $ne: true },
+            ...(excluded.length > 0 ? { mobile: { $nin: excluded } } : {}),
+        };
+    }
+
+    private reconnectDueFilter(now: number): MongoQuery {
+        const cut = new Date(now - RECONNECT_DUE_MS);
+        const olderThanCut = (field: string): MongoQuery => ({ $or: [{ [field]: null }, { [field]: { $lt: cut } }] });
+        return {
+            $and: [
+                olderThanCut('lastConnectedAt'),
+                olderThanCut('lastChecked'),
+                olderThanCut('organicActivityAt'),
+                { $or: [{ lastHealthCheckAttemptAt: null }, { lastHealthCheckAttemptAt: { $lt: new Date(now - this.HEALTH_CHECK_RETRY_AFTER_MS) } }] },
+            ],
+        };
+    }
+
+    /**
+     * Recheck one candidate after the lane is taken (codex review 2026-12-02): a join turn or another
+     * run may have connected, retired or attempted it while this run waited.
+     */
+    protected async isReconnectStillDue(mobile: string, excludedMobiles: Iterable<string>): Promise<boolean> {
+        const excluded = Array.from(new Set(excludedMobiles));
+        if (excluded.includes(mobile)) return false;
+        const count = await this.model.countDocuments({ ...this.reconnectPopulationFilter([]), ...this.reconnectDueFilter(Date.now()), mobile });
+        return count > 0;
+    }
+
+    /** Connects for this run (reconnectQuota); a method so a test can pin it. */
+    protected reconnectQuotaFor(population: number, due: number): number {
+        return reconnectQuota(population, due, this.PERIODIC_HEALTH_CHECK_LIMIT);
+    }
+
+    /** Hourly weekly-reconnect run (scheduled per pool on the process that runs its joins). */
+    async runReconnectChecks(): Promise<{ population: number; due: number; quota: number; connected: number; skipped: number }> {
+        const mains = this.poolProfile.excludePrimaryMobiles ? await this.getPrimaryClientMobiles() : new Set<string>();
+        return this.runPeriodicHealthChecks(mains);
+    }
+
+    /**
+     * The one periodic health check = the weekly reconnect (owner 2026-12-02). Connects due entries
+     * oldest first, up to the run quota, each through runHealthCheck (in-use key and CMS lease guards,
+     * lastChecked / lastConnectedAt stamps, backup repair). Each check takes the process lane, so it
+     * waits for a join turn in progress and the round waits for it.
+     */
+    protected async runPeriodicHealthChecks(extraExcludedMobiles: Iterable<string> = []): Promise<{ population: number; due: number; quota: number; connected: number; skipped: number }> {
         // M5: at most BACKUP_LOGINS_PER_RUN new backup logins per run (each is a Telegram login on a pool account).
         this.healthCheckBackupBudget = { left: BACKUP_LOGINS_PER_RUN };
         try {
@@ -2516,29 +2556,40 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
     /** Codex b2-r5 P2: last mobile a capped repairInUseMainBackups run attempted; the next run starts after it. */
     protected mainBackupCursor: string | undefined;
 
-    private async runPeriodicHealthChecksInner(extraExcludedMobiles: Iterable<string>): Promise<number> {
-        const limit = this.PERIODIC_HEALTH_CHECK_LIMIT;
-        const clients = await this.selectHealthCheckCandidates(
-            [...extraExcludedMobiles, ...this.getHealthCheckBusyMobiles()],
-            limit + this.PERIODIC_HEALTH_CHECK_SPARE,
-        );
-        const now = Date.now();
-        let checked = 0;
-        for (const client of clients) {
-            if (checked >= limit) break;
-            // Joins/leaves/client setup can start during the sleeps between checks.
-            if (this.getHealthCheckBusyMobiles().has(client.mobile)) {
-                this.logger.debug(`Skipping ${this.clientType} health check for ${maskMobile(client.mobile)}: busy in join/leave queue or client setup`);
-                continue;
-            }
-            if (checked > 0) {
+    private async runPeriodicHealthChecksInner(extraExcludedMobiles: Iterable<string>): Promise<{ population: number; due: number; quota: number; connected: number; skipped: number }> {
+        const excluded = Array.from(extraExcludedMobiles);
+        const { population, due } = await this.selectReconnectCandidates(excluded);
+        const quota = this.reconnectQuotaFor(population, due.length);
+        let connected = 0;
+        let skipped = 0;
+        for (const doc of due) {
+            if (connected >= quota) break;
+            if (connected + skipped > 0) {
                 await sleep(ClientHelperUtils.gaussianRandom(16000, 2500, 12000, 20000));
             }
-            const lastChecked = client.lastChecked ? new Date(client.lastChecked).getTime() : 0;
-            const result = await this.performHealthCheck(client.mobile, lastChecked, now);
-            if (result?.performed !== false) checked++;
+            const releaseLane = await this.acquireLane();
+            try {
+                if (this.getReconnectBusyMobiles().has(doc.mobile)) { skipped++; continue; }
+                if (!(await this.isReconnectStillDue(doc.mobile, excluded))) { skipped++; continue; }
+                const result = await this.runHealthCheck(doc.mobile);
+                if (result.performed) connected++; else skipped++;
+            } finally {
+                releaseLane();
+            }
         }
-        return checked;
+        const oldest = due[0];
+        const oldestDays = oldest
+            ? ((Date.now() - Math.max(
+                ClientHelperUtils.getTimestamp(oldest.lastConnectedAt) || 0,
+                ClientHelperUtils.getTimestamp(oldest.lastChecked) || 0,
+                ClientHelperUtils.getTimestamp(oldest.organicActivityAt) || 0,
+            )) / this.ONE_DAY_MS)
+            : 0;
+        this.logger.log(
+            `reconnect-check kind=run pool=${this.clientType} population=${population} due=${due.length} quota=${quota} ` +
+            `connected=${connected} skipped=${skipped} oldestDays=${oldest && oldestDays < 10_000 ? oldestDays.toFixed(1) : (oldest ? 'never' : 'none')}`,
+        );
+        return { population, due: due.length, quota, connected, skipped };
     }
 
     protected async performHealthCheck(mobile: string, lastChecked: number, now: number): Promise<{ passed: boolean; performed: boolean }> {
@@ -2628,6 +2679,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
             await this.update(mobile, {
                 channels: channels.ids.length,
                 lastChecked: new Date(),
+                lastConnectedAt: new Date(),
                 organicActivityAt: new Date(),
             });
             this.logger.debug(`Health check passed for ${maskMobile(mobile)}`);
@@ -3712,9 +3764,15 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
             }
             processed.push(mobile);
             this.lastJoinServedAt.set(mobile, Date.now());
-            const isSupplyTurn = this.supplyMobiles.has(mobile);
+            const releaseLane = await this.acquireLane();
+            let isSupplyTurn = this.supplyMobiles.has(mobile);
 
             try {
+                // Queued without a list (select is DB only): connect and build it now.
+                if (this.joinChannelMap.get(mobile)?.length === 0) {
+                    await this.prepareJoinTurn(mobile);
+                    isSupplyTurn = this.supplyMobiles.has(mobile);
+                }
                 const channels = this.joinChannelMap.get(mobile);
                 if (!channels || channels.length === 0) {
                     this.removeFromJoinMap(mobile);
@@ -3904,6 +3962,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
                 }
             } finally {
                 await this.safeUnregisterClient(mobile);
+                releaseLane();
                 if (isSupplyTurn) {
                     const left = this.joinChannelMap.get(mobile)?.length ?? 0;
                     this.logger.log(formatSupplyLine('joined', { pool: this.clientType, mobile, joined: joinCount, left }));
@@ -3921,6 +3980,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
             `byPhase=${this.formatJoinByPhase(processed)} joined=${round.joined} requested=${round.requested} failed=${round.failed} ` +
             `capped=${round.capped} budgetStop=${round.budgetStop} elapsedMin=${Math.round((Date.now() - roundStart) / 60000)} left=${this.joinChannelMap.size}`,
         );
+        this.logSupplySummary('round');
     }
 
     // ---- Leave Channel Queue ----

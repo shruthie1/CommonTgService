@@ -107,6 +107,14 @@ describe('PromoteClientService leave + join-cap guards', () => {
 
     const leaveMap = () => (service as any).leaveChannelMap as Map<string, string[]>;
 
+    /** Run each queued account's turn start (select is DB only; the round connects at the turn). */
+    async function prepareTurns() {
+        const map: Map<string, any[]> = (service as any).joinChannelMap;
+        for (const mobile of [...map.keys()]) {
+            if (map.get(mobile)?.length === 0) await (service as any).prepareJoinTurn(mobile);
+        }
+    }
+
     describe('leave guard', () => {
         it('prep sweep: ENROLLED account with 438 can\'t-send chats is not queued to leave', async () => {
             await seed('15551700001', WarmupPhase.ENROLLED);
@@ -133,6 +141,7 @@ describe('PromoteClientService leave + join-cap guards', () => {
             await seed('15551700004', WarmupPhase.GROWING);
             const { leaveChannels } = stubTelegram(438);
             await service.joinchannelForPromoteClients(true);
+            await prepareTurns();
             expect(leaveMap().has('15551700004')).toBe(true);
 
             for (let round = 0; round < 10; round++) {
@@ -148,6 +157,7 @@ describe('PromoteClientService leave + join-cap guards', () => {
             await seed('15551700005', WarmupPhase.GROWING);
             const { leaveChannels } = stubTelegram(438);
             await service.refillJoinQueue();
+            await prepareTurns();
             expect(leaveMap().has('15551700005')).toBe(true);
             for (let round = 0; round < 10; round++) {
                 await (service as any).processLeaveChannelSequentially();
@@ -173,6 +183,7 @@ describe('PromoteClientService leave + join-cap guards', () => {
             (service as any).resetDailyJoinCountersIfNeeded();
             (service as any).dailyJoinCounts.set('15551700007', 20);
             await service.joinchannelForPromoteClients(true);
+            await prepareTurns();
             expect(fetchJoinCandidates).toHaveBeenCalledWith('15551700007', 1, 5, expect.anything());
         });
     });

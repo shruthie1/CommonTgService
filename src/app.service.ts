@@ -216,6 +216,10 @@ export class AppService implements OnModuleInit, OnModuleDestroy {
     await this.bufferClientService.joinchannelForBufferClients();
   }
 
+  async runBufferReconnectChecks(): Promise<void> {
+    await this.bufferClientService.runReconnectChecks();
+  }
+
   async updateBufferClientInfo(): Promise<void> {
     try {
       await sendBotNotice('pppl', { title: 'Updating buffers' });

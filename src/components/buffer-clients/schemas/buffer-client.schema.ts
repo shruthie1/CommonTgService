@@ -64,6 +64,10 @@ export class BufferClient {
   @Prop({ required: false, type: Date })
   lastHealthCheckAttemptAt?: Date;
 
+  @ApiPropertyOptional({ description: 'Last successful connect by a join turn or a health/reconnect check (weekly reconnect order).'})
+  @Prop({ required: false, type: Date })
+  lastConnectedAt?: Date;
+
   @ApiProperty({ description: 'Operational status for the record.', enum: ['active', 'inactive']})
   @Prop({
     required: true,

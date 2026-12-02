@@ -319,6 +319,14 @@ describe('warm-up + join throughput (2026-11-21)', () => {
         activeChannelsService.getActiveChannels.mockResolvedValue([{ channelId: 'n1', username: 'n1', canSendMsgs: true }]);
     }
 
+    /** Run each queued account's turn start (select is DB only; the round connects at the turn). */
+    async function prepareTurns() {
+        const map: Map<string, any[]> = (service as any).joinChannelMap;
+        for (const mobile of [...map.keys()]) {
+            if (map.get(mobile)?.length === 0) await (service as any).prepareJoinTurn(mobile);
+        }
+    }
+
     describe('join sweep', () => {
         it('picks only growing and later-phase accounts below the floor; never enrolled/settling/identity', async () => {
             await seed('15578000001', { warmupPhase: WarmupPhase.ENROLLED, channels: 0 });
@@ -335,11 +343,11 @@ describe('warm-up + join throughput (2026-11-21)', () => {
             // Recovery tier (ready below the floor) first, then warming accounts closest to the floor (fewest joins left).
             expect([...(service as any).joinChannelMap.keys()]).toEqual(['15578000007', '15578000005', '15578000004']);
             expect(line('join-sweep kind=select')).toEqual([
-                'join-sweep kind=select source=refill pool=buffer free=100 candidates=3 connects=3 picked=3 byPhase=growing:1,maturing:1,ready:1 capped=0 leave=0 pendingSkipped=0',
+                'join-sweep kind=select source=refill pool=buffer free=100 candidates=3 connects=0 picked=3 byPhase=growing:1,maturing:1,ready:1 capped=0 leave=0 pendingSkipped=0',
             ]);
         });
 
-        it('sweep select line counts channels skipped for a pending join request', async () => {
+        it('the turn skips channels with a pending join request (counted at the turn; select is DB only)', async () => {
             const JoinRequestModel = connection.model('JoinRequestThroughput', JoinRequestSchema, 'joinRequests_throughput');
             await JoinRequestModel.create({ mobile: '15579000001', channelId: 'pending1', pool: 'buffer', requestedAt: new Date() });
             await JoinRequestModel.create({ mobile: '15579000001', channelId: 'pending2', pool: 'buffer', requestedAt: new Date() });
@@ -348,12 +356,14 @@ describe('warm-up + join throughput (2026-11-21)', () => {
             stubTelegram();
 
             await service.joinchannelForBufferClients(true);
+            await prepareTurns();
 
             const notIds = activeChannelsService.getActiveChannels.mock.calls[0][2] as string[];
             expect(notIds).toEqual(expect.arrayContaining(['pending1', 'pending2']));
             expect(line('join-sweep kind=select')).toEqual([
-                'join-sweep kind=select source=sweep pool=buffer free=100 candidates=1 connects=1 picked=1 byPhase=growing:1 capped=0 leave=0 preserved=0 pendingSkipped=2',
+                'join-sweep kind=select source=sweep pool=buffer free=100 candidates=1 connects=0 picked=1 byPhase=growing:1 capped=0 leave=0 preserved=0 pendingSkipped=0',
             ]);
+            expect((service as any).joinPendingSkipped).toBe(2);
             await JoinRequestModel.deleteMany({});
         });
 
@@ -506,7 +516,7 @@ describe('warm-up + join throughput (2026-11-21)', () => {
             expect(schedule).toHaveBeenCalledTimes(1);
         });
 
-        it('refill connects at most the free slots and stops when the map is full', async () => {
+        it('refill queues at most the free slots without connecting and stops when the map is full', async () => {
             const map: Map<string, any[]> = (service as any).joinChannelMap;
             for (let i = 0; i < 98; i++) map.set(`1550000${String(i).padStart(4, '0')}`, [{ channelId: `q${i}`, username: `q${i}`, canSendMsgs: true }]);
             for (let i = 0; i < 5; i++) await seed(`1557950000${i}`, { warmupPhase: WarmupPhase.GROWING, channels: i });
@@ -516,9 +526,10 @@ describe('warm-up + join throughput (2026-11-21)', () => {
 
             expect(added).toBe(2);
             // Closest to the floor first: 4 and 3 channels.
-            expect((connectionManager.getClient as jest.Mock).mock.calls.map(([m]) => m)).toEqual(['15579500004', '15579500003']);
+            expect([...map.keys()].slice(98)).toEqual(['15579500004', '15579500003']);
+            expect(connectionManager.getClient).not.toHaveBeenCalled();
             expect(map.size).toBe(100);
-            expect(line('join-sweep kind=select')[0]).toContain('free=2 candidates=5 connects=2 picked=2');
+            expect(line('join-sweep kind=select')[0]).toContain('free=2 candidates=5 connects=0 picked=2');
 
             // Full map: no candidates read, no connects.
             (connectionManager.getClient as jest.Mock).mockClear();
@@ -540,8 +551,7 @@ describe('warm-up + join throughput (2026-11-21)', () => {
             await service.refillJoinQueue();
 
             // 4 free -> 2 recovery (190, 150), then growing closest to the floor: 30, 0; ready 100 waits.
-            expect((connectionManager.getClient as jest.Mock).mock.calls.map(([m]) => m))
-                .toEqual(['15579600002', '15579600003', '15579600004', '15579600005']);
+            expect([...map.keys()].slice(96)).toEqual(['15579600002', '15579600003', '15579600004', '15579600005']);
         });
 
         it('stops a round at the time budget and logs the round', async () => {
@@ -609,10 +619,14 @@ describe('warm-up + join throughput (2026-11-21)', () => {
             stubTelegram((m) => Array.from({ length: live[m] }, (_, i) => `id${i}`));
 
             await service.refillJoinQueue();
+            // Stored 205 is never queued; stored 190 is queued but its turn reads 200 live and drops it.
+            expect([...(service as any).joinChannelMap.keys()]).toEqual(['15579420002', '15579420003']);
+            await prepareTurns();
             expect([...(service as any).joinChannelMap.keys()]).toEqual(['15579420003']);
 
             (service as any).joinChannelMap.clear();
             await service.joinchannelForBufferClients(false);
+            await prepareTurns();
             expect([...(service as any).joinChannelMap.keys()]).toEqual(['15579420003']);
         });
 

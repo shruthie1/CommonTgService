@@ -84,6 +84,10 @@ export class AccountMaintenanceService {
    * the two operations separate prevents a user-maintenance run from silently
    * creating a second promote join loop.
    */
+  async runPromoteReconnectChecks(): Promise<void> {
+    await this.promoteClientService.runReconnectChecks();
+  }
+
   async preparePromoteClientJoin(): Promise<string> {
     this.logger.log('Starting UMS-owned promote-client join preparation');
     return this.promoteClientService.joinchannelForPromoteClients();
