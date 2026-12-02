@@ -1,8 +1,8 @@
 /**
- * Dynamic buffer supply — integration (real MongoDB memory server + real BufferClientService).
+ * Buffer enrolment control — integration (real MongoDB memory server + real BufferClientService).
  *
- * 2026-10-24 incident: 6 clients sat at "healthyCount 20" with mostly harsh graduated accounts, so
- * enrolment never ran. Only Telegram-touching externals are stubbed (createBufferClientFromUser,
+ * Owner 2026-12-02: enrol only while fewer than 120 accounts warm fleet-wide; each client holds at
+ * most 25 active non-harsh docs. Only Telegram-touching externals are stubbed (createBufferClientFromUser,
  * the users candidate query, sleep, bot notices).
  */
 import { Connection, Model } from 'mongoose';
@@ -49,7 +49,6 @@ describe('buffer enrolment follows demand (integration)', () => {
 
     beforeEach(() => {
         resetCounter();
-        delete process.env.BUFFER_SUPPLY_MODE;
         usersService = {
             search: jest.fn(async () => []),
             update: jest.fn(async () => 1),
@@ -83,7 +82,6 @@ describe('buffer enrolment follows demand (integration)', () => {
     });
 
     afterEach(async () => {
-        delete process.env.BUFFER_SUPPLY_MODE;
         await BufferClientModel.deleteMany({});
         jest.restoreAllMocks();
     });
@@ -106,157 +104,86 @@ describe('buffer enrolment follows demand (integration)', () => {
 
     const enrolledFor = (clientId: string) => createSpy.mock.calls.filter((call) => call[1] === clientId).length;
 
-    it('a client whose 20 graduated accounts are all harsh now enrols; a client with ample free stock does not', async () => {
-        await seedGraduated('harsh-client', 20, { spamStatus: 'harsh', spamCheckedAt: new Date(), limitedUntil: null }, '1555100');
-        await seedGraduated('stocked-client', 15, { spamStatus: 'free', spamCheckedAt: new Date(Date.now() - DAY), limitedUntil: null }, '1555200');
-
-        await service.checkBufferClients();
-
-        // Harsh accounts do not count: need = target 10 - 0 counted, inside the per-run budget of 10.
-        expect(enrolledFor('harsh-client')).toBe(10);
-        // 15 fresh-free graduates >= target 10 (no recent swaps) -> nothing to enrol.
-        expect(enrolledFor('stocked-client')).toBe(0);
-    });
-
-    it('never-checked graduates do not hold the cap either', async () => {
-        await seedGraduated('harsh-client', 20, {}, '1555300');
-        await seedGraduated('stocked-client', 15, { spamStatus: 'free', spamCheckedAt: new Date(), limitedUntil: null }, '1555400');
-
-        await service.checkBufferClients();
-
-        expect(enrolledFor('harsh-client')).toBe(10);
-        expect(enrolledFor('stocked-client')).toBe(0);
-    });
-
-    it('limited accounts are held (cap) but are not supply; ones lifting after 30 days are not even held', async () => {
-        // Owner 2026-11-08 (item 10): supply = usable only. 6 lift in 5 days (held, not supply), 4 lift in 45 days and
-        // 10 harsh (neither): counted 0, held 6 -> need = min(cap 15 - held 6, target 10 - 0) = 9.
-        await seedGraduated('harsh-client', 6, { spamStatus: 'limited', limitedUntil: new Date(Date.now() + 5 * DAY), spamCheckedAt: new Date() }, '1555500');
-        await seedGraduated('harsh-client', 4, { spamStatus: 'limited', limitedUntil: new Date(Date.now() + 45 * DAY), spamCheckedAt: new Date() }, '1555510');
-        await seedGraduated('harsh-client', 10, { spamStatus: 'harsh', spamCheckedAt: new Date() }, '1555520');
-        await seedGraduated('stocked-client', 12, { spamStatus: 'free', spamCheckedAt: new Date(), limitedUntil: null }, '1555600');
-
-        await service.checkBufferClients();
-
-        expect(enrolledFor('harsh-client')).toBe(9);
-        expect(enrolledFor('stocked-client')).toBe(0);
-    });
-
-    it('stops at the warmup engine ceiling: no enrolment once 103 accounts started warmup in 7 days', async () => {
-        await seedGraduated('harsh-client', 20, { spamStatus: 'harsh', spamCheckedAt: new Date(), limitedUntil: null }, '1555700');
-        // 103 recently-enrolled accounts on an unrelated client (inactive so they do not count as supply).
-        // Ceiling = 85% of sensitive capacity 13 x 4 runs x 7 = 364, / 3 per account = 103 (review 2026-11-22; was 46).
-        await BufferClientModel.insertMany(Array.from({ length: 103 }, (_, i) => makeBufferClientData({
-            mobile: `1555800${String(i).padStart(4, '0')}`, clientId: 'other', status: 'inactive', enrolledAt: new Date(Date.now() - DAY),
-        } as any)));
-
-        await service.checkBufferClients();
-
-        expect(createSpy).not.toHaveBeenCalled();
-    });
-
-    it('sizes the weekly enrolment ceiling from demand with 15% sensitive headroom: 103/week >= 96 needed (was 46, red on old code)', async () => {
-        // ~10 mains/day consumed, ~27% retire before ready -> ceil(10 x 7 / 0.73) = 96 must start each week.
-        const { config } = service.getBufferSupplyConfig();
-        expect(config.fleetWeeklyCeiling).toBe(103);
-        // 103 accounts x 3 sensitive steps = 309 <= 85% of the 13 x 4 x 7 = 364 weekly sensitive slots.
-        const sensitiveCapacity = (service as any).MAX_SENSITIVE_ACTIONS_PER_CYCLE * 4 * 7;
-        expect(sensitiveCapacity).toBe(364);
-        expect(config.fleetWeeklyCeiling * 3).toBeLessThanOrEqual(sensitiveCapacity * 0.85);
-        expect(config.fleetWeeklyCeiling).toBeGreaterThanOrEqual(Math.ceil((10 * 7) / 0.73));
-    });
-
-    it('sizes the target to the client\'s own swaps: 14 swaps in 14 days -> target 32', async () => {
-        await seedGraduated('harsh-client', 20, { spamStatus: 'free', spamCheckedAt: new Date(), limitedUntil: null }, '1555900');
-        // 14 ex-mains swapped out in the last 14 days (lastUsed), now inactive.
-        await BufferClientModel.insertMany(Array.from({ length: 14 }, (_, i) => makeBufferClientData({
-            mobile: `1556000${String(i).padStart(4, '0')}`, clientId: 'harsh-client', status: 'inactive', enrolledAt: new Date(Date.now() - 90 * DAY),
-            lastUsed: new Date(Date.now() - (i + 1) * 0.9 * DAY),
-        } as any)));
-        await seedGraduated('stocked-client', 15, { spamStatus: 'free', spamCheckedAt: new Date(), limitedUntil: null }, '1556100');
-
-        const plan = await service.buildBufferSupplyPlan(await clientService.findAll());
-        const entry = plan.entries.find((e) => e.clientId === 'harsh-client')!;
-        expect(entry).toMatchObject({ consumed: 14, target: 32, cap: 37, counted: 20, need: 12, allocated: 10 });
-        expect(plan.entries.find((e) => e.clientId === 'stocked-client')).toMatchObject({ target: 10, need: 0, allocated: 0 });
-        expect(plan.fleet).toMatchObject({ budget: 10, weeklyCeiling: 103 });
-    });
-
-    it('reports excluded accounts by reason and lists never-checked mobiles for a SpamBot check', async () => {
-        await seedGraduated('harsh-client', 3, { spamStatus: 'harsh', spamCheckedAt: new Date() }, '1556200');
-        await seedGraduated('harsh-client', 2, {}, '1556300');
-        const plan = await service.buildBufferSupplyPlan([{ clientId: 'harsh-client' }]);
-        const entry = plan.entries[0];
-        expect(entry.excluded).toEqual({ harsh: 3, never_checked: 2 });
-        expect(entry.needsSpamCheck.sort()).toEqual(['15563000000', '15563000001']);
-        const table = service.buildSupplyPlanTable(plan)!;
-        expect(table.columns).toEqual(['Client', 'Usable', 'Limited/Warming', 'Harsh', 'Unchecked', 'Swaps', 'Target/Cap', 'Need', 'Enrol']);
-        expect(table.rows[0]).toEqual(['harsh-client', '0', '0l/0w', '3', '2', '0', '10/15', '10', '10']);
-    });
-
-    /** Still warming (not graduated), so classifyBufferForCap returns kind 'pipeline'. */
+    /** Warming accounts (settling) of a client outside the run's client list: they count toward the fleet gate. */
     async function seedWarming(clientId: string, count: number, prefix: string) {
-        await BufferClientModel.insertMany(Array.from({ length: count }, (_, i) => makeBufferClientData({
-            mobile: `${prefix}${String(i).padStart(4, '0')}`, clientId, status: 'active', warmupPhase: 'settling',
-            channels: 40, inUse: false, failedUpdateAttempts: 0, enrolledAt: new Date(Date.now() - 20 * DAY),
-        } as any)));
+        const docs = Array.from({ length: count }, (_, i) => makeBufferClientData({
+            mobile: `${prefix}${String(i).padStart(4, '0')}`,
+            clientId,
+            status: 'active',
+            warmupPhase: 'settling',
+            channels: 0,
+        } as any));
+        await BufferClientModel.insertMany(docs);
     }
 
-    // Owner 2026-11-08 (item 10): live diagnoseEnrollment showed 16 of 20 clients with 0 usable accounts reporting
-    // "no deficit" because warming accounts counted as supply (e.g. 0 usable / 10 warming = counted 10 = target).
-    it('warming accounts are not supply: 0 usable + 10 warming still has a deficit, bounded by the held cap', async () => {
-        await seedWarming('harsh-client', 10, '1557100');
-        await seedWarming('stocked-client', 15, '1557200');
+    const clients = [{ clientId: 'harsh-client' }, { clientId: 'stocked-client' }];
 
-        const plan = await service.buildBufferSupplyPlan(await clientService.findAll());
-        const warming = plan.entries.find((e) => e.clientId === 'harsh-client')!;
-        // need = min(cap 15 - held 10, max(target 10 - usable 0, windowNeed)) = 5
-        expect(warming).toMatchObject({ counted: 0, held: 10, target: 10, cap: 15, need: 5 });
-        expect(warming.countedByKind).toEqual({ usable: 0, limited_soon: 0, pipeline: 10 });
-        expect(plan.heldPerClient.get('harsh-client')).toBe(10);
-        // 15 warming = held at the cap: no pile-up of warming accounts.
-        expect(plan.entries.find((e) => e.clientId === 'stocked-client')).toMatchObject({ counted: 0, held: 15, need: 0 });
-        expect(service.buildSupplyPlanTable(plan)!.rows.find((r) => r[0] === 'harsh-client')!.slice(1, 3)).toEqual(['0', '0l/10w']);
+    it('harsh docs do not hold the cap; every other active doc does (free, limited, never checked, the main)', async () => {
+        await seedGraduated('harsh-client', 20, { spamStatus: 'harsh', spamCheckedAt: new Date() }, '1555100');
+        await seedGraduated('harsh-client', 3, { spamStatus: 'free', spamCheckedAt: new Date() }, '1555110');
+        await seedGraduated('stocked-client', 10, { spamStatus: 'limited', limitedUntil: new Date(Date.now() + 90 * DAY), spamCheckedAt: new Date() }, '1555200');
+        await seedGraduated('stocked-client', 10, {}, '1555210');
+        await seedGraduated('stocked-client', 4, { spamStatus: 'free', spamCheckedAt: new Date(Date.now() - 60 * DAY) }, '1555220');
+        await seedGraduated('stocked-client', 1, { inUse: true, spamStatus: 'free', spamCheckedAt: new Date() }, '1555230');
+
+        const plan = await service.buildBufferSupplyPlan(clients);
+
+        const by = Object.fromEntries(plan.entries.map((e) => [e.clientId, e]));
+        expect(by['harsh-client']).toMatchObject({ held: 3, harsh: 20, cap: 25, need: 22 });
+        expect(by['stocked-client']).toMatchObject({ held: 25, harsh: 0, cap: 25, need: 0, allocated: 0 });
+    });
+
+    it('inactive docs do not hold the cap', async () => {
+        await seedGraduated('harsh-client', 25, { status: 'inactive', spamStatus: 'free', spamCheckedAt: new Date() }, '1555300');
+
+        const plan = await service.buildBufferSupplyPlan(clients);
+
+        expect(plan.entries.find((e) => e.clientId === 'harsh-client')).toMatchObject({ held: 0, need: 25 });
+    });
+
+    it('gate closed at 120 warming fleet-wide: no client gets a slot', async () => {
+        await seedWarming('other-client', 120, '1555400');
+
+        const plan = await service.buildBufferSupplyPlan(clients);
+
+        expect(plan.fleet).toEqual({ warming: 120, gate: 120, budget: 0 });
+        expect(plan.entries.every((e) => e.allocated === 0)).toBe(true);
+        expect(plan.entries.every((e) => e.need === 25)).toBe(true);
+    });
+
+    it('gate open below 120: only the room left is shared by need', async () => {
+        await seedWarming('other-client', 115, '1555500');
+        await seedGraduated('stocked-client', 24, { spamStatus: 'free', spamCheckedAt: new Date() }, '1555510');
+
+        const plan = await service.buildBufferSupplyPlan(clients);
+
+        expect(plan.fleet).toEqual({ warming: 115, gate: 120, budget: 5 });
+        const by = Object.fromEntries(plan.entries.map((e) => [e.clientId, e]));
+        // harsh-client needs 25, stocked-client 1: the 5 slots follow need share.
+        expect(by['harsh-client'].allocated + by['stocked-client'].allocated).toBe(5);
+        expect(by['harsh-client'].allocated).toBe(5);
+    });
+
+    it('scheduled run enrols up to the per-run maximum while the gate is open, and stops at the cap', async () => {
+        await seedGraduated('stocked-client', 25, { spamStatus: 'free', spamCheckedAt: new Date() }, '1555600');
 
         await service.checkBufferClients();
-        expect(enrolledFor('harsh-client')).toBe(5);
+
+        expect(enrolledFor('harsh-client')).toBe(10);
         expect(enrolledFor('stocked-client')).toBe(0);
     });
 
-    it('diagnoseEnrollment reports usable as healthyCount and remaining capacity against held', async () => {
-        await seedWarming('harsh-client', 10, '1557300');
-        usersService.countDocuments = jest.fn(async () => 0);
+    it('diagnoseEnrollmentDecision reports the gate and each client held/cap', async () => {
+        await seedWarming('other-client', 130, '1555700');
+        usersService.countDocuments = jest.fn(async () => 30);
 
-        const diag: any = await service.diagnoseEnrollmentDecision();
-        const decision = (diag.perClientDecisions ?? diag.clients ?? diag.decisions)
-            .find((d: any) => d.clientId === 'harsh-client');
-        expect(decision).toMatchObject({ healthyCount: 0, heldCount: 10, healthyCap: 15, remainingCapacity: 5, totalNeeded: 5 });
-    });
+        const report = await service.diagnoseEnrollmentDecision();
 
-    it('BUFFER_SUPPLY_MODE=legacy restores the old counting (harsh client stays blocked at 20/20)', async () => {
-        process.env.BUFFER_SUPPLY_MODE = 'legacy';
-        await seedGraduated('harsh-client', 20, { spamStatus: 'harsh', spamCheckedAt: new Date(), limitedUntil: null }, '1556400');
-
-        await service.checkBufferClients();
-
-        expect(enrolledFor('harsh-client')).toBe(0);
-        const plan = await service.buildBufferSupplyPlan([{ clientId: 'harsh-client' }]);
-        expect(plan).toMatchObject({ mode: 'legacy', invalidConfig: [] });
-        expect(plan.entries[0]).toMatchObject({ counted: 20, cap: 20, allocated: 0 });
-    });
-
-    it('garbage config fails closed to the legacy behaviour', async () => {
-        process.env.BUFFER_SUPPLY_MODE = 'dynamic';
-        process.env.BUFFER_SUPPLY_MIN_TARGET = 'lots';
-        try {
-            await seedGraduated('harsh-client', 20, { spamStatus: 'harsh', spamCheckedAt: new Date(), limitedUntil: null }, '1556500');
-            await service.checkBufferClients();
-            expect(enrolledFor('harsh-client')).toBe(0);
-            const plan = await service.buildBufferSupplyPlan([{ clientId: 'harsh-client' }]);
-            expect(plan).toMatchObject({ mode: 'legacy', invalidConfig: ['BUFFER_SUPPLY_MIN_TARGET'] });
-            expect(service.buildSupplyPlanTable(plan)!.title).toContain('bad config: BUFFER_SUPPLY_MIN_TARGET');
-        } finally {
-            delete process.env.BUFFER_SUPPLY_MIN_TARGET;
-        }
+        expect(report.fleetBudget).toEqual({ warming: 130, gate: 120, budget: 0 });
+        const decisions = report.perClientDecisions as Array<Record<string, unknown>>;
+        expect(decisions.find((d) => d.clientId === 'harsh-client')).toMatchObject({
+            heldCount: 0, healthyCap: 25, remainingCapacity: 25, wouldEnroll: 0,
+            blockedReason: 'enrolment gate closed (130 warming, gate 120)',
+        });
     });
 });

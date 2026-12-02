@@ -63,7 +63,7 @@ export const CURRENT = {
         clientProcessingDelay: 10000,       // D16 (owner-gated pacing)
         leaveChannelInterval: 120000,       // D16 (owner-gated pacing)
         maxNewClientsPerTrigger: 10,
-        legacyHealthyCap: 20,               // D13
+        legacyHealthyCap: 25,               // D13; owner 2026-12-02: 25 active non-harsh docs (was 20 healthy)
         autoEnrolDocExtras: [] as string[], // D18
         setAsChecksOtherPool: true,         // D6
         setAsSleepsAfterChannelInfo: true,  // D6/M1 note: buffer setAs sleeps 5-10s after channelInfo
@@ -978,9 +978,10 @@ describe('pool onboarding parity (buffer vs promote)', () => {
             expect(svc.isPrepareJoinChannelsProcessing).toBe(false);
         });
 
-        test('healthy-for-cap floor (D14)', () => {
+        // Promote only: buffer's cap counts every active non-harsh doc (owner 2026-12-02), no floor.
+        if (pool === 'promote') test('healthy-for-cap floor (D14)', () => {
             const svc = h.services[pool];
-            const fn = (svc[pool === 'buffer' ? 'isHealthyBufferClientForCap' : 'isHealthyPromoteClientForCap'] as Function).bind(svc);
+            const fn = (svc.isHealthyPromoteClientForCap as Function).bind(svc);
             const now = Date.now();
             expect(fn({ warmupPhase: WarmupPhase.SESSION_ROTATED, channels: want.operationalFloor }, now)).toBe(true);
             expect(fn({ warmupPhase: WarmupPhase.SESSION_ROTATED, channels: want.operationalFloor - 1 }, now)).toBe(false);

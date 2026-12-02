@@ -13,7 +13,7 @@ export class PaymentHealthController {
         summary: 'Payment health of one IST day (default yesterday): credited proofs vs payment_event rows (missing / extra / voided), ' +
             'possible double credits, holds and fake flags by reason, tg-aut processes not on the newest build. Read-only; never sends.',
     })
-    @ApiQuery({ name: 'day', required: false, description: 'IST day YYYY-MM-DD (paymentProofs keeps 60 days)' })
+    @ApiQuery({ name: 'day', required: false, description: 'IST day YYYY-MM-DD (paymentProofs keeps 7 days until the cleanup raises it to 60)' })
     report(@Query('day') day?: string) {
         return this.service.compute(day);
     }

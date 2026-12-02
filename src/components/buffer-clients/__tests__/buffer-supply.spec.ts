@@ -1,47 +1,43 @@
 /**
- * Dynamic buffer supply — pure rules (docs/design/2026-10-24-dynamic-buffer-supply.md).
- * Counting rules, target math + bounds, engine-ceiling budget + distribution, fail-closed config.
+ * Enrolment supply rules, pure functions.
+ *   - buffer (owner 2026-12-02): one fleet warming gate + one per-client doc cap.
+ *   - promote: the target / engine-ceiling planner (unchanged).
  */
 import {
     allocateByNeed,
-    BUFFER_SUPPLY_ENV,
+    BUFFER_CLIENT_DOC_CAP,
+    BUFFER_ENROL_WARMING_GATE,
     BUFFER_SUPPLY_HARD_CAP_MAX,
-    classifyBufferForCap,
+    bufferClientNeed,
+    bufferEnrolBudget,
     computeClientSupplyTarget,
     computeFleetEnrollmentBudget,
     defaultBufferSupplyConfig,
     engineWeeklyCeiling,
-    readBufferSupplyConfig,
 } from '../buffer-supply';
 
-const DAY = 24 * 60 * 60 * 1000;
-const NOW = Date.UTC(2026, 9, 24, 12, 0, 0);
-const OPTS = { operationalFloor: 200, maxFailedAttempts: 3, freeFreshMs: 14 * DAY, limitedWindowMs: 30 * DAY };
-const graduated = (extra: Record<string, unknown> = {}) => ({ warmupPhase: 'session_rotated', channels: 250, inUse: false, ...extra });
+describe('buffer enrolment gate + cap (owner 2026-12-02)', () => {
+    it('gate is 120 warming accounts fleet-wide, cap is 25 docs per client', () => {
+        expect(BUFFER_ENROL_WARMING_GATE).toBe(120);
+        expect(BUFFER_CLIENT_DOC_CAP).toBe(25);
+    });
 
-describe('classifyBufferForCap', () => {
-    it.each([
-        ['free, checked 1 day ago', graduated({ spamStatus: 'free', spamCheckedAt: new Date(NOW - DAY) }), { counted: true, kind: 'usable' }],
-        ['free, check older than the freshness window', graduated({ spamStatus: 'free', spamCheckedAt: new Date(NOW - 15 * DAY) }), { counted: false, reason: 'stale_free' }],
-        ['free without spamCheckedAt', graduated({ spamStatus: 'free' }), { counted: false, reason: 'stale_free' }],
-        ['limited, lifts in 5 days', graduated({ spamStatus: 'limited', limitedUntil: new Date(NOW + 5 * DAY), spamCheckedAt: new Date(NOW) }), { counted: true, kind: 'limited_soon' }],
-        ['limited, lift date already passed', graduated({ spamStatus: 'limited', limitedUntil: new Date(NOW - DAY) }), { counted: true, kind: 'limited_soon' }],
-        ['limited, lifts exactly at the window edge', graduated({ spamStatus: 'limited', limitedUntil: new Date(NOW + 30 * DAY) }), { counted: true, kind: 'limited_soon' }],
-        ['limited, lifts after the window', graduated({ spamStatus: 'limited', limitedUntil: new Date(NOW + 31 * DAY) }), { counted: false, reason: 'limited_outside_window' }],
-        ['limited without a lift date', graduated({ spamStatus: 'limited', limitedUntil: null }), { counted: false, reason: 'limited_no_date' }],
-        ['harsh, checked today', graduated({ spamStatus: 'harsh', spamCheckedAt: new Date(NOW) }), { counted: false, reason: 'harsh' }],
-        ['harsh, checked 90 days ago (still never counts)', graduated({ spamStatus: 'harsh', spamCheckedAt: new Date(NOW - 90 * DAY) }), { counted: false, reason: 'harsh' }],
-        ['graduated, never SpamBot-checked (null)', graduated({ spamStatus: null }), { counted: false, reason: 'never_checked' }],
-        ['graduated, never SpamBot-checked (field missing)', graduated(), { counted: false, reason: 'never_checked' }],
-        ['ready phase counts like session_rotated', { warmupPhase: 'ready', channels: 200, spamStatus: 'free', spamCheckedAt: new Date(NOW) }, { counted: true, kind: 'usable' }],
-        ['graduated below the channel floor', graduated({ channels: 199, spamStatus: 'free', spamCheckedAt: new Date(NOW) }), { counted: false, reason: 'below_channel_floor' }],
-        ['graduated but the live main (inUse)', graduated({ inUse: true, spamStatus: 'free', spamCheckedAt: new Date(NOW) }), { counted: false, reason: 'in_use' }],
-        ['warmup (growing), spam state ignored', { warmupPhase: 'growing', channels: 50, spamStatus: 'harsh' }, { counted: true, kind: 'pipeline' }],
-        ['warmup (enrolled)', { warmupPhase: 'enrolled', channels: 0 }, { counted: true, kind: 'pipeline' }],
-        ['warmup stalled at max failed attempts', { warmupPhase: 'settling', failedUpdateAttempts: 3 }, { counted: false, reason: 'failed_attempts' }],
-        ['no warmup phase', { channels: 300 }, { counted: false, reason: 'no_phase' }],
-    ])('%s', (_label, doc, expected) => {
-        expect(classifyBufferForCap(doc as any, NOW, OPTS)).toEqual(expected);
+    it('closed at or above the gate: no enrolment', () => {
+        expect(bufferEnrolBudget(120, 10)).toBe(0);
+        expect(bufferEnrolBudget(310, 10)).toBe(0);
+    });
+
+    it('open below the gate: the room left, at most the per-run maximum', () => {
+        expect(bufferEnrolBudget(119, 10)).toBe(1);
+        expect(bufferEnrolBudget(115, 10)).toBe(5);
+        expect(bufferEnrolBudget(0, 10)).toBe(10);
+    });
+
+    it('client need = 25 - its active non-harsh docs, never negative', () => {
+        expect(bufferClientNeed(0)).toBe(25);
+        expect(bufferClientNeed(21)).toBe(4);
+        expect(bufferClientNeed(25)).toBe(0);
+        expect(bufferClientNeed(39)).toBe(0);
     });
 });
 
@@ -121,43 +117,5 @@ describe('allocateByNeed', () => {
     it('allocates nothing with a zero budget or zero needs', () => {
         expect(allocateByNeed([{ clientId: 'a', need: 5, target: 10 }], 0).size).toBe(0);
         expect(allocateByNeed([{ clientId: 'a', need: 0, target: 10 }], 5).size).toBe(0);
-    });
-});
-
-describe('readBufferSupplyConfig', () => {
-    it('uses code defaults when nothing is set', () => {
-        expect(readBufferSupplyConfig({}, 46)).toEqual({ config: defaultBufferSupplyConfig(46), invalid: [] });
-        expect(defaultBufferSupplyConfig(46)).toMatchObject({ mode: 'dynamic', consumptionWindowDays: 14, leadTimeDays: 30, minTarget: 10, fleetWeeklyCeiling: 46 });
-    });
-
-    it('applies valid overrides', () => {
-        const r = readBufferSupplyConfig({ [BUFFER_SUPPLY_ENV.minTarget]: '12', [BUFFER_SUPPLY_ENV.fleetWeeklyCeiling]: ' 30 ' }, 46);
-        expect(r.invalid).toEqual([]);
-        expect(r.config).toMatchObject({ mode: 'dynamic', minTarget: 12, fleetWeeklyCeiling: 30 });
-    });
-
-    it('honours an explicit legacy mode (config rollback)', () => {
-        expect(readBufferSupplyConfig({ [BUFFER_SUPPLY_ENV.mode]: 'LEGACY' }, 46).config.mode).toBe('legacy');
-    });
-
-    it.each([
-        [BUFFER_SUPPLY_ENV.mode, 'turbo'],
-        [BUFFER_SUPPLY_ENV.minTarget, 'ten'],
-        [BUFFER_SUPPLY_ENV.minTarget, '-1'],
-        [BUFFER_SUPPLY_ENV.leadTimeDays, '2.5'],
-        [BUFFER_SUPPLY_ENV.hardCap, String(BUFFER_SUPPLY_HARD_CAP_MAX + 1)],
-        // The engine ceiling can only be lowered by config, never raised.
-        [BUFFER_SUPPLY_ENV.fleetWeeklyCeiling, '47'],
-        [BUFFER_SUPPLY_ENV.consumptionWindowDays, 'NaN'],
-    ])('fails closed to legacy on garbage %s=%s', (key, value) => {
-        const r = readBufferSupplyConfig({ [key]: value }, 46);
-        expect(r.config.mode).toBe('legacy');
-        expect(r.invalid).toEqual([key]);
-    });
-
-    it('fails closed when min target exceeds max target', () => {
-        const r = readBufferSupplyConfig({ [BUFFER_SUPPLY_ENV.minTarget]: '30', [BUFFER_SUPPLY_ENV.maxTarget]: '20' }, 46);
-        expect(r.config.mode).toBe('legacy');
-        expect(r.invalid).toHaveLength(1);
     });
 });

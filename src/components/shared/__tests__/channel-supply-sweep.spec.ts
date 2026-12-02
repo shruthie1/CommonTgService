@@ -330,7 +330,8 @@ describe('channel supply in the promote join sweep', () => {
         ];
         const { svc } = makePromote(docs);
         const ordered = (await svc.findPrioritizedJoinCandidates({}, 4)).map((d: any) => d.mobile);
-        expect(ordered).toEqual(['919000000060', '919000000061', '919000000050', '919000000051']);
+        // Warming closest to the floor first (60 channels before 50), then supply.
+        expect(ordered).toEqual(['919000000061', '919000000060', '919000000050', '919000000051']);
     });
 
     it('F6: one selection gives each rejoin channel to at most 2 senders', async () => {

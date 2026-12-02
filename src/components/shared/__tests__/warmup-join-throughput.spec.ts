@@ -332,8 +332,8 @@ describe('warm-up + join throughput (2026-11-21)', () => {
 
             await service.refillJoinQueue();
 
-            // Recovery tier (ready below the floor) first, then warming accounts by fewest channels.
-            expect([...(service as any).joinChannelMap.keys()]).toEqual(['15578000007', '15578000004', '15578000005']);
+            // Recovery tier (ready below the floor) first, then warming accounts closest to the floor (fewest joins left).
+            expect([...(service as any).joinChannelMap.keys()]).toEqual(['15578000007', '15578000005', '15578000004']);
             expect(line('join-sweep kind=select')).toEqual([
                 'join-sweep kind=select source=refill pool=buffer free=100 candidates=3 connects=3 picked=3 byPhase=growing:1,maturing:1,ready:1 capped=0 leave=0 pendingSkipped=0',
             ]);
@@ -515,7 +515,8 @@ describe('warm-up + join throughput (2026-11-21)', () => {
             const added = await service.refillJoinQueue();
 
             expect(added).toBe(2);
-            expect((connectionManager.getClient as jest.Mock).mock.calls.map(([m]) => m)).toEqual(['15579500000', '15579500001']);
+            // Closest to the floor first: 4 and 3 channels.
+            expect((connectionManager.getClient as jest.Mock).mock.calls.map(([m]) => m)).toEqual(['15579500004', '15579500003']);
             expect(map.size).toBe(100);
             expect(line('join-sweep kind=select')[0]).toContain('free=2 candidates=5 connects=2 picked=2');
 
@@ -538,12 +539,12 @@ describe('warm-up + join throughput (2026-11-21)', () => {
 
             await service.refillJoinQueue();
 
-            // 4 free -> 2 recovery (190, 150), then growing 0, 30; ready 100 waits.
+            // 4 free -> 2 recovery (190, 150), then growing closest to the floor: 30, 0; ready 100 waits.
             expect((connectionManager.getClient as jest.Mock).mock.calls.map(([m]) => m))
-                .toEqual(['15579600002', '15579600003', '15579600005', '15579600004']);
+                .toEqual(['15579600002', '15579600003', '15579600004', '15579600005']);
         });
 
-        it('stops a round at the time budget, rotates served mobiles to the back, and logs the round', async () => {
+        it('stops a round at the time budget and logs the round', async () => {
             const map: Map<string, any[]> = (service as any).joinChannelMap;
             for (const m of ['15579300001', '15579300002', '15579300003']) map.set(m, [{ channelId: `c-${m}`, username: `u${m}`, canSendMsgs: true }]);
             jest.spyOn(connectionManager, 'unregisterClient').mockResolvedValue();
@@ -554,29 +555,48 @@ describe('warm-up + join throughput (2026-11-21)', () => {
             await (service as any).processJoinChannelSequentially();
 
             expect(telegramService.tryJoiningChannel).toHaveBeenCalledTimes(1);
-            // ...0001 was served and its queue emptied (removed); 0002/0003 lead the next round.
+            // ...0001 was served and its queue emptied (removed); 0002/0003 stay queued.
             expect([...map.keys()]).toEqual(['15579300002', '15579300003']);
             expect(line('join-sweep kind=round')[0]).toMatch(/^join-sweep kind=round pool=buffer picked=3 processed=1 byPhase=unknown:1 joined=1 requested=0 failed=0 capped=0 budgetStop=true elapsedMin=151 left=2$/);
         });
 
-        it('rotation keeps a served mobile that still has channels queued, behind the unserved ones', async () => {
+        it('serves the account with the fewest joins left to the floor first, supply senders last', async () => {
+            await seed('15579400001', { warmupPhase: WarmupPhase.GROWING, channels: 10 });
+            await seed('15579400002', { warmupPhase: WarmupPhase.GROWING, channels: 180 });
+            await seed('15579400003', { warmupPhase: WarmupPhase.MATURING, channels: 120 });
+            await seed('15579400004', { warmupPhase: WarmupPhase.GROWING, channels: 199 });
+            const live: Record<string, number> = { '15579400001': 10, '15579400002': 180, '15579400003': 120, '15579400004': 199 };
+            stubTelegram((m) => Array.from({ length: live[m] }, (_, i) => `id${i}`));
+            await service.refillJoinQueue();
             const map: Map<string, any[]> = (service as any).joinChannelMap;
-            const ch = (m: string, n: number) => Array.from({ length: n }, (_, i) => ({ channelId: `c-${m}-${i}`, username: `u${m}${i}`, canSendMsgs: true }));
-            map.set('15579400001', ch('1', 10));
-            map.set('15579400002', ch('2', 10));
+            const ch = (m: string) => [{ channelId: `c-${m}`, username: `u${m}`, canSendMsgs: true }];
+            for (const m of ['15579400001', '15579400002', '15579400003', '15579400004']) map.set(m, ch(m));
+            // 199 channels, but a supply sender: always after the warming accounts.
+            (service as any).supplyMobiles.add('15579400004');
+            jest.spyOn(service as any, 'readRoundSupplyHealth').mockResolvedValue(new Map());
             jest.spyOn(connectionManager, 'unregisterClient').mockResolvedValue();
-            jest.spyOn(connectionManager, 'getClient').mockResolvedValue({ client: {} } as any);
-            let clock = 1_000_000;
-            jest.spyOn(Date, 'now').mockImplementation(() => clock);
-            telegramService.tryJoiningChannel.mockImplementation(async () => { clock += 40 * 60 * 1000; });
+            const order: string[] = [];
+            telegramService.tryJoiningChannel.mockImplementation(async (mobile: string) => { order.push(mobile); });
 
             await (service as any).processJoinChannelSequentially();
 
-            // 4 joins on ...0001 (40 min each) = 160 min >= 150: ...0002 not reached this round.
-            expect(telegramService.tryJoiningChannel).toHaveBeenCalledTimes(4);
-            expect([...map.keys()]).toEqual(['15579400002', '15579400001']);
-            expect(line('join-sweep kind=round')[0]).toContain('processed=1');
-            expect(line('join-sweep kind=round')[0]).toContain('budgetStop=true');
+            expect(order).toEqual(['15579400002', '15579400003', '15579400001', '15579400004']);
+        });
+
+        it('keeps the order count current: joins made before a transient error still count', async () => {
+            const map: Map<string, any[]> = (service as any).joinChannelMap;
+            const ch = (n: number) => Array.from({ length: n }, (_, i) => ({ channelId: `t${i}`, username: `t${i}`, canSendMsgs: true }));
+            map.set('15579450001', ch(5));
+            (service as any).joinCandidateChannels.set('15579450001', 150);
+            jest.spyOn(connectionManager, 'unregisterClient').mockResolvedValue();
+            telegramService.tryJoiningChannel
+                .mockResolvedValueOnce(undefined)
+                .mockResolvedValueOnce(undefined)
+                .mockRejectedValueOnce(new Error('network blip'));
+
+            await (service as any).processJoinChannelSequentially();
+
+            expect((service as any).joinCandidateChannels.get('15579450001')).toBe(152);
         });
 
         it('a round within budget processes everyone and reports budgetStop=false with join-request and failure counts', async () => {

@@ -1,5 +1,5 @@
 // Account split reader switch, S2 accountHealth (tg-platform docs/design/2026-11-07-account-collection-split.md,
-// "Readers to switch"): R2 buildBufferSupplyPlan -> classifyBufferForCap (R1 is that read's projection) and R4
+// "Readers to switch"): R2 buildBufferSupplyPlan, the harsh verdict for the per-client cap (R1 is that read's projection) and R4
 // adjustSupplyDateForPoolState (R10 is the projection in calculateAvailabilityBasedNeedsForCurrentState that feeds it).
 // Flag ACCOUNT_HEALTH_READ off | shadow | on (+ _READERS). Plain fakes, no Mongo.
 jest.mock('telegram/Helpers', () => ({ ...jest.requireActual('telegram/Helpers'), sleep: jest.fn(async () => undefined) }));
@@ -28,76 +28,59 @@ function makeService(poolDocs: Array<Record<string, unknown>>, healthDocs: Recor
   return { service, healthFind };
 }
 
-const saved = { read: process.env.ACCOUNT_HEALTH_READ, readers: process.env.ACCOUNT_HEALTH_READ_READERS, mode: process.env.BUFFER_SUPPLY_MODE };
+const saved = { read: process.env.ACCOUNT_HEALTH_READ, readers: process.env.ACCOUNT_HEALTH_READ_READERS };
 beforeEach(() => {
   delete process.env.ACCOUNT_HEALTH_READ;
   delete process.env.ACCOUNT_HEALTH_READ_READERS;
-  delete process.env.BUFFER_SUPPLY_MODE;
   resetAccountFacetReadStats();
 });
 afterAll(() => {
-  for (const [k, v] of [['ACCOUNT_HEALTH_READ', saved.read], ['ACCOUNT_HEALTH_READ_READERS', saved.readers], ['BUFFER_SUPPLY_MODE', saved.mode]] as const) {
+  for (const [k, v] of [['ACCOUNT_HEALTH_READ', saved.read], ['ACCOUNT_HEALTH_READ_READERS', saved.readers]] as const) {
     if (v === undefined) delete process.env[k]; else process.env[k] = v;
   }
 });
 
-describe('R2 buildBufferSupplyPlan: supply counting (stale_free by the last verdict)', () => {
-  // Graduated, above the floor, not in use. Pool: free, last checked 20 days ago (stale_free, freeFreshDays 14).
-  // accountHealth: free, verdict 1 h ago (status unchanged for 60 days).
-  const pool = () => [{ mobile: MOBILE, clientId: 'c1', status: 'active', warmupPhase: 'ready', channels: 300, inUse: false, failedUpdateAttempts: 0, spamStatus: 'free', spamCheckedAt: new Date(Date.now() - 20 * DAY), limitedUntil: null }];
-  const facet = () => ({ [MOBILE]: { spamStatus: 'free', verdictAt: new Date(Date.now() - HOUR), spamCheckedAt: new Date(Date.now() - 60 * DAY) } });
+describe('R2 buildBufferSupplyPlan: harsh verdict for the per-client cap', () => {
+  // Pool: harsh, checked 20 days ago. accountHealth: free, verdict 1 h ago.
+  const pool = (spamStatus = 'harsh') => [{ mobile: MOBILE, clientId: 'c1', status: 'active', warmupPhase: 'ready', channels: 300, inUse: false, failedUpdateAttempts: 0, spamStatus, spamCheckedAt: new Date(Date.now() - 20 * DAY), limitedUntil: null }];
+  const facet = (spamStatus = 'free') => ({ [MOBILE]: { spamStatus, verdictAt: new Date(Date.now() - HOUR), spamCheckedAt: new Date(Date.now() - HOUR) } });
   async function plan(service: any) {
     jest.spyOn(service, 'calculateAvailabilityBasedNeedsForCurrentState').mockResolvedValue({ totalNeeded: 0, priority: 1, calculationReason: 'test' } as any);
     const result = await service.buildBufferSupplyPlan([{ clientId: 'c1' }]);
     return result.entries[0];
   }
 
-  it('off: stale_free (pool spamCheckedAt), accountHealth never read', async () => {
+  it('off: the pool verdict (harsh, not held), accountHealth never read', async () => {
     const { service, healthFind } = makeService(pool(), facet());
-    const entry = await plan(service);
-    expect(entry.excluded).toEqual({ stale_free: 1 });
-    expect(entry.countedByKind.usable).toBe(0);
+    expect(await plan(service)).toMatchObject({ held: 0, harsh: 1 });
     expect(healthFind).not.toHaveBeenCalled();
   });
 
-  it('shadow: stale_free (old answer), R2 counted', async () => {
+  it('shadow: the pool verdict (old answer), R2 counted', async () => {
     process.env.ACCOUNT_HEALTH_READ = 'shadow';
     const { service } = makeService(pool(), facet());
     const entry = await plan(service);
     await flushAccountFacetShadowReads();
-    expect(entry.excluded).toEqual({ stale_free: 1 });
+    expect(entry).toMatchObject({ held: 0, harsh: 1 });
     expect(accountFacetReadStats().health.R2).toMatchObject({ newerInHealth: 1 });
   });
 
-  it('on: the newer verdict (verdictAt, not the 60-day-old status change) makes it usable supply', async () => {
+  it('on: a newer free verdict makes it held; a newer harsh verdict leaves it out', async () => {
     process.env.ACCOUNT_HEALTH_READ = 'on';
-    const { service } = makeService(pool(), facet());
-    const entry = await plan(service);
-    expect(entry.countedByKind.usable).toBe(1);
-    expect(entry.excluded).toEqual({});
+    expect(await plan(makeService(pool(), facet()).service)).toMatchObject({ held: 1, harsh: 0 });
+    expect(await plan(makeService(pool('free'), facet('harsh')).service)).toMatchObject({ held: 0, harsh: 1 });
   });
 
-  it('on: a newer harsh verdict excludes it; a missing doc keeps the pool answer', async () => {
+  it('on: a missing doc keeps the pool answer', async () => {
     process.env.ACCOUNT_HEALTH_READ = 'on';
-    const harsh = makeService(pool(), { [MOBILE]: { spamStatus: 'harsh', verdictAt: new Date(Date.now() - HOUR), spamCheckedAt: new Date(Date.now() - HOUR) } });
-    expect((await plan(harsh.service)).excluded).toEqual({ harsh: 1 });
-    const missing = makeService(pool(), {});
-    expect((await plan(missing.service)).excluded).toEqual({ stale_free: 1 });
-  });
-
-  it('on: legacy supply mode reads no spam fields, so it never reads accountHealth', async () => {
-    process.env.ACCOUNT_HEALTH_READ = 'on';
-    process.env.BUFFER_SUPPLY_MODE = 'legacy';
-    const { service, healthFind } = makeService(pool(), facet());
-    await plan(service);
-    expect(healthFind).not.toHaveBeenCalled();
+    expect(await plan(makeService(pool(), {}).service)).toMatchObject({ held: 0, harsh: 1 });
   });
 
   it('on: _READERS without R2 keeps it off', async () => {
     process.env.ACCOUNT_HEALTH_READ = 'on';
     process.env.ACCOUNT_HEALTH_READ_READERS = 'R1,R4';
     const { service, healthFind } = makeService(pool(), facet());
-    expect((await plan(service)).excluded).toEqual({ stale_free: 1 });
+    expect(await plan(service)).toMatchObject({ held: 0, harsh: 1 });
     expect(healthFind).not.toHaveBeenCalled();
   });
 });

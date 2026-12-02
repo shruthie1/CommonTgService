@@ -4,7 +4,7 @@ import { WarmupPhase } from '../../warmup-phases';
 describe('pool profiles (M4)', () => {
     test('hold today\'s exact per-pool values', () => {
         expect(BUFFER_PROFILE).toEqual({
-            kind: 'buffer', collection: 'bufferClients', label: 'Buffer', operationalFloor: 200, legacyHealthyCap: 20,
+            kind: 'buffer', collection: 'bufferClients', label: 'Buffer', operationalFloor: 200, legacyHealthyCap: 25,
             minTotalClients: 10, maxNewClientsPerTrigger: 10, channelTarget: 350, channelSupply: false,
             excludePrimaryMobiles: true, setAsRequiresClientId: true, terminalPhasesInWarmupRun: [WarmupPhase.SESSION_ROTATED],
             setAs: {

@@ -117,7 +117,6 @@ describe('BufferClientService coverage', () => {
     });
 
     afterEach(async () => {
-        delete process.env.BUFFER_SUPPLY_MODE;
         await BufferClientModel.deleteMany({});
         await promoteClientService.model.deleteMany({});
         jest.restoreAllMocks();
@@ -608,7 +607,7 @@ describe('BufferClientService coverage', () => {
             expect((service as any).leaveChannelMap.get('15551500017')).toEqual(['leave-1', 'leave-2']);
         });
 
-        it('picks the recovery tier first, then never-served growing by fewest channels, never pre-growing phases (2026-11-21/22)', async () => {
+        it('picks the recovery tier first, then growing closest to the floor, never pre-growing phases (2026-11-21, 12-02)', async () => {
             await service.create(makeBufferClientData({ mobile: '15551500007', channels: 0, status: 'active', clientId: 'test-client-1' }));   // enrolled: never joins
             await service.create(makeBufferClientData({ mobile: '15551500008', channels: 190, status: 'active', clientId: 'test-client-1' })); // rotated below floor
             await service.create(makeBufferClientData({ mobile: '15551500009', channels: 0, status: 'active', clientId: 'test-client-1' }));   // growing, 0 channels
@@ -623,9 +622,8 @@ describe('BufferClientService coverage', () => {
 
             await service.refillJoinQueue('test-client-1');
 
-            // Old order (channels DESC, enrolled included) was 008, 010, 007, 009. Now: rotated ...08
-            // (recovery tier), then growing never-served ...09, then ...10 (served last round).
-            expect(getClient.mock.calls.map(([mobile]) => mobile)).toEqual(['15551500008', '15551500009', '15551500010']);
+            // Rotated ...08 (recovery tier), then growing closest to the floor: ...10 (40 channels), then ...09 (0).
+            expect(getClient.mock.calls.map(([mobile]) => mobile)).toEqual(['15551500008', '15551500010', '15551500009']);
         });
 
         it('skips the live primary client mobile', async () => {
@@ -854,9 +852,13 @@ describe('BufferClientService coverage', () => {
             expect(Array.isArray(report.perClientDecisions)).toBe(true);
         });
 
-        it('reports blocked reason when no deficit', async () => {
-            // Legacy enrolment contract (BUFFER_SUPPLY_MODE=legacy = the config rollback path).
-            process.env.BUFFER_SUPPLY_MODE = 'legacy';
+        it('reports no client needing enrolment when every client holds 25 docs', async () => {
+            for (let i = 0; i < 25; i++) {
+                await service.create(makeBufferClientData({
+                    mobile: `1555310${String(i).padStart(4, '0')}`, status: 'active',
+                    clientId: 'test-client-1', warmupPhase: 'ready', channels: 200,
+                }));
+            }
             jest.spyOn(service as any, 'calculateAvailabilityBasedNeedsForCurrentState').mockResolvedValue({
                 totalNeeded: 0, readyActive: 5, warmingPipeline: 0, totalActive: 5,
                 calculationReason: 'ok', priority: 1, replenishmentWindowNeeds: [], windowNeeds: [],
@@ -1780,9 +1782,8 @@ describe('BufferClientService coverage', () => {
     // ─── diagnoseEnrollmentDecision: blocked-by-healthy-cap branch ────────────
 
     describe('diagnoseEnrollmentDecision() cap + pool branches', () => {
-        it('marks a client as blocked when the healthy cap is reached despite a deficit', async () => {
-            // 20 READY docs make the client healthy-capped (remainingCapacity = 0).
-            for (let i = 0; i < 20; i++) {
+        it('marks a client as blocked when it holds 25 active non-harsh docs', async () => {
+            for (let i = 0; i < 25; i++) {
                 await service.create(makeBufferClientData({
                     mobile: `1555330${String(i).padStart(4, '0')}`, status: 'active',
                     clientId: 'test-client-1', warmupPhase: 'ready', channels: 200,
@@ -1799,14 +1800,12 @@ describe('BufferClientService coverage', () => {
             const report = await service.diagnoseEnrollmentDecision();
             const decision = (report.perClientDecisions as any[]).find((d) => d.clientId === 'test-client-1');
             expect(decision.wouldEnroll).toBe(0);
-            expect(decision.blockedReason).toContain('healthy cap reached');
+            expect(decision.blockedReason).toBe('client cap reached (25/25 active non-harsh)');
         });
 
-        it('caps the enrollment when deficit exceeds remaining capacity', async () => {
-            // Legacy enrolment contract (BUFFER_SUPPLY_MODE=legacy = the config rollback path).
-            process.env.BUFFER_SUPPLY_MODE = 'legacy';
-            // 18 ready docs → remainingCapacity 2; deficit 5 → capped to 2.
-            for (let i = 0; i < 18; i++) {
+        it('allocates only the room left under the 25-doc cap', async () => {
+            // 23 ready docs -> need 2 (the window deficit of 5 no longer matters).
+            for (let i = 0; i < 23; i++) {
                 await service.create(makeBufferClientData({
                     mobile: `1555340${String(i).padStart(4, '0')}`, status: 'active',
                     clientId: 'test-client-1', warmupPhase: 'ready', channels: 200,
@@ -1819,7 +1818,7 @@ describe('BufferClientService coverage', () => {
             const report = await service.diagnoseEnrollmentDecision();
             const decision = (report.perClientDecisions as any[]).find((d) => d.clientId === 'test-client-1');
             expect(decision.wouldEnroll).toBe(2);
-            expect(decision.cappedReason).toContain('capped from 5 to 2');
+            expect(decision.remainingCapacity).toBe(2);
         });
     });
 
@@ -1887,9 +1886,8 @@ describe('BufferClientService coverage', () => {
             expect(after!.warmupPhase).toBe(WarmupPhase.SESSION_ROTATED);
         });
 
-        it('skips dynamic enrollment for a client already at the healthy cap', async () => {
-            // 20 ready docs → remainingCapacity 0 in the enrollment loop (lines 1321-1327).
-            for (let i = 0; i < 20; i++) {
+        it('skips dynamic enrollment for a client already at the 25-doc cap', async () => {
+            for (let i = 0; i < 25; i++) {
                 await service.create(makeBufferClientData({
                     mobile: `1555370${String(i).padStart(4, '0')}`, status: 'active',
                     clientId: 'test-client-1', warmupPhase: 'session_rotated', inUse: false, lastUsed: null, channels: 200,
@@ -1906,11 +1904,9 @@ describe('BufferClientService coverage', () => {
             expect((service as any).checkingBufferClientsSince).toBe(0);
         });
 
-        it('caps the dynamic enrollment need to the remaining healthy capacity (line 1336)', async () => {
-            // Legacy enrolment contract (BUFFER_SUPPLY_MODE=legacy = the config rollback path).
-            process.env.BUFFER_SUPPLY_MODE = 'legacy';
-            // 18 healthy ready docs → remaining capacity 2; calc deficit 5 → capped to 2 (T-branch).
-            for (let i = 0; i < 18; i++) {
+        it('enrols only the room left under the 25-doc cap', async () => {
+            // 23 active docs -> need 2.
+            for (let i = 0; i < 23; i++) {
                 await service.create(makeBufferClientData({
                     mobile: `1555380${String(i).padStart(4, '0')}`, status: 'active',
                     clientId: 'test-client-1', warmupPhase: 'session_rotated', inUse: false, lastUsed: null, channels: 200,
@@ -1927,7 +1923,7 @@ describe('BufferClientService coverage', () => {
             const needArg = enrollSpy.mock.calls[0][2] as any[];
             const need = needArg.find((n) => n.clientId === 'test-client-1');
             expect(need.totalNeeded).toBe(2);
-            expect(need.calculationReason).toContain('capped to remaining healthy capacity');
+            expect(need.calculationReason).toContain('held 23/25');
         });
 
         it('notifies when dynamic enrollment throws', async () => {
@@ -2123,8 +2119,8 @@ describe('BufferClientService coverage', () => {
             jest.spyOn(connectionManager, 'getClient').mockResolvedValue({ hasPassword: jest.fn(async () => false), client: {} } as any);
             jest.spyOn(connectionManager, 'unregisterClient').mockResolvedValue();
             jest.spyOn(channelInfoModule, 'channelInfo').mockResolvedValue({ ids: ['a'], canSendFalseCount: 0, canSendFalseChats: [] } as any);
-            // needs totalNeeded 2 but projected healthy cap leaves only 1 slot (19/20 used).
-            const res = await service.addNewUserstoBufferClientsDynamic([], [], needs('test-client-1', 2), new Map([['test-client-1', 19]]));
+            // needs totalNeeded 2 but the 25-doc cap leaves only 1 slot (24/25 held).
+            const res = await service.addNewUserstoBufferClientsDynamic([], [], needs('test-client-1', 2), new Map([['test-client-1', 24]]));
             expect(res.createdCount).toBe(1);
         });
     });

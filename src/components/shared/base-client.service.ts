@@ -1392,6 +1392,8 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
     protected lastJoinServedAt: Map<string, number> = new Map();
     /** Phase of each mobile at selection, for the join-sweep byPhase fields. */
     protected joinCandidatePhase: Map<string, string> = new Map();
+    /** Channel count of each queued mobile (selection, then the live count and this process's joins): orders the round. */
+    protected joinCandidateChannels: Map<string, number> = new Map();
     /** Channels skipped because this mobile already has a pending join request (per selection). */
     protected joinPendingSkipped = 0;
 
@@ -1550,8 +1552,8 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
      *   1. recovery: ready/session_rotated below the floor, the closest to usable. Never-served
      *      first, then most channels (fewest joins to the floor). Up to JOIN_RECOVERY_SHARE_PCT of
      *      `slots`; any extra recovery accounts go after tier 2.
-     *   2. warming (growing, maturing): never-served / longest-since-served first, then fewest
-     *      channels, then oldest enrolment.
+     *   2. warming (growing, maturing): fewest joins left to the floor first (owner 2026-12-02),
+     *      then oldest enrolment (the fetch order).
      *   supply (2026-11-29, pools with channelSupply): runtime senders, healthy and not backed off
      *      (filterSupplyCandidates), up to JOIN_SUPPLY_SHARE_PCT of `slots` after warming; any extra
      *      supply senders go last.
@@ -1573,6 +1575,9 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
         for (const mobile of [...this.joinCandidatePhase.keys()]) {
             if (!this.joinChannelMap.has(mobile)) this.joinCandidatePhase.delete(mobile);
         }
+        for (const mobile of [...this.joinCandidateChannels.keys()]) {
+            if (!this.joinChannelMap.has(mobile)) this.joinCandidateChannels.delete(mobile);
+        }
         const served = (mobile: string) => this.lastJoinServedAt.get(mobile) ?? 0;
         const isSupply = (doc: TDoc) => this.isChannelSupplyDoc(doc);
         const isRecovery = (doc: TDoc) => !isSupply(doc) && (doc.warmupPhase === WarmupPhase.READY || doc.warmupPhase === WarmupPhase.SESSION_ROTATED);
@@ -1590,9 +1595,10 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
                 || ((b.doc.channels || 0) - (a.doc.channels || 0))
                 || (a.rank - b.rank))
             .map((entry) => entry.doc);
+        // Closest to the floor first (owner 2026-12-02): finish accounts instead of spreading joins thin.
         const warming = ranked
             .filter((entry) => !isRecovery(entry.doc))
-            .sort((a, b) => (served(a.doc.mobile) - served(b.doc.mobile)) || (a.rank - b.rank))
+            .sort((a, b) => (this.joinsLeftToFloor(a.doc.channels) - this.joinsLeftToFloor(b.doc.channels)) || (a.rank - b.rank))
             .map((entry) => entry.doc);
         const reserve = Math.ceil((Math.max(0, slots) * this.JOIN_RECOVERY_SHARE_PCT) / 100);
         const supplyReserve = Math.ceil((Math.max(0, slots) * this.JOIN_SUPPLY_SHARE_PCT) / 100);
@@ -1604,8 +1610,29 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
             ...recovery.slice(reserve),
             ...supply.slice(supplyReserve),
         ].slice(0, limit);
-        for (const doc of ordered) this.joinCandidatePhase.set(doc.mobile, doc.warmupPhase || WarmupPhase.ENROLLED);
+        for (const doc of ordered) {
+            this.joinCandidatePhase.set(doc.mobile, doc.warmupPhase || WarmupPhase.ENROLLED);
+            this.joinCandidateChannels.set(doc.mobile, doc.channels || 0);
+        }
         return ordered;
+    }
+
+    /** Joins an account still needs to reach the pool's operational floor (0 once there). */
+    protected joinsLeftToFloor(channels: number | null | undefined): number {
+        return Math.max(0, this.operationalFloor - (channels || 0));
+    }
+
+    /**
+     * Round order: fewest joins left to the floor first (owner 2026-12-02), supply senders last.
+     * A mobile with no known count sorts as 0 channels. Ties keep queue order.
+     */
+    protected orderJoinRound(keys: string[]): string[] {
+        const left = (mobile: string) => this.joinsLeftToFloor(this.joinCandidateChannels.get(mobile));
+        const supply = (mobile: string) => (this.supplyMobiles.has(mobile) ? 1 : 0);
+        return keys
+            .map((mobile, index) => ({ mobile, index }))
+            .sort((a, b) => (supply(a.mobile) - supply(b.mobile)) || (left(a.mobile) - left(b.mobile)) || (a.index - b.index))
+            .map((entry) => entry.mobile);
     }
 
     protected formatJoinByPhase(mobiles: Iterable<string>): string {
@@ -1681,6 +1708,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
                 client = await connectionManager.getClient(doc.mobile, { autoDisconnect: false, handler: false });
                 const channels = await channelInfo(client.client, true);
                 await this.update(doc.mobile, { channels: channels.ids.length });
+                this.joinCandidateChannels.set(doc.mobile, channels.ids.length);
                 if (this.isTerminalOperationalAfterRefresh(doc, channels.ids.length)) {
                     if (this.isChannelSupplyDoc(doc) && await this.queueChannelSupply(doc.mobile, channels)) {
                         added++;
@@ -1867,6 +1895,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
                 const channels = await channelInfo(client.client, true);
                 await this.pace(pacing.afterChannelInfo);
                 await this.update(mobile, { channels: channels.ids.length });
+                this.joinCandidateChannels.set(mobile, channels.ids.length);
                 if (this.isTerminalOperationalAfterRefresh(document, channels.ids.length)) {
                     if (this.isChannelSupplyDoc(document) && !this.joinChannelMap.has(mobile) && await this.queueChannelSupply(mobile, channels)) {
                         joinSet.add(mobile);
@@ -3622,8 +3651,9 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
     }
 
     /**
-     * Round-robin channel joining with human-like pacing:
-     * - Each mobile gets joinsPerMobilePerRound joins before rotating to the next
+     * Channel joining with human-like pacing, one mobile at a time:
+     * - Order: fewest joins left to the floor first, supply senders last (orderJoinRound)
+     * - Each mobile gets joinsPerMobilePerRound joins before moving to the next
      * - Daily cap of maxChannelJoinsPerDay per mobile
      * - 90-180s between joins (Gaussian)
      * - Organic activity interleaved every 2-3 joins
@@ -3631,7 +3661,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
     protected async processJoinChannelSequentially() {
         this.resetDailyJoinCountersIfNeeded();
 
-        const keys = Array.from(this.joinChannelMap.keys());
+        const keys = this.orderJoinRound(Array.from(this.joinChannelMap.keys()));
         this.logger.debug(`Processing join channel queue for ${keys.length} clients (round-robin, ${this.config.joinsPerMobilePerRound}/mobile)`);
         const roundStart = Date.now();
         const processed: string[] = [];
@@ -3644,7 +3674,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
             let joinCount = 0;
 
             // Bounded round (owner 2026-11-21): stop at the time budget so a round never overruns
-            // the 3-hourly sweep. Unprocessed mobiles stay queued and go first next round.
+            // the 3-hourly sweep. Unprocessed mobiles stay queued for the next round.
             if (Date.now() - roundStart >= this.JOIN_ROUND_TIME_BUDGET_MS) {
                 round.budgetStop = true;
                 break;
@@ -3747,6 +3777,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
                         // gate (channel count IS the readiness signal) until the next health check.
                         this.logger.warn(`Failed to increment channel count for ${maskMobile(mobile)} (+${joinCount}): ${this.getErrorText(incError)}`);
                     }
+                    this.joinCandidateChannels.set(mobile, optimisticCount ?? ((this.joinCandidateChannels.get(mobile) || 0) + joinCount));
 
                     // Channel count gates growing→maturing. The optimistic $inc counts join
                     // *attempts*, which can drift from reality. Once the optimistic count reaches
@@ -3758,6 +3789,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
                             const channelsInfo = await this.telegramService.getChannelInfo(mobile, true);
                             if (typeof channelsInfo?.ids?.length === 'number' && channelsInfo.ids.length !== optimisticCount) {
                                 await this.update(mobile, { channels: channelsInfo.ids.length });
+                                this.joinCandidateChannels.set(mobile, channelsInfo.ids.length);
                                 this.logger.debug(`Reconciled channel count for ${maskMobile(mobile)}: optimistic=${optimisticCount} → actual=${channelsInfo.ids.length}`);
                             }
                         } catch (reconcileError) {
@@ -3794,6 +3826,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
                     // Joins that DID succeed earlier in this round: the post-loop increment is
                     // skipped because tryJoiningChannel threw, so persist them here.
                     if (joinCount > 0) {
+                        this.joinCandidateChannels.set(mobile, (this.joinCandidateChannels.get(mobile) || 0) + joinCount);
                         try {
                             await this.model.updateOne({ mobile }, { $inc: { channels: joinCount } });
                         } catch (incError) {
@@ -3833,6 +3866,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
                     // branches above instead re-query the authoritative count, so they don't
                     // need this.)
                     if (joinCount > 0) {
+                        this.joinCandidateChannels.set(mobile, (this.joinCandidateChannels.get(mobile) || 0) + joinCount);
                         try {
                             await this.model.updateOne({ mobile }, { $inc: { channels: joinCount } });
                         } catch (incError) {
@@ -3864,15 +3898,6 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
             }
         }
 
-        if (round.budgetStop) {
-            // Rotate: mobiles served this round go to the back so the unserved ones lead next round.
-            for (const mobile of processed) {
-                const queued = this.joinChannelMap.get(mobile);
-                if (!queued) continue;
-                this.joinChannelMap.delete(mobile);
-                this.joinChannelMap.set(mobile, queued);
-            }
-        }
         this.logger.log(
             `join-sweep kind=round pool=${this.clientType} picked=${keys.length} processed=${processed.length} ` +
             `byPhase=${this.formatJoinByPhase(processed)} joined=${round.joined} requested=${round.requested} failed=${round.failed} ` +

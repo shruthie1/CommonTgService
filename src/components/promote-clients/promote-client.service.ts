@@ -81,7 +81,7 @@ function withoutRetiredFields<T extends object>(input: T): T {
     return rest as T;
 }
 
-/** Same lead time as buffer's default (BUFFER_SUPPLY_LEAD_TIME_DAYS default 30). */
+/** Same lead time as defaultBufferSupplyConfig (30 days). */
 const PROMOTE_ENROLMENT_LEAD_TIME_DAYS = 30;
 
 type ClientCount = { _id: string; count: number };

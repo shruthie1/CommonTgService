@@ -62,7 +62,7 @@ import { getWarmupActionDueAt, isWarmupSlotAction, type WarmupAction } from '../
 import { withEnrollmentLock } from '../shared/enrollment-lock';
 import { accountHealthCollectionOf, recordAccountHealthSoon } from '../shared/account-health';
 import { describeClaimHolder, POOL_CLAIM_BODY_MAX_TIME_MS, POOL_CLAIM_INSERT_OPTIONS, withPoolClaim } from '../shared/onboarding/pool-claim';
-import { BUFFER_PROFILE, ONBOARDING_PACING, isHealthyForLegacyCap } from '../shared/onboarding/pool-profile';
+import { BUFFER_PROFILE, ONBOARDING_PACING } from '../shared/onboarding/pool-profile';
 import { enrolPoolClientFromUser, type EnrolmentPort } from '../shared/onboarding/enrolment';
 import { setAsPoolClient, type SetAsPort } from '../shared/onboarding/set-as';
 import { buildEnrolmentExclusions, enrolmentEligibilityFilter, runEnrolmentBatch } from '../shared/onboarding/candidate-source';
@@ -73,18 +73,10 @@ import {
 } from '../shared/account-facet-read';
 import {
     allocateByNeed,
-    BufferSupplyConfig,
-    BufferSupplyConfigResult,
-    CapClassifiableDoc,
-    CapCountedKind,
-    CapExclusionReason,
-    classifyBufferForCap,
-    classifyOptionsFromConfig,
-    computeClientSupplyTarget,
-    computeFleetEnrollmentBudget,
-    engineWeeklyCeiling,
-    LEGACY_HEALTHY_CAP,
-    readBufferSupplyConfig,
+    BUFFER_CLIENT_DOC_CAP,
+    BUFFER_ENROL_WARMING_GATE,
+    bufferClientNeed,
+    bufferEnrolBudget,
 } from './buffer-supply';
 import { maskMobile } from '../monitor/monitor-util';
 import { poolClientDeleteLine } from '../shared/pool-client-delete-log';
@@ -92,9 +84,7 @@ import { poolClientDeleteLine } from '../shared/pool-client-delete-log';
 type ClientCount = { _id: string; count: number };
 type EnrollmentDecision = {
     clientId: string;
-    /** Dynamic mode: usable accounts only (owner 2026-11-08). Legacy: the old healthy count. */
-    healthyCount: number;
-    /** Everything the client holds against its cap: usable + limited_soon + warming (dynamic); = healthyCount in legacy. */
+    /** Active non-harsh docs: what the per-client cap counts. */
     heldCount: number;
     healthyCap: number;
     remainingCapacity: number;
@@ -113,19 +103,11 @@ type EnrollmentDecision = {
 };
 type BufferSupplyPlanEntry = {
     clientId: string;
-    /** Supply: usable accounts only in dynamic mode (owner 2026-11-08); the old healthy count in legacy. */
-    counted: number;
-    /** Per-client accumulation against the cap: usable + limited_soon + pipeline (dynamic); = counted in legacy. */
+    /** Active docs that are not harsh (the main and warming accounts included): what the cap counts. */
     held: number;
-    countedByKind: Record<CapCountedKind, number>;
-    excluded: Partial<Record<CapExclusionReason, number>>;
-    /** Graduated mobiles without a trusted SpamBot verdict (never checked / stale free). */
-    needsSpamCheck: string[];
-    consumed: number;
-    ratePerDay: number;
-    target: number;
+    harsh: number;
+    warming: number;
     cap: number;
-    windowNeed: number;
     need: number;
     allocated: number;
     priority: number;
@@ -133,21 +115,9 @@ type BufferSupplyPlanEntry = {
     availability: AvailabilityNeeds;
 };
 export type BufferSupplyPlan = {
-    mode: BufferSupplyConfig['mode'];
-    invalidConfig: string[];
-    config: BufferSupplyConfig;
-    fleet: {
-        budget: number;
-        weeklyRemaining: number | null;
-        pipelineCapacity: number | null;
-        pipelineRemaining: number | null;
-        enrolledLast7d: number | null;
-        fleetWarming: number | null;
-        weeklyCeiling: number | null;
-    };
+    fleet: { warming: number; gate: number; budget: number };
     entries: BufferSupplyPlanEntry[];
-    countedPerClient: Map<string, number>;
-    /** What bounds new enrolments per client (cap - held); passed to the enrolment batch cap check. */
+    /** Passed to the enrolment batch cap check (cap - held). */
     heldPerClient: Map<string, number>;
     capPerClient: Map<string, number>;
 };
@@ -182,7 +152,7 @@ export class CandidateChangedException extends ConflictException {}
 
 @Injectable()
 export class BufferClientService extends BaseClientService<BufferClientDocument> {
-    private readonly MAX_HEALTHY_BUFFER_CLIENTS_PER_CLIENT = BUFFER_PROFILE.legacyHealthyCap;
+    private readonly MAX_HEALTHY_BUFFER_CLIENTS_PER_CLIENT = BUFFER_CLIENT_DOC_CAP;
     private readyRotationInProgress = false;
 
     /** @deprecated Test compatibility alias: now reflects the warmup-check reentrancy flag
@@ -233,205 +203,89 @@ export class BufferClientService extends BaseClientService<BufferClientDocument>
         this.joinRequestModel = joinRequestModel;
     }
 
-    private isHealthyBufferClientForCap(doc: Partial<BufferClientDocument>, _now: number): boolean {
-        return isHealthyForLegacyCap(doc, this.operationalFloor, this.MAX_FAILED_ATTEMPTS);
-    }
-
-    /** BUFFER_SUPPLY_* config (process.env = the Mongo configuration doc), fail-closed to legacy. */
-    getBufferSupplyConfig(): BufferSupplyConfigResult {
-        return readBufferSupplyConfig(
-            process.env,
-            engineWeeklyCeiling(this.MAX_SENSITIVE_ACTIONS_PER_CYCLE, this.WARMUP_RUNS_PER_DAY),
-        );
-    }
-
     /**
-     * Per-client enrolment plan. Dynamic mode: count only usable-now-or-soon accounts
-     * (classifyBufferForCap), size each client's target to its own recent swaps, and share the run's
-     * enrolment budget (bounded by the warmup engine ceiling) by need. Legacy mode reproduces the
-     * pre-2026-10-24 computation exactly (old cap counting, cap 20, window need, priority order).
+     * Buffer enrolment plan (owner 2026-12-02): one fleet gate and one per-client cap.
+     *   gate: enrol only while fewer than BUFFER_ENROL_WARMING_GATE accounts are warming fleet-wide;
+     *   cap:  each client's need = BUFFER_CLIENT_DOC_CAP - its active non-harsh docs.
+     * The run's slots (gate room, at most maxNewClientsPerTrigger) are shared by need (allocateByNeed).
      */
-    async buildBufferSupplyPlan(clients: Array<Pick<Client, 'clientId'>>, now: number = Date.now()): Promise<BufferSupplyPlan> {
-        const { config, invalid } = this.getBufferSupplyConfig();
-        const operationalFloor = this.config.operationalChannelThreshold ?? 200;
-        const classifyOptions = classifyOptionsFromConfig(config, operationalFloor, this.MAX_FAILED_ATTEMPTS);
+    async buildBufferSupplyPlan(clients: Array<Pick<Client, 'clientId'>>, _now: number = Date.now()): Promise<BufferSupplyPlan> {
         const assigned = await this.bufferClientModel
             .find(
                 { clientId: { $exists: true, $ne: null }, status: 'active' },
-                {
-                    mobile: 1, clientId: 1, warmupPhase: 1, channels: 1, failedUpdateAttempts: 1, inUse: 1,
-                    spamStatus: 1, limitedUntil: 1, spamCheckedAt: 1,
-                },
+                { mobile: 1, clientId: 1, warmupPhase: 1, spamStatus: 1, limitedUntil: 1, spamCheckedAt: 1 },
             )
-            .exec() as unknown as Array<CapClassifiableDoc & { mobile?: string; clientId?: string }>;
-        // Reader R2 of the account split (S2; R1 is the projection above): classifyBufferForCap reads the spam fields
-        // of these docs, or behind ACCOUNT_HEALTH_READ a newer accountHealth verdict (stale_free by its verdictAt).
-        // Legacy counting reads no spam field, so it never reads accountHealth. off = no read, no extra await.
-        const healthMode = config.mode === 'legacy' ? 'off' : accountFacetReadMode('health', 'R2');
+            .exec() as unknown as Array<AccountHealthPoolFields & { mobile?: string; clientId?: string; warmupPhase?: string | null }>;
+        // Reader R2 of the account split: the harsh verdict comes from accountHealth when ACCOUNT_HEALTH_READ
+        // says so for R2 (a newer verdict wins), else from the pool doc. off = no read, no extra await.
+        const healthMode = accountFacetReadMode('health', 'R2');
         const healthViews = healthMode === 'off' ? null : await resolveAccountHealthViews(
             accountFacetReadCollectionOf(this.bufferClientModel, ACCOUNT_HEALTH_READ_COLLECTION), 'R2',
-            assigned.map((doc) => ({ mobile: doc.mobile, doc: doc as AccountHealthPoolFields })), { mode: healthMode, logger: this.logger },
+            assigned.map((doc) => ({ mobile: doc.mobile, doc })), { mode: healthMode, logger: this.logger },
         );
-        const healthByDoc = healthViews ? new Map<unknown, AccountHealthView>(assigned.map((doc, i) => [doc, healthViews[i]])) : null;
 
-        const countedPerClient = new Map<string, number>();
-        const heldPerClient = new Map<string, number>(); // usable + limited_soon + pipeline: per-client accumulation cap
-        const capPerClient = new Map<string, number>();
-        const perClient = new Map<string, {
-            counted: Record<CapCountedKind, number>;
-            excluded: Partial<Record<CapExclusionReason, number>>;
-            needsSpamCheck: string[];
-        }>();
+        const heldPerClient = new Map<string, number>();
+        const harshPerClient = new Map<string, number>();
+        const warmingPerClient = new Map<string, number>();
         let fleetWarming = 0;
-        for (const doc of assigned) {
-            if (!doc.clientId) continue;
-            let bucket = perClient.get(doc.clientId);
-            if (!bucket) {
-                bucket = { counted: { usable: 0, limited_soon: 0, pipeline: 0 }, excluded: {}, needsSpamCheck: [] };
-                perClient.set(doc.clientId, bucket);
-            }
-            if (config.mode === 'legacy') {
-                if (this.isHealthyBufferClientForCap(doc as Partial<BufferClientDocument>, now)) {
-                    countedPerClient.set(doc.clientId, (countedPerClient.get(doc.clientId) || 0) + 1);
-                    heldPerClient.set(doc.clientId, (heldPerClient.get(doc.clientId) || 0) + 1);
-                }
-                continue;
-            }
-            const health = healthByDoc?.get(doc);
-            const verdict = classifyBufferForCap(
-                health?.source === 'accountHealth'
-                    ? { warmupPhase: doc.warmupPhase, channels: doc.channels, failedUpdateAttempts: doc.failedUpdateAttempts, inUse: doc.inUse, ...poolHealthFields(health) }
-                    : doc,
-                now,
-                classifyOptions,
-            );
-            if ('kind' in verdict) {
-                bucket.counted[verdict.kind] += 1;
-                heldPerClient.set(doc.clientId, (heldPerClient.get(doc.clientId) || 0) + 1);
-                // Owner 2026-11-08 (item 10): supply = usable accounts only. Limited and warming accounts are shown
-                // separately and still count toward the per-client cap (held), so warming cannot pile up.
-                if (verdict.kind === 'usable') countedPerClient.set(doc.clientId, (countedPerClient.get(doc.clientId) || 0) + 1);
-                if (verdict.kind === 'pipeline') fleetWarming += 1;
+        assigned.forEach((doc, i) => {
+            if (!doc.clientId) return;
+            const health = healthViews?.[i];
+            const spamStatus = health?.source === 'accountHealth' ? poolHealthFields(health).spamStatus : doc.spamStatus;
+            if (spamStatus === 'harsh') {
+                harshPerClient.set(doc.clientId, (harshPerClient.get(doc.clientId) || 0) + 1);
             } else {
-                const reason = verdict.reason;
-                bucket.excluded[reason] = (bucket.excluded[reason] || 0) + 1;
-                // Never-checked / stale-free graduates get their SpamBot check on the swap path
-                // (setupClient probes every candidate without a fresh free verdict); listed so ops can see them.
-                if ((reason === 'never_checked' || reason === 'stale_free') && doc.mobile) {
-                    bucket.needsSpamCheck.push(doc.mobile);
-                }
+                heldPerClient.set(doc.clientId, (heldPerClient.get(doc.clientId) || 0) + 1);
             }
-        }
+            if (doc.warmupPhase && doc.warmupPhase !== WarmupPhase.READY && doc.warmupPhase !== WarmupPhase.SESSION_ROTATED) {
+                fleetWarming += 1;
+                warmingPerClient.set(doc.clientId, (warmingPerClient.get(doc.clientId) || 0) + 1);
+            }
+        });
 
-        const consumedPerClient = new Map<string, number>();
-        let enrolledLast7d = 0;
-        if (config.mode === 'dynamic') {
-            const since = new Date(now - config.consumptionWindowDays * this.ONE_DAY_MS);
-            // Swap-outs per client: setupClient stamps lastUsed on the replaced main whether it returns
-            // to the pool or is inactivated, so any-status docs with a recent lastUsed = recent swaps.
-            const consumedRows: ClientCount[] = await this.bufferClientModel.aggregate<ClientCount>([
-                { $match: { clientId: { $exists: true, $ne: null }, lastUsed: { $gte: since } } },
-                { $group: { _id: '$clientId', count: { $sum: 1 } } },
-            ]);
-            for (const row of consumedRows || []) consumedPerClient.set(row._id, row.count);
-            enrolledLast7d = await this.bufferClientModel.countDocuments({ enrolledAt: { $gte: new Date(now - 7 * this.ONE_DAY_MS) } });
-        }
-
+        const capPerClient = new Map<string, number>();
         const entries: BufferSupplyPlanEntry[] = [];
         for (const client of clients) {
             const availability = await this.calculateAvailabilityBasedNeedsForCurrentState(client.clientId);
-            const counted = countedPerClient.get(client.clientId) || 0;
             const held = heldPerClient.get(client.clientId) || 0;
-            const bucket = perClient.get(client.clientId) || { counted: { usable: 0, limited_soon: 0, pipeline: 0 }, excluded: {}, needsSpamCheck: [] };
-            if (config.mode === 'legacy') {
-                const cap = LEGACY_HEALTHY_CAP;
-                const remaining = Math.max(0, cap - counted);
-                const need = Math.min(availability.totalNeeded, remaining);
-                capPerClient.set(client.clientId, cap);
-                entries.push({
-                    clientId: client.clientId, counted, held, countedByKind: bucket.counted, excluded: bucket.excluded,
-                    needsSpamCheck: [], consumed: 0, ratePerDay: 0, target: this.config.minTotalClients, cap,
-                    windowNeed: availability.totalNeeded, need, allocated: 0, priority: availability.priority,
-                    reason: need < availability.totalNeeded
-                        ? `${availability.calculationReason}; capped to remaining healthy capacity ${remaining}/${cap}`
-                        : availability.calculationReason,
-                    availability,
-                });
-                continue;
-            }
-            const consumed = consumedPerClient.get(client.clientId) || 0;
-            const target = computeClientSupplyTarget({ consumed, counted }, config);
-            const remaining = Math.max(0, target.cap - held);
-            const need = Math.min(remaining, Math.max(target.need, availability.totalNeeded));
-            capPerClient.set(client.clientId, target.cap);
+            const harsh = harshPerClient.get(client.clientId) || 0;
+            const warming = warmingPerClient.get(client.clientId) || 0;
+            const need = bufferClientNeed(held);
+            capPerClient.set(client.clientId, BUFFER_CLIENT_DOC_CAP);
             entries.push({
-                clientId: client.clientId, counted, held, countedByKind: bucket.counted, excluded: bucket.excluded,
-                needsSpamCheck: bucket.needsSpamCheck, consumed, ratePerDay: target.ratePerDay, target: target.target,
-                cap: target.cap, windowNeed: availability.totalNeeded, need, allocated: 0, priority: availability.priority,
-                reason: `supply ${counted} usable/${target.target} (+${bucket.counted.limited_soon} limited, ${bucket.counted.pipeline} warming; held ${held}/cap ${target.cap}; ${consumed} swaps in ${config.consumptionWindowDays}d)`,
+                clientId: client.clientId, held, harsh, warming, cap: BUFFER_CLIENT_DOC_CAP, need, allocated: 0,
+                priority: availability.priority,
+                reason: `held ${held}/${BUFFER_CLIENT_DOC_CAP} active non-harsh (${warming} warming, ${harsh} harsh not counted)`,
                 availability,
             });
         }
 
-        let fleet: BufferSupplyPlan['fleet'];
-        if (config.mode === 'legacy') {
-            // Old allocation: priority order, first come first served up to the per-run maximum.
-            let left = this.config.maxNewClientsPerTrigger;
-            for (const entry of [...entries].sort((a, b) => a.priority - b.priority)) {
-                if (left <= 0) break;
-                if (entry.need <= 0) continue;
-                entry.allocated = Math.min(entry.need, left);
-                left -= entry.allocated;
-            }
-            fleet = { budget: this.config.maxNewClientsPerTrigger, weeklyRemaining: null, pipelineCapacity: null, pipelineRemaining: null, enrolledLast7d: null, fleetWarming: null, weeklyCeiling: null };
-        } else {
-            const budget = computeFleetEnrollmentBudget({
-                maxNewPerRun: this.config.maxNewClientsPerTrigger,
-                weeklyCeiling: config.fleetWeeklyCeiling,
-                enrolledLast7d,
-                fleetWarming,
-                leadTimeDays: config.leadTimeDays,
-            });
-            const allocation = allocateByNeed(entries.map((e) => ({ clientId: e.clientId, need: e.need, target: e.target })), budget.budget);
-            for (const entry of entries) entry.allocated = allocation.get(entry.clientId) || 0;
-            fleet = { ...budget, enrolledLast7d, fleetWarming, weeklyCeiling: config.fleetWeeklyCeiling };
-        }
-
-        // Dynamic enrolment order = most-starved first (allocation order is by need share, then need).
-        // Legacy keeps the old priority order.
-        const ordered = config.mode === 'legacy' ? [...entries].sort((a, b) => a.priority - b.priority) : [...entries].sort((a, b) =>
-            (b.allocated / Math.max(1, b.target)) - (a.allocated / Math.max(1, a.target))
-            || b.need - a.need
-            || a.priority - b.priority
-            || a.clientId.localeCompare(b.clientId));
-        return { mode: config.mode, invalidConfig: invalid, config, fleet, entries: ordered, countedPerClient, heldPerClient, capPerClient };
+        const budget = bufferEnrolBudget(fleetWarming, this.config.maxNewClientsPerTrigger);
+        const allocation = allocateByNeed(entries.map((e) => ({ clientId: e.clientId, need: e.need, target: e.cap })), budget);
+        for (const entry of entries) entry.allocated = allocation.get(entry.clientId) || 0;
+        const ordered = [...entries].sort((a, b) =>
+            b.allocated - a.allocated || b.need - a.need || a.priority - b.priority || a.clientId.localeCompare(b.clientId));
+        return {
+            fleet: { warming: fleetWarming, gate: BUFFER_ENROL_WARMING_GATE, budget },
+            entries: ordered, heldPerClient, capPerClient,
+        };
     }
 
     /** Ops audit line per client + one fleet line. grep "Buffer supply plan". */
     private logBufferSupplyPlan(plan: BufferSupplyPlan): void {
-        if (plan.invalidConfig.length) {
-            this.logger.warn(`Buffer supply config invalid, using legacy enrolment: ${plan.invalidConfig.join(', ')}`);
-        }
         for (const entry of plan.entries) {
             this.logger.info(`[${entry.clientId}] Buffer supply plan`, {
-                mode: plan.mode,
-                counted: entry.counted,
                 held: entry.held,
-                countedByKind: entry.countedByKind,
-                excluded: entry.excluded,
-                needsSpamCheck: entry.needsSpamCheck,
-                consumed: entry.consumed,
-                ratePerDay: Number(entry.ratePerDay.toFixed(2)),
-                target: entry.target,
+                harsh: entry.harsh,
+                warming: entry.warming,
                 cap: entry.cap,
-                windowNeed: entry.windowNeed,
                 need: entry.need,
                 allocated: entry.allocated,
             });
         }
         this.logger.info('Buffer supply plan (fleet)', {
-            mode: plan.mode,
             ...plan.fleet,
+            gateOpen: plan.fleet.warming < plan.fleet.gate,
             totalNeed: plan.entries.reduce((sum, e) => sum + e.need, 0),
             totalAllocated: plan.entries.reduce((sum, e) => sum + e.allocated, 0),
         });
@@ -947,15 +801,14 @@ export class BufferClientService extends BaseClientService<BufferClientDocument>
         const perClientDecisions: EnrollmentDecision[] = [];
         const allocations: Allocation[] = [];
         let totalSlotsNeeded = 0;
+        const gateClosed = plan.fleet.warming >= plan.fleet.gate;
         for (const entry of plan.entries) {
             const availabilityNeeds = entry.availability;
-            const remainingCapacity = Math.max(0, entry.cap - entry.held);
             const decision: EnrollmentDecision = {
                 clientId: entry.clientId,
-                healthyCount: entry.counted,
                 heldCount: entry.held,
                 healthyCap: entry.cap,
-                remainingCapacity,
+                remainingCapacity: entry.need,
                 readyActive: availabilityNeeds.readyActive,
                 warmingPipeline: availabilityNeeds.warmingPipeline,
                 totalActive: availabilityNeeds.totalActive,
@@ -964,30 +817,19 @@ export class BufferClientService extends BaseClientService<BufferClientDocument>
                 priority: availabilityNeeds.priority,
                 replenishmentWindows: availabilityNeeds.replenishmentWindowNeeds,
                 shortTermWindows: availabilityNeeds.windowNeeds,
-                supply: {
-                    countedByKind: entry.countedByKind,
-                    excluded: entry.excluded,
-                    needsSpamCheck: entry.needsSpamCheck,
-                    consumed: entry.consumed,
-                    ratePerDay: entry.ratePerDay,
-                    target: entry.target,
-                    windowNeed: entry.windowNeed,
-                },
+                supply: { harsh: entry.harsh, warming: entry.warming },
                 wouldEnroll: entry.allocated,
             };
-            const wanted = Math.max(entry.windowNeed, plan.mode === 'dynamic' ? Math.max(0, entry.target - entry.counted) : 0);
             if (entry.allocated > 0) {
-                decision.cappedReason = entry.allocated < entry.need
-                    ? `capped from ${entry.need} to ${entry.allocated} by the fleet enrolment budget`
-                    : entry.need < wanted ? `capped from ${wanted} to ${entry.need} by healthy cap` : null;
+                decision.cappedReason = entry.allocated < entry.need ? `capped from ${entry.need} to ${entry.allocated} by the gate room this run` : null;
                 allocations.push({ clientId: entry.clientId, allocated: entry.allocated, priority: entry.priority });
                 totalSlotsNeeded += entry.allocated;
-            } else if (wanted > 0 && remainingCapacity <= 0) {
-                decision.blockedReason = `healthy cap reached (${entry.held}/${entry.cap} held, ${entry.counted} usable)`;
-            } else if (entry.need > 0) {
-                decision.blockedReason = `fleet enrolment budget exhausted (${plan.fleet.budget} this run)`;
+            } else if (entry.need <= 0) {
+                decision.blockedReason = `client cap reached (${entry.held}/${entry.cap} active non-harsh)`;
+            } else if (gateClosed) {
+                decision.blockedReason = `enrolment gate closed (${plan.fleet.warming} warming, gate ${plan.fleet.gate})`;
             } else {
-                decision.blockedReason = 'no deficit in replenishment windows';
+                decision.blockedReason = `gate room used by other clients (${plan.fleet.budget} this run)`;
             }
             perClientDecisions.push(decision);
         }
@@ -1013,10 +855,7 @@ export class BufferClientService extends BaseClientService<BufferClientDocument>
         return {
             maxNewClientsPerTrigger: this.config.maxNewClientsPerTrigger,
             minTotalClients: this.config.minTotalClients,
-            healthyCapPerClient: plan.mode === 'legacy' ? LEGACY_HEALTHY_CAP : Object.fromEntries(plan.capPerClient),
-            supplyMode: plan.mode,
-            supplyConfig: plan.config,
-            supplyConfigInvalid: plan.invalidConfig,
+            healthyCapPerClient: Object.fromEntries(plan.capPerClient),
             fleetBudget: plan.fleet,
             totalClientsNeedingEnrollment: clientsNeedingBufferClients.length,
             totalSlotsRequested: clientsNeedingBufferClients.reduce((s, c) => s + c.need, 0),
@@ -1650,27 +1489,22 @@ export class BufferClientService extends BaseClientService<BufferClientDocument>
         );
     }
 
-    /** Per-client supply audit for the run summary: what counted, what was excluded and why, the target and the enrolment. */
+    /** Per-client enrolment audit for the run summary: held against the cap, harsh left out, need and the enrolment. */
     buildSupplyPlanTable(plan: BufferSupplyPlan): { title: string; columns: string[]; rows: string[][] } | null {
         if (!plan.entries.length) return null;
         const rows = plan.entries.map((e) => [
             e.clientId,
-            String(e.counted),
-            `${e.countedByKind.limited_soon}l/${e.countedByKind.pipeline}w`,
-            String(e.excluded.harsh || 0),
-            String((e.excluded.never_checked || 0) + (e.excluded.stale_free || 0)),
-            String(e.consumed),
-            `${e.target}/${e.cap}`,
+            `${e.held}/${e.cap}`,
+            String(e.warming),
+            String(e.harsh),
             String(e.need),
             String(e.allocated),
         ]);
         const fleet = plan.fleet;
-        const budgetNote = plan.mode === 'legacy'
-            ? `legacy${plan.invalidConfig.length ? `, bad config: ${plan.invalidConfig.join(',')}` : ''}`
-            : `budget ${fleet.budget}, 7d enrolled ${fleet.enrolledLast7d}/${fleet.weeklyCeiling}, warming ${fleet.fleetWarming}/${fleet.pipelineCapacity}`;
+        const gate = fleet.warming >= fleet.gate ? 'closed' : `open, ${fleet.budget} this run`;
         return {
-            title: `Supply plan (${budgetNote})`,
-            columns: ['Client', 'Usable', 'Limited/Warming', 'Harsh', 'Unchecked', 'Swaps', 'Target/Cap', 'Need', 'Enrol'],
+            title: `Supply plan (warming ${fleet.warming}/${fleet.gate}, gate ${gate})`,
+            columns: ['Client', 'Held/Cap', 'Warming', 'Harsh', 'Need', 'Enrol'],
             rows,
         };
     }

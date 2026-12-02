@@ -185,7 +185,6 @@ describe('Service flow reliability', () => {
     });
 
     afterEach(() => {
-        delete process.env.BUFFER_SUPPLY_MODE;
         jest.restoreAllMocks();
         jest.clearAllMocks();
     });
@@ -964,11 +963,8 @@ describe('Service flow reliability', () => {
         expect(processSpy).toHaveBeenCalledWith(warmingDoc, { clientId: 'client-2', mobile: 'main-2' }, expect.objectContaining({ action: expect.any(String) }));
     });
 
-    test('checkBufferClients does not enroll beyond the healthy per-client cap', async () => {
-        // Legacy enrolment contract (BUFFER_SUPPLY_MODE=legacy = the config rollback path). In dynamic
-        // mode these never-SpamBot-checked graduates do not count (buffer-supply.spec.ts).
-        process.env.BUFFER_SUPPLY_MODE = 'legacy';
-        const cappedDocs = Array.from({ length: 20 }, (_, index) => ({
+    test('checkBufferClients does not enroll beyond the 25-doc per-client cap', async () => {
+        const cappedDocs = Array.from({ length: 25 }, (_, index) => ({
             mobile: `910cap${index}`,
             clientId: 'client-1',
             warmupPhase: WarmupPhase.READY,
@@ -992,7 +988,7 @@ describe('Service flow reliability', () => {
                 return createQueryChain(() => []);
             }),
             aggregate: jest.fn().mockResolvedValue([]),
-            countDocuments: jest.fn().mockResolvedValue(20),
+            countDocuments: jest.fn().mockResolvedValue(25),
         };
 
         const service = makeBufferService(bufferModel, [
@@ -1019,10 +1015,8 @@ describe('Service flow reliability', () => {
         expect(dynamicSpy).not.toHaveBeenCalled();
     });
 
-    test('checkBufferClients ignores unhealthy warmup docs when applying the per-client cap', async () => {
-        // Legacy enrolment contract (BUFFER_SUPPLY_MODE=legacy = the config rollback path).
-        process.env.BUFFER_SUPPLY_MODE = 'legacy';
-        const staleDocs = Array.from({ length: 25 }, (_, index) => ({
+    test('checkBufferClients counts stalled warmup docs toward the per-client cap (every active non-harsh doc)', async () => {
+        const staleDocs = Array.from({ length: 21 }, (_, index) => ({
             mobile: `910stale${index}`,
             clientId: 'client-1',
             warmupPhase: WarmupPhase.SETTLING,
@@ -1069,6 +1063,7 @@ describe('Service flow reliability', () => {
 
         await service.checkBufferClients();
 
+        // 21 stalled docs held -> need 25 - 21 = 4 (the old cap skipped them and asked for more).
         expect(dynamicSpy).toHaveBeenCalledWith(
             [],
             expect.any(Array),
@@ -1099,12 +1094,12 @@ describe('Service flow reliability', () => {
                 clientId: 'client-1',
                 totalNeeded: 5,
                 windowNeeds: [],
-                totalActive: 19,
+                totalActive: 24,
                 totalNeededForCount: 5,
                 calculationReason: 'test',
                 priority: 0,
             }],
-            new Map([['client-1', 19]]),
+            new Map([['client-1', 24]]),
         );
 
         expect(createSpy).toHaveBeenCalledTimes(1);

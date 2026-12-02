@@ -94,7 +94,7 @@ export interface PoolProfile {
     label: 'Buffer' | 'Promote';
     /** Channels a graduated account needs before its consumer can use it. */
     operationalFloor: number;
-    /** Legacy per-client healthy cap. */
+    /** Per-client cap. Buffer: active non-harsh docs (owner 2026-12-02). Promote: healthy accounts (isHealthyForLegacyCap). */
     legacyHealthyCap: number;
     minTotalClients: number;
     maxNewClientsPerTrigger: number;
@@ -142,7 +142,7 @@ export const BUFFER_PROFILE: Readonly<PoolProfile> = Object.freeze({
     collection: 'bufferClients',
     label: 'Buffer',
     operationalFloor: 200,
-    legacyHealthyCap: 20,
+    legacyHealthyCap: 25,
     minTotalClients: 10,
     maxNewClientsPerTrigger: 10,
     channelTarget: 350,
