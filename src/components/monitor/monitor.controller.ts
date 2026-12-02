@@ -32,7 +32,7 @@ export function parseReactWindow(window?: string): ReactWindow {
 export function parseUpiWindow(window?: string): UpiWindow {
   if (window === undefined || window === '') return 'today';
   if ((UPI_WINDOWS as readonly string[]).includes(window)) return window as UpiWindow;
-  throw new BadRequestException(`window must be one of ${UPI_WINDOWS.join('|')} (paymentProofs keep 7 days)`);
+  throw new BadRequestException(`window must be one of ${UPI_WINDOWS.join('|')} (the account history reads 7 days)`);
 }
 
 /** A row key of GET /monitor/upi-revenue ('other', 'laxmi', 'l' + label, or 'u' + 12 hex). 400 otherwise. */

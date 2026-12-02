@@ -272,7 +272,7 @@ export interface ReviewItem { row: PaymentProofRow; c: ClassifiedProof }
 /**
  * Review signals (redesign 2026-11-03: revenue correctness + long-term blocking, post-hoc only). Fills risk /
  * riskReasons / baseRisk / strong / repeat / reusedFrom on every item, in place; the views (payment-proofs.views)
- * rank on them. Pass ALL rows of the collection (7-day TTL) so the signals do not depend on the list filters. Pure and
+ * rank on them. Pass ALL rows of the window (default 7 days) so the signals do not depend on the list filters. Pure and
  * deterministic; no I/O. (The old per-day review queue, c.review + reviewModel.thresholds, was removed 2026-11-08:
  * nothing read it since the views replaced the review page.)
  */

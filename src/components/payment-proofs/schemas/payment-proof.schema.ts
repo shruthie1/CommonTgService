@@ -2,7 +2,7 @@ import * as mongoose from 'mongoose';
 
 /**
  * Read model of `paymentProofs` (owned and written by tg-aut: tg-platform packages/tg-db/src/collections/
- * payment-proofs.repository.ts, one row per analysed payment screenshot, TTL 7 days on createdAt).
+ * payment-proofs.repository.ts, one row per analysed payment screenshot, TTL 60 days on createdAt since 2026-12-01, was 7).
  *
  * CMS never creates or alters indexes or the collection: autoIndex / autoCreate are off and no index is declared
  * (tg-aut's ensureIndexes owns them). strict:false keeps every field tg-aut writes (old and new row shapes) and lets

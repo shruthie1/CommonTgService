@@ -3076,8 +3076,8 @@ export class MonitorService implements OnModuleInit, OnModuleDestroy {
 
   /**
    * Credited revenue of today (IST) or the last 7 IST days incl. today, one row per owner label (its ids inside), else
-   * per receiving UPI id (logic and owner rules: monitor-upi.ts). Mongo only: paymentProofs (7-day TTL, so 7 days is
-   * the longest window; image and ocr never read), userData fakePaymentAt, upi-ids, upi-labels, clients qrId/gpayId. Ids are masked here. Mongo failure = 503.
+   * per receiving UPI id (logic and owner rules: monitor-upi.ts). Mongo only: paymentProofs (last 7 days of the 60-day
+   * store by servedAt; image and ocr never read), userData fakePaymentAt, upi-ids, upi-labels, clients qrId/gpayId. Ids are masked here. Mongo failure = 503.
    */
   async upiRevenue(window: UpiWindow) {
     const { meta, snap } = await this.upiRevenueSnapshot(window);
@@ -3132,6 +3132,7 @@ export class MonitorService implements OnModuleInit, OnModuleDestroy {
           const end = new Date(istDayStart(addDays(today, 1)));
           let labelsFailed = false;
           const [proofs7, upiDocs, clients, labels] = await Promise.all([
+            // servedAt only: a createdAt bound would drop a row served days after it was created (codex review 2026-12-01).
             this.mongoFind('paymentProofs', { servedAt: { $gte: new Date(istDayStart(from7)), $lt: end } }, UPI_PROOF_PROJECTION, 'mongo.paymentProofs_upi', timings),
             this.mongoFind('upi-ids', {}, {}, 'mongo.upiIds', timings),
             this.mongoFind('clients', {}, { clientId: 1, qrId: 1, gpayId: 1, repl: 1 }, 'mongo.clients_upi', timings),

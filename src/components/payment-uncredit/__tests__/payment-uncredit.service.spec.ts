@@ -397,7 +397,7 @@ describe('PaymentUncreditService', () => {
         await expect(service.uncredit(PROOF_ID, { reason: 'fake' }, NOW)).rejects.toMatchObject({ response: { code: 'uncredit_in_progress' } });
         await expect(service.recredit(PROOF_ID, {}, NOW)).rejects.toMatchObject({ response: { code: 'uncredit_in_progress' } });
     });
-    it('proof row older than 6 days (7-day TTL, owner 2026-11-21): Uncredit and Recredit refuse 409 proof_too_old, log it, write nothing', async () => {
+    it('proof row older than 6 days (owner 2026-11-21; safe while the TTL is still 7 days): Uncredit and Recredit refuse 409 proof_too_old, log it, write nothing', async () => {
         const warn = jest.spyOn((service as any).logger, 'warn');
         const old = NOW + 6 * 24 * 3_600_000 + 1;
         const before = await proof();

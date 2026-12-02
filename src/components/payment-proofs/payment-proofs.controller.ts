@@ -19,7 +19,7 @@ export class PaymentProofsController {
         description:
             'Since 2026-11-07 the only state is all and the only sort time; the per-state lists and the risk order were removed ' +
             '(the views replace them). counts: flagged, not_credited, credited, marked, reviewed, all. ' +
-            'Items carry risk (0-100), atRiskAmount, strong, repeat, reusedFrom (signals from the whole 7-day collection; ' +
+            'Items carry risk (0-100), atRiskAmount, strong, repeat, reusedFrom (signals from the whole 7-day window; ' +
             'strong: fake reason code, fakeScore >= 40, fakeSignals, chat sent a fake receipt, same image in another chat, reused ' +
             'UTR of an earlier receipt, same receipt credited before, payer of a marked-fake chat). Not sent since 2026-11-08 ' +
             '(no reader): reviewModel, riskReasons, imageSha256, ocr, time. ' +
@@ -30,7 +30,7 @@ export class PaymentProofsController {
             'the chat (same amount within 48 h; not two different real UTRs, not two printed clocks > 1 min apart), else null. ' +
             'A signal for a human check only: nothing is uncredited.',
     })
-    @ApiQuery({ name: 'since', required: false, description: 'ISO date; default now - 7 days (the TTL)' })
+    @ApiQuery({ name: 'since', required: false, description: 'ISO date; default now - 7 days (rows live 60 days)' })
     @ApiQuery({ name: 'client', required: false, description: 'clientId' })
     @ApiQuery({ name: 'chat', required: false, description: 'chatId: only this chat (counts too)' })
     @ApiQuery({ name: 'state', required: false, enum: PROOF_STATES, description: 'default all' })

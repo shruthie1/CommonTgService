@@ -5,7 +5,7 @@
  * tg-platform apps/tg-aut/src/payments/ladder.ts (DEMO_BALANCE, FULL_SHOW_ROWS -> owedShowCap). Keep them in step.
  */
 
-/** ladder.ts DEMO_BALANCE: the demo band kept when older genuine payments (outside the proofs' 7 days) exist. */
+/** ladder.ts DEMO_BALANCE: the demo band kept when older genuine payments (outside the proofs' 60 days) exist. */
 export const DEMO_BALANCE = 50;
 /** ladder.ts FULL_SHOW_ROWS (minHighest -> owedBelow), largest applicable row wins; 0 below 200. */
 const OWED_SHOW_ROWS: ReadonlyArray<readonly [number, number]> = [[200, 3], [250, 5], [350, 7], [600, 9]];

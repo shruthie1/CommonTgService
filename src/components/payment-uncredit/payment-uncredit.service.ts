@@ -35,9 +35,9 @@ export const PG_ROW_GRACE_MS = 60 * 60_000;
 /** A pending journal younger than this belongs to a request still running. */
 export const PENDING_STALE_MS = 2 * 60_000;
 /**
- * Proof rows expire after 7 days (paymentProofs createdAt TTL). Uncredit and Recredit keep their undo journal on the
- * row, so a row the TTL can remove mid-request is refused instead (owner 2026-11-21: keep the 7-day TTL, refuse rows
- * older than 6 days).
+ * Proof rows expire with the paymentProofs createdAt TTL: 7 days until scripts/payment-proof-store-cleanup.cjs (tg-platform)
+ * raises it, then 60 days. Uncredit and Recredit keep their undo journal on the row, so a row the TTL can remove
+ * mid-request is refused instead (owner 2026-11-21: refuse rows older than 6 days; safe under both TTL values).
  */
 export const PROOF_MAX_AGE_MS = 6 * 24 * 60 * 60_000;
 
@@ -122,7 +122,7 @@ export class PaymentUncreditService {
             { chatId: key.chatId, clientId: key.clientId, telegramMsgId: key.telegramMsgId },
             { projection: { shadow: 0, ocr: 0, imageHash: 0 }, limit: 2 },
         ).toArray() as unknown as ProofRow[];
-        if (!rows.length) throw new NotFoundException('no such proof (gone after the 7-day TTL?)');
+        if (!rows.length) throw new NotFoundException('no such proof');
         if (rows.length > 1) {
             // One greppable line per refusal (owner 2026-11-19); chat masked to the last 4.
             this.logger.warn(`[proof-lookup] ambiguous_proof client ${key.clientId} chat ****${String(key.chatId).slice(-4)} msg ${key.telegramMsgId}: 2+ rows (receiving accounts), refused 409`);
@@ -135,8 +135,8 @@ export class PaymentUncreditService {
     }
 
     /**
-     * Refuses a proof row the 7-day TTL may remove before the request ends (409 proof_too_old). One greppable line per
-     * branch, proof id masked to the chat's last 4.
+     * Refuses a proof row older than 6 days, which a 7-day TTL may remove before the request ends (409
+     * proof_too_old). One greppable line per branch, proof id masked to the chat's last 4.
      */
     private refuseIfTooOld(proof: ProofRow, action: 'uncredit' | 'recredit', nowMs: number): void {
         const masked = `${proof.clientId}-****${String(proof.chatId).slice(-4)}-${proof.telegramMsgId}`;

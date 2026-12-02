@@ -12,7 +12,7 @@ import { AskDecision, ChatUser, REVIEW_VIEWS, ReviewView, ReviewViews, buildView
 
 export const DEFAULT_LIMIT = 50;
 export const MAX_LIMIT = 100;
-/** The TTL is 7 days, so this is the whole collection by default. */
+/** The default list window: the last 7 days of the 60-day collection (rows live 60 days since 2026-12-01). */
 export const DEFAULT_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 /**
  * Rows read per list call (the review model needs the whole collection). Prod 2026-11-03: 1,756 rows in total at ~617 B,
@@ -120,7 +120,7 @@ export interface ListResult {
 type ChatEntry = { rows: Map<string, ChatUser>; marked: boolean; fakePaymentAt: Date | null };
 
 export interface ViewQuery { view?: string; client?: string; includeReviewed?: string }
-/** Most proofs one stamp call takes (a card shows a chat's 7 days of proofs). */
+/** Most proofs one stamp call takes (a card shows a chat's proofs). */
 export const MAX_STAMP_IDS = 200;
 export interface ViewResult {
     view: ReviewView;
@@ -291,7 +291,7 @@ export class PaymentProofsService {
 
     /** The shared whole-window data: cached, single-flight, stale-while-revalidate (see DEFAULT_LIST_CACHE_MS). */
     private async window(since: number, now: number): Promise<WindowData> {
-        // An explicit since older than the TTL widens the read (from = since); otherwise the window is the last 7 days.
+        // An explicit since older than 7 days widens the read (from = since); otherwise the window is the last 7 days.
         const wide = since < now - DEFAULT_WINDOW_MS;
         const ttl = listCacheMs();
         if (ttl <= 0) return this.loadWindow(wide ? since : now - DEFAULT_WINDOW_MS, now);
@@ -323,7 +323,7 @@ export class PaymentProofsService {
     }
 
     private async loadWindow(from: number, now: number): Promise<WindowData> {
-        // The whole collection (7-day TTL) is read so the review model (signals across chats, per-day thresholds) does
+        // The whole window (default 7 days of the 60-day collection) is read so the review model (signals across chats, per-day thresholds) does
         // not change with the filters; since / client / minAmount are applied in memory. createdAt range on tg-aut's
         // TTL index createdAt_ttl; no new index (prod 2026-11-03: 1,767 rows).
         const rows = await this.proofModel
@@ -508,7 +508,7 @@ export class PaymentProofsService {
         const filter = { chatId: id, $or: keys.map((k) => ({ clientId: k!.clientId, telegramMsgId: k!.telegramMsgId })) };
         const review: ProofReview = { decision, at: now };
         const res = await this.proofModel.updateMany(filter, { $set: { review } }).exec();
-        if (!res.matchedCount) throw new NotFoundException('no such proof of this chat (gone after the 7-day TTL?)');
+        if (!res.matchedCount) throw new NotFoundException('no such proof of this chat');
         await this.patchWindows(`stamp chat ${id}`, () => this.rereadChat(id));
         return { chatId: id, decision, stamped: res.matchedCount };
     }

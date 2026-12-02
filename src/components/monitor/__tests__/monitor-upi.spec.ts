@@ -300,6 +300,9 @@ describe('GET /monitor/upi-revenue', () => {
     const res: any = await svc.upiRevenue('today');
     const proofRead = reads.find((r) => r.coll === 'paymentProofs');
     expect(Date.now() - proofRead.filter.servedAt.$gte.getTime()).toBeGreaterThan(6 * 86_400_000);
+    // Rows live 60 days (owner 2026-12-01): the read is by servedAt only; a createdAt bound would drop a row
+    // served days after it was created.
+    expect(proofRead.filter.createdAt).toBeUndefined();
     expect(res.total.rupees).toBe(70);
     expect(res.nameMatched).toEqual({ rupees: 70, credits: 1 });
     expect(res.rows.find((r: any) => r.id === '****gh9q@paytm')).toMatchObject({ rupees: 70, nameRupees: 70 });
