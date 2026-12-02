@@ -1598,7 +1598,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
         // Closest to the floor first (owner 2026-12-02): finish accounts instead of spreading joins thin.
         const warming = ranked
             .filter((entry) => !isRecovery(entry.doc))
-            .sort((a, b) => (this.joinsLeftToFloor(a.doc.channels) - this.joinsLeftToFloor(b.doc.channels)) || (a.rank - b.rank))
+            .sort((a, b) => (this.joinOrderKey(a.doc.channels) - this.joinOrderKey(b.doc.channels)) || (a.rank - b.rank))
             .map((entry) => entry.doc);
         const reserve = Math.ceil((Math.max(0, slots) * this.JOIN_RECOVERY_SHARE_PCT) / 100);
         const supplyReserve = Math.ceil((Math.max(0, slots) * this.JOIN_SUPPLY_SHARE_PCT) / 100);
@@ -1623,11 +1623,27 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
     }
 
     /**
-     * Round order: fewest joins left to the floor first (owner 2026-12-02), supply senders last.
+     * Join order key: fewest joins left first, but an account already at or above the floor
+     * (0 left) goes after every account below it. Promote growing joins up to channelTarget (350)
+     * past its 230 floor; without this those accounts took the front of each round.
+     */
+    protected joinOrderKey(channels: number | null | undefined): number {
+        const left = this.joinsLeftToFloor(channels);
+        return left > 0 ? left : Number.MAX_SAFE_INTEGER;
+    }
+
+    /** A growing account whose live count reached channelTarget needs no joins (stored count was stale). */
+    protected isGrowingAtTarget(doc: Pick<BaseClientDocument, 'warmupPhase'>, channels: number): boolean {
+        return doc.warmupPhase === WarmupPhase.GROWING && channels >= this.config.channelTarget;
+    }
+
+    /**
+     * Round order: fewest joins left to the floor first (owner 2026-12-02), accounts at or above
+     * the floor after those, supply senders last.
      * A mobile with no known count sorts as 0 channels. Ties keep queue order.
      */
     protected orderJoinRound(keys: string[]): string[] {
-        const left = (mobile: string) => this.joinsLeftToFloor(this.joinCandidateChannels.get(mobile));
+        const left = (mobile: string) => this.joinOrderKey(this.joinCandidateChannels.get(mobile));
         const supply = (mobile: string) => (this.supplyMobiles.has(mobile) ? 1 : 0);
         return keys
             .map((mobile, index) => ({ mobile, index }))
@@ -1716,6 +1732,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
                     }
                     continue;
                 }
+                if (this.isGrowingAtTarget(doc, channels.ids.length)) continue;
 
                 if (channels.canSendFalseCount < 10) {
                     const remaining = this.config.maxChannelJoinsPerDay - this.getDailyJoinCount(doc.mobile);
@@ -1902,6 +1919,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
                     }
                     continue;
                 }
+                if (this.isGrowingAtTarget(document, channels.ids.length)) continue;
 
                 if (channels.canSendFalseCount < 10) {
                     const excludedIds = this.getJoinedChannelIdsFromInfo(channels);

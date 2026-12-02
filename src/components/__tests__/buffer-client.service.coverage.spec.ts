@@ -748,23 +748,20 @@ describe('BufferClientService coverage', () => {
             (service as any).isJoinChannelProcessing = false;
         });
 
-        it('runs an all-clients sweep and uses channelsService for high-channel accounts', async () => {
-            // No clientId → joinScopeClientId null + "all" logging (1414/1425).
-            // >=220 channels → channelsService.getActiveChannels branch (1448-1450 false side).
+        it('an all-clients sweep skips a growing account at or above the 200 floor (buffer channelTarget = floor, 2026-12-02)', async () => {
+            // No clientId → joinScopeClientId null + "all" logging. The >=220 candidate branch is promote-only now.
             await service.create(makeBufferClientData({ mobile: '15551600010', channels: 240, status: 'active', clientId: 'test-client-1' }));
             await BufferClientModel.collection.updateMany({ mobile: { $in: ['15551600010'] } }, { $set: { warmupPhase: WarmupPhase.GROWING } }); // only growing+ joins (2026-11-21)
             jest.spyOn(service as any, 'createTimeout').mockImplementation(() => 1 as any);
-            jest.spyOn(connectionManager, 'getClient').mockResolvedValue({ client: {} } as any);
+            const getClient = jest.spyOn(connectionManager, 'getClient').mockResolvedValue({ client: {} } as any);
             jest.spyOn(connectionManager, 'unregisterClient').mockResolvedValue();
-            jest.spyOn(channelInfoModule, 'channelInfo').mockResolvedValue({
-                ids: new Array(230).fill('c'), canSendFalseCount: 0, canSendFalseChats: [],
-            } as any);
             const highChannelSpy = jest.fn().mockResolvedValue([{ channelId: 'h1', username: 'h1', canSendMsgs: true }]);
             channelsService.getActiveChannels = highChannelSpy;
 
-            const result = await service.joinchannelForBufferClients(true);
-            expect(highChannelSpy).toHaveBeenCalled();
-            expect(result).toContain('Buffer Join queued');
+            await service.joinchannelForBufferClients(true);
+            expect(getClient).not.toHaveBeenCalled();
+            expect(highChannelSpy).not.toHaveBeenCalled();
+            expect((service as any).joinChannelMap.size).toBe(0);
         });
 
         it('sweeps below-floor ready buffer clients but not ready clients already at the floor', async () => {
@@ -1727,19 +1724,17 @@ describe('BufferClientService coverage', () => {
             expect(getClientSpy).not.toHaveBeenCalled();
         });
 
-        it('uses channelsService for accounts at/above 220 channels (line 795)', async () => {
+        it('refill skips a growing account at or above the 200 floor (buffer channelTarget = floor, 2026-12-02)', async () => {
             await service.create(makeBufferClientData({ mobile: '15553100010', channels: 240, status: 'active', clientId: 'test-client-1' }));
             await BufferClientModel.collection.updateMany({ mobile: { $in: ['15553100010'] } }, { $set: { warmupPhase: WarmupPhase.GROWING } }); // only growing+ joins (2026-11-21)
-            jest.spyOn(connectionManager, 'getClient').mockResolvedValue({ client: {} } as any);
+            const getClient = jest.spyOn(connectionManager, 'getClient').mockResolvedValue({ client: {} } as any);
             jest.spyOn(connectionManager, 'unregisterClient').mockResolvedValue();
-            jest.spyOn(channelInfoModule, 'channelInfo').mockResolvedValue({
-                ids: new Array(230).fill('c'), canSendFalseCount: 0, canSendFalseChats: [],
-            } as any);
             const highSpy = jest.fn().mockResolvedValue([{ channelId: 'h', username: 'h', canSendMsgs: true }]);
             channelsService.getActiveChannels = highSpy;
             const added = await service.refillJoinQueue('test-client-1');
-            expect(highSpy).toHaveBeenCalled();
-            expect(added).toBe(1);
+            expect(getClient).not.toHaveBeenCalled();
+            expect(highSpy).not.toHaveBeenCalled();
+            expect(added).toBe(0);
         });
 
         it('queues nothing once the per-day join cap is exhausted (line 792)', async () => {

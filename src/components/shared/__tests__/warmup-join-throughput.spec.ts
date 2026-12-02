@@ -583,6 +583,39 @@ describe('warm-up + join throughput (2026-11-21)', () => {
             expect(order).toEqual(['15579400002', '15579400003', '15579400001', '15579400004']);
         });
 
+        it('accounts at or above the floor wait behind accounts below it (promote growing can join past its floor)', async () => {
+            const map: Map<string, any[]> = (service as any).joinChannelMap;
+            const counts: Record<string, number> = { '15579410001': 255, '15579410002': 150, '15579410003': 190, '15579410004': 199 };
+            for (const m of Object.keys(counts)) {
+                map.set(m, [{ channelId: `c-${m}`, username: `u${m}`, canSendMsgs: true }]);
+                (service as any).joinCandidateChannels.set(m, counts[m]);
+            }
+            (service as any).supplyMobiles.add('15579410004');
+            jest.spyOn(service as any, 'readRoundSupplyHealth').mockResolvedValue(new Map());
+            jest.spyOn(connectionManager, 'unregisterClient').mockResolvedValue();
+            const order: string[] = [];
+            telegramService.tryJoiningChannel.mockImplementation(async (mobile: string) => { order.push(mobile); });
+
+            await (service as any).processJoinChannelSequentially();
+
+            expect(order).toEqual(['15579410003', '15579410002', '15579410001', '15579410004']);
+        });
+
+        it('buffer never queues a growing account at or above the 200 floor (stored or live count)', async () => {
+            await seed('15579420001', { warmupPhase: WarmupPhase.GROWING, channels: 205 });
+            await seed('15579420002', { warmupPhase: WarmupPhase.GROWING, channels: 190 });
+            await seed('15579420003', { warmupPhase: WarmupPhase.GROWING, channels: 150 });
+            const live: Record<string, number> = { '15579420001': 205, '15579420002': 200, '15579420003': 150 };
+            stubTelegram((m) => Array.from({ length: live[m] }, (_, i) => `id${i}`));
+
+            await service.refillJoinQueue();
+            expect([...(service as any).joinChannelMap.keys()]).toEqual(['15579420003']);
+
+            (service as any).joinChannelMap.clear();
+            await service.joinchannelForBufferClients(false);
+            expect([...(service as any).joinChannelMap.keys()]).toEqual(['15579420003']);
+        });
+
         it('keeps the order count current: joins made before a transient error still count', async () => {
             const map: Map<string, any[]> = (service as any).joinChannelMap;
             const ch = (n: number) => Array.from({ length: n }, (_, i) => ({ channelId: `t${i}`, username: `t${i}`, canSendMsgs: true }));

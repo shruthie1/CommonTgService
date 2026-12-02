@@ -145,7 +145,9 @@ export const BUFFER_PROFILE: Readonly<PoolProfile> = Object.freeze({
     legacyHealthyCap: 25,
     minTotalClients: 10,
     maxNewClientsPerTrigger: 10,
-    channelTarget: 350,
+    // = operationalFloor (owner 2026-12-02): a buffer account at the floor needs no joins.
+    // At 350, growing accounts past 200 took the front of each round (closest-first) for nothing.
+    channelTarget: 200,
     excludePrimaryMobiles: true,
     channelSupply: false,
     setAsRequiresClientId: true,

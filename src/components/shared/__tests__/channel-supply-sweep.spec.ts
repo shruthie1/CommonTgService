@@ -113,7 +113,7 @@ describe('channel supply in the promote join sweep', () => {
         expect(queries.length).toBeGreaterThanOrEqual(2);
         for (const q of queries) expect(q.channels).toBeUndefined();
         const buffer: any = new BufferClientService({} as any, {} as any, {} as any, {} as any, {} as any, {} as any, {} as any, {} as any, {} as any);
-        expect(buffer.getJoinCapacityEligibilityFilter().$or).toContainEqual({ warmupPhase: WarmupPhase.GROWING, channels: { $lt: 350 } });
+        expect(buffer.getJoinCapacityEligibilityFilter().$or).toContainEqual({ warmupPhase: WarmupPhase.GROWING, channels: { $lt: 200 } });
     });
 
     it('a runtime mobile with 3 low-try channels gets supply channels up to the target, rejoins first', async () => {

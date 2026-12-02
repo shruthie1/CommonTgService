@@ -1135,7 +1135,7 @@ describe('Service flow reliability', () => {
         // channelTarget caps the growing branch (2026-11-29: moved off the top level so promote supply senders can pass it).
         expect(capturedQuery?.channels).toBeUndefined();
         expect(capturedQuery?.$or).toEqual([
-            { warmupPhase: WarmupPhase.GROWING, channels: { $lt: 350 } },
+            { warmupPhase: WarmupPhase.GROWING, channels: { $lt: 200 } },
             {
                 warmupPhase: { $in: [WarmupPhase.MATURING, WarmupPhase.READY, WarmupPhase.SESSION_ROTATED] },
                 channels: { $lt: 200 },

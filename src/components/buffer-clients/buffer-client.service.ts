@@ -307,7 +307,7 @@ export class BufferClientService extends BaseClientService<BufferClientDocument>
             leaveChannelInterval: ONBOARDING_PACING.leaveChannelIntervalMs, // 120 s, shared (Q3)
             leaveChannelBatchSize: 10,
             channelProcessingDelay: 120000,             // 120s (redesigned from 20s)
-            channelTarget: BUFFER_PROFILE.channelTarget, // Must exceed buffer swap threshold (200+)
+            channelTarget: BUFFER_PROFILE.channelTarget, // = the 200 floor: growing joins stop at the swap threshold
             maxJoinsPerSession: 12,
             maxNewClientsPerTrigger: BUFFER_PROFILE.maxNewClientsPerTrigger,
             minTotalClients: BUFFER_PROFILE.minTotalClients,
