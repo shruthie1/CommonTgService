@@ -268,7 +268,8 @@ export class ChannelsService {
     return this.ChannelModel.find(query).exec();
   }
 
-  async getActiveChannels(limit = 50, skip = 0, notIds = []) {
+  /** opts.excludeJoinRequestRequired: leave out approval-only channels (buffer joins, 2026-12-04). */
+  async getActiveChannels(limit = 50, skip = 0, notIds = [], opts: { excludeJoinRequestRequired?: boolean } = {}) {
     if (limit <= 0) return [];
     const queryLimit = Math.min(Math.max(limit * 3, limit), 100);
 
@@ -295,7 +296,8 @@ export class ChannelsService {
             banned: { $ne: true },
             forbidden: { $ne: true },
             private: { $ne: true },
-            broadcast: { $ne: true }
+            broadcast: { $ne: true },
+            ...(opts.excludeJoinRequestRequired ? { joinRequestRequired: { $ne: true } } : {}),
           }
         ]
     }

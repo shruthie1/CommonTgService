@@ -32,6 +32,7 @@ import { fetchWithTimeout, parseError } from './utils';
 import { sendBotNotice } from './utils/bot-notice';
 import { sendNoticeBatched } from './utils/notice-batch';
 import { joinRowFromResponse } from './utils/channel-cycle';
+import { BUFFER_RECONNECT_RUN } from './components/shared/base-client.service';
 import { accountFacetReadCollectionOf } from './components/shared/account-facet-read';
 import { ACCOUNT_HEALTH_COLLECTION } from './components/shared/account-health';
 import {
@@ -217,7 +218,7 @@ export class AppService implements OnModuleInit, OnModuleDestroy {
   }
 
   async runBufferReconnectChecks(): Promise<void> {
-    await this.bufferClientService.runReconnectChecks();
+    await this.bufferClientService.runReconnectChecks(BUFFER_RECONNECT_RUN);
   }
 
   async updateBufferClientInfo(): Promise<void> {

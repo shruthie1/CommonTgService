@@ -122,9 +122,10 @@ export class ScheduledJobsService implements OnModuleInit, OnModuleDestroy {
     this.register('cms-buffer-join', '0 */3 * * *', () =>
       this.appService.joinBufferClients(),
     );
-    // Weekly reconnect (owner 2026-12-02): every buffer entry connected at least once a week, paced
-    // hourly on this process's join lane (BaseClientService.runReconnectChecks).
-    this.register('cms-buffer-reconnect', '17 * * * *', () =>
+    // Weekly reconnect (owner 2026-12-02): every buffer entry connected at least once a week, on this
+    // process's join lane (BaseClientService.runReconnectChecks). Every 4 h (owner 2026-12-04); each run
+    // stops at BUFFER_RECONNECT_TIME_LIMIT_MS (3 h 50 min), and a new run stops an old one still running.
+    this.register('cms-buffer-reconnect', '17 */4 * * *', () =>
       this.appService.runBufferReconnectChecks(),
     );
     // Postgres analytics health for YESTERDAY (IST): read-only counts, Telegram alert on a gap

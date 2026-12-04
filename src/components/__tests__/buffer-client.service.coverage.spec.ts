@@ -98,6 +98,7 @@ describe('BufferClientService coverage', () => {
             executeQuery: jest.fn(async () => []),
             countDocuments: jest.fn(async () => 0),
             expireAccount: jest.fn(async () => undefined),
+            findByMobileAnyStatus: jest.fn(async () => []),
         };
         clientService = {
             findAll: jest.fn(async () => [{ clientId: 'test-client-1', mobile: '15559999999' }]),

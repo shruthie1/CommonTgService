@@ -160,6 +160,7 @@ describe('pool onboarding parity (buffer vs promote)', () => {
         const clients = [{ clientId: CLIENT_ID, mobile: MAIN_MOBILE }];
         const usersService = {
             search: jest.fn(async (q: { mobile?: string }) => users.filter((u) => !q.mobile || u.mobile === q.mobile)),
+            findByMobileAnyStatus: jest.fn(async (mobile: string) => users.filter((u) => u.mobile === mobile)),
             executeQuery: jest.fn(async (q: any, _sort: any, limit?: number) => {
                 const nin: string[] = q?.mobile?.$nin || [];
                 const eq: string | undefined = typeof q?.mobile === 'string' ? q.mobile : undefined;

@@ -123,6 +123,18 @@ describe('getActiveChannels reads the flag first, regex only for legacy docs', (
     const ids = (await service.getActiveChannels(50, 0, ['nothing'])).map((c: any) => c.channelId);
     expect(ids).toEqual(['5004']);
   });
+
+  test('excludeJoinRequestRequired leaves out approval-only channels; without it they stay (buffer, 2026-12-04)', async () => {
+    await model.collection.insertMany([
+      { channelId: '5101', title: 'Open', username: 'open_a', nameDenied: false, ...eligible },
+      { channelId: '5102', title: 'Approval', username: 'appr_b', nameDenied: false, joinRequestRequired: true, ...eligible },
+      { channelId: '5103', title: 'Cleared', username: 'clear_c', nameDenied: false, joinRequestRequired: false, ...eligible },
+    ]);
+    const only = (await service.getActiveChannels(50, 0, [], { excludeJoinRequestRequired: true })).map((c: any) => c.channelId).sort();
+    const all = (await service.getActiveChannels(50, 0, [])).map((c: any) => c.channelId).sort();
+    expect(only).toEqual(['5101', '5103']);
+    expect(all).toEqual(['5101', '5102', '5103']);
+  });
 });
 
 describe('schema declares the partial join-candidates index', () => {

@@ -56,6 +56,7 @@ import {
     WarmupPhase,
     getWarmupPhaseAction,
     calculateWarmupPriority,
+    BUFFER_RECONNECT_RUN,
 } from '../shared/base-client.service';
 import { ClientHelperUtils } from '../shared/client-helper.utils';
 import { getWarmupActionDueAt, isWarmupSlotAction, type WarmupAction } from '../shared/warmup-phases';
@@ -1199,7 +1200,8 @@ export class BufferClientService extends BaseClientService<BufferClientDocument>
     async updateInfo() {
         // The live client mobiles are excluded in the query (not counted toward the 25).
         const primaryClientMobiles = await this.getPrimaryClientMobiles();
-        await this.runPeriodicHealthChecks(primaryClientMobiles);
+        // Same sizing as the 4-hourly cms-buffer-reconnect run: this run replaces the one in progress (newest wins).
+        await this.runPeriodicHealthChecks(primaryClientMobiles, BUFFER_RECONNECT_RUN);
         // Mains are skipped above: a failed cutover backup is retried here, only while the main's key is free.
         await this.repairInUseMainBackups();
     }

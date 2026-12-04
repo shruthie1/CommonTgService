@@ -88,6 +88,7 @@ describe('PromoteClientService coverage', () => {
             update: jest.fn(async () => 1),
             executeQuery: jest.fn(async () => []),
             expireAccount: jest.fn(async () => undefined),
+            findByMobileAnyStatus: jest.fn(async () => []),
         };
         clientService = {
             findAll: jest.fn(async () => [{ clientId: 'test-client-1', mobile: '15559999999' }]),
@@ -676,36 +677,43 @@ describe('PromoteClientService coverage', () => {
             expect(calledMobiles(spy)).toEqual(['15559640002']);
         });
 
-        it('one run at a time: the hourly job and updateInfo skip while a run is in progress', async () => {
+        it('newest run wins: the hourly job and updateInfo stop an older run between accounts, never during a check', async () => {
             await mk('15559645001');
             await mk('15559645002');
             let release!: () => void;
             let started = false;
+            let inCheck = 0;
+            let overlap = false;
             const spy = jest.spyOn(service as any, 'runHealthCheck').mockImplementation((async () => {
+                inCheck++;
+                if (inCheck > 1) overlap = true;
                 if (!started) {
                     started = true;
                     await new Promise<void>((resolve) => { release = resolve; });
                 }
+                inCheck--;
                 return { passed: true, performed: true, reason: 'ok' };
             }) as any);
             const logs: string[] = [];
             jest.spyOn((service as any).logger, 'log').mockImplementation((...args: unknown[]) => { logs.push(String(args[0])); });
-            pinQuota(1);
+            pinQuota(2);
 
             const first = service.runReconnectChecks();
             while (!started) await new Promise((r) => setTimeout(r, 5));
-            await expect(service.runReconnectChecks()).resolves.toEqual({ population: 0, due: 0, quota: 0, connected: 0, skipped: 0 });
-            await service.updateInfo();
+            const second = service.runReconnectChecks();
+            const third = service.updateInfo();
             release();
-            await first;
+            const [firstOut, secondOut] = await Promise.all([first, second, third]);
 
-            expect(spy).toHaveBeenCalledTimes(1);
-            expect(logs.filter((l) => l.startsWith('reconnect-check kind=skip'))).toEqual([
-                'reconnect-check kind=skip pool=promote reason=running',
-                'reconnect-check kind=skip pool=promote reason=running',
-            ]);
-            await service.updateInfo();
-            expect(spy).toHaveBeenCalledTimes(2);
+            // The first run finished its check in flight, then stopped; the second stopped before selecting;
+            // updateInfo (newest) ran its whole quota on a fresh list.
+            expect(firstOut).toEqual(expect.objectContaining({ connected: 1, reason: 'superseded' }));
+            expect(secondOut).toEqual(expect.objectContaining({ due: 0, connected: 0, reason: 'superseded' }));
+            expect(spy).toHaveBeenCalledTimes(3);
+            expect(overlap).toBe(false);
+            const runs = logs.filter((l) => l.startsWith('reconnect-check kind=run pool=promote'));
+            expect(runs.map((l) => l.match(/reason=(\w+)/)?.[1])).toEqual(['superseded', 'superseded', 'quota']);
+            expect(logs.filter((l) => l.startsWith('reconnect-check kind=skip'))).toEqual([]);
         });
 
         it('skips an entry whose check was attempted within 24 h', async () => {

@@ -42,6 +42,7 @@ class TestBaseService extends BaseClientService<BaseClientDocument> {
             update: jest.fn(async () => 1),
             replaceSessionOfRow: jest.fn(async () => true),
             liveRowHoldsSession: jest.fn(async () => true),
+            findByMobileAnyStatus: jest.fn(async (mobile: string) => [{ tgId: `tg-${mobile}`, mobile, session: `backup-${mobile}` }]),
         };
         const botsService = {
             sendMessageByCategory: jest.fn(async () => undefined),
@@ -143,7 +144,7 @@ function makeBufferService(bufferModel: any, clientsList: any[] = [{ clientId: '
     const svc = new BufferClientService(
         bufferModel as any,
         { hasActiveClientSetup: jest.fn(() => false) } as any,
-        {} as any,
+        { findByMobileAnyStatus: jest.fn(async () => []) } as any,
         { getActiveChannels: jest.fn().mockResolvedValue([]) } as any,
         { findAll: jest.fn().mockResolvedValue(clientsList) } as any,
         { getActiveChannels: jest.fn().mockResolvedValue([]) } as any,
@@ -1206,7 +1207,7 @@ describe('Service flow reliability', () => {
         // live config value so the test doesn't go stale when the daily cap is retuned.
         const expectedRemaining = service.config.maxChannelJoinsPerDay;
         expect(added).toBe(1);
-        expect(activeChannelsService.getActiveChannels).toHaveBeenCalledWith(expectedRemaining, 0, ['existing-1', 'existing-2']);
+        expect(activeChannelsService.getActiveChannels).toHaveBeenCalledWith(expectedRemaining, 0, ['existing-1', 'existing-2'], { excludeJoinRequestRequired: true });
         expect((service as any).joinChannelMap.get('919990011111')).toEqual([{ channelId: 'new-1', username: 'new-1', canSendMsgs: true }]);
     });
 

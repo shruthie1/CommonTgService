@@ -403,23 +403,61 @@ describe('8. backup is kept alive and recreated, never a dependency', () => {
         const svc = svcWith([{ mobile: M, session: 'dead-backup-X', tgId: '77', expired: true }]);
         const login = jest.spyOn(svc as any, 'createDistinctSessionString').mockResolvedValue('fresh-Z');
         (svc as any).usersService.replaceSessionOfRow = jest.fn(async () => true);
-        (svc as any).healthCheckBackupBudget = { left: 5 };
+        const budget = { left: 5 };
         const results: string[] = [];
-        for (let i = 0; i < 6; i++) results.push(await svc.repairExpiredBackup(M, POOL, fakeClient() as any, { budget: (svc as any).healthCheckBackupBudget }));
+        for (let i = 0; i < 6; i++) results.push(await svc.repairExpiredBackup(M, POOL, fakeClient() as any, { budget }));
         expect(login).toHaveBeenCalledTimes(5);
         expect(results.slice(-1)).toEqual(['deferred']);
     });
 
-    it('M5: runPeriodicHealthChecks sets a budget of 5 for the run and clears it after', async () => {
+    it('M5: runPeriodicHealthChecks gives each run its own budget of 5, passed to every check of that run', async () => {
         const svc = svcWith([]);
-        const seen: unknown[] = [];
-        jest.spyOn(svc as any, 'selectReconnectCandidates').mockResolvedValue({ population: 1, due: [{ mobile: M }] });
+        const seen: Array<{ left: number } | undefined> = [];
+        jest.spyOn(svc as any, 'selectReconnectCandidates').mockResolvedValue({ population: 2, due: [{ mobile: M }, { mobile: `${M}9` }] });
+        jest.spyOn(svc as any, 'reconnectQuotaFor').mockReturnValue(2);
         jest.spyOn(svc as any, 'getReconnectBusyMobiles').mockReturnValue(new Set());
         jest.spyOn(svc as any, 'isReconnectStillDue').mockResolvedValue(true);
-        jest.spyOn(svc as any, 'runHealthCheck').mockImplementation(async () => { seen.push({ ...(svc as any).healthCheckBackupBudget }); return { passed: true, performed: true, reason: 'ok' }; });
+        jest.spyOn(svc as any, 'runHealthCheck').mockImplementation(async (_m: unknown, opts: any) => {
+            seen.push(opts?.backupBudget);
+            opts.backupBudget.left--; // one backup login used
+            return { passed: true, performed: true, reason: 'ok' };
+        });
         await (svc as any).runPeriodicHealthChecks();
-        expect(seen).toEqual([{ left: 5 }]);
+        await (svc as any).runPeriodicHealthChecks();
+        // Run 1: one budget object shared by its two checks (5 -> 3). Run 2: a fresh object, untouched by run 1.
+        expect(seen[0]).toBe(seen[1]);
+        expect(seen[2]).toBe(seen[3]);
+        expect(seen[0]).not.toBe(seen[2]);
+        expect(seen.map((b) => b?.left)).toEqual([3, 3, 3, 3]);
         expect((svc as any).healthCheckBackupBudget).toBeUndefined();
+    });
+
+    it('M5: a newer overlapping run never resets the older run\'s budget', async () => {
+        const svc = svcWith([]);
+        const budgets: Array<{ left: number }> = [];
+        let release!: () => void;
+        jest.spyOn(svc as any, 'selectReconnectCandidates').mockResolvedValue({ population: 1, due: [{ mobile: M }] });
+        jest.spyOn(svc as any, 'reconnectQuotaFor').mockReturnValue(1);
+        jest.spyOn(svc as any, 'getReconnectBusyMobiles').mockReturnValue(new Set());
+        jest.spyOn(svc as any, 'isReconnectStillDue').mockResolvedValue(true);
+        jest.spyOn(svc as any, 'runHealthCheck').mockImplementation(async (_m: unknown, opts: any) => {
+            budgets.push(opts.backupBudget);
+            if (budgets.length === 1) {
+                opts.backupBudget.left = 0; // run 1 spent its budget
+                await new Promise<void>((resolve) => { release = resolve; });
+            }
+            return { passed: true, performed: true, reason: 'ok' };
+        });
+        const first = (svc as any).runPeriodicHealthChecks();
+        while (budgets.length === 0) await new Promise((r) => setImmediate(r));
+        const second = (svc as any).runPeriodicHealthChecks();
+        release();
+        await first;
+        await second;
+        expect(budgets).toHaveLength(2);
+        expect(budgets[0].left).toBe(0);
+        expect(budgets[1]).not.toBe(budgets[0]);
+        expect(budgets[1].left).toBe(5);
     });
 
     it('pool check: no live backup -> a fresh one on the open pool client; the backup key is never connected', async () => {

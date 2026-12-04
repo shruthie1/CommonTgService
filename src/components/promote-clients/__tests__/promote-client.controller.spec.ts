@@ -27,6 +27,7 @@ function makeStub() {
     update: jest.fn(),
     createOrUpdate: jest.fn(),
     healDeadSessions: jest.fn(),
+    repairBackupForMobile: jest.fn(),
     remove: jest.fn(),
     executeQuery: jest.fn(),
     refreshProfilePhotosOnDemand: jest.fn(),
@@ -213,6 +214,14 @@ describe('PromoteClientController', () => {
     stub.createOrUpdate.mockResolvedValue({});
     await controller.createOrUpdate('111', { channels: 5 } as any);
     expect(stub.createOrUpdate).toHaveBeenCalledWith('111', { channels: 5 });
+  });
+
+  it('repairBackup → repairBackupForMobile, confirm only when the query says true (same as the buffer route)', async () => {
+    stub.repairBackupForMobile.mockResolvedValue({ result: 'repaired' });
+    expect(await controller.repairBackup('111', 'true')).toEqual({ result: 'repaired' });
+    expect(stub.repairBackupForMobile).toHaveBeenLastCalledWith('111', { confirm: true });
+    await controller.repairBackup('111');
+    expect(stub.repairBackupForMobile).toHaveBeenLastCalledWith('111', { confirm: false });
   });
 
   describe('healDeadSessions (fire-and-forget)', () => {

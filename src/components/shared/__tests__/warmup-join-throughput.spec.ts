@@ -71,7 +71,7 @@ describe('warm-up + join throughput (2026-11-21)', () => {
         service = new BufferClientService(
             BufferClientModel as any,
             telegramService,
-            { search: jest.fn(async () => []), update: jest.fn(async () => 1) } as any,
+            { search: jest.fn(async () => []), update: jest.fn(async () => 1), findByMobileAnyStatus: jest.fn(async () => []) } as any,
             activeChannelsService as any,
             {
                 findAll: jest.fn(async () => [{ clientId: 'test-client-1', mobile: '15559999999' }]),

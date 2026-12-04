@@ -11,7 +11,11 @@
 import { Connection, Model } from 'mongoose';
 import { BufferClient, BufferClientSchema } from '../../buffer-clients/schemas/buffer-client.schema';
 import { BufferClientService } from '../../buffer-clients/buffer-client.service';
-import { WarmupPhase, reconnectQuota, RECONNECT_DUE_MS, RECONNECT_MAX_PER_RUN } from '../base-client.service';
+import {
+    WarmupPhase, reconnectQuota, RECONNECT_DUE_MS, RECONNECT_MAX_PER_RUN,
+    BUFFER_RECONNECT_RUN, BUFFER_RECONNECT_MAX_PER_RUN, BUFFER_RECONNECT_TIME_LIMIT_MS, BUFFER_RECONNECT_WINDOW_HOURS,
+} from '../base-client.service';
+import { maskMobile } from '../../monitor/monitor-util';
 import {
     MongoTestContext, startMongo, stopMongo,
     makeBufferClientData, resetCounter,
@@ -72,7 +76,7 @@ describe('join turn + weekly reconnect (2026-12-02)', () => {
         service = new BufferClientService(
             BufferClientModel as any,
             telegramService,
-            { search: jest.fn(async () => []), update: jest.fn(async () => 1) } as any,
+            { search: jest.fn(async () => []), update: jest.fn(async () => 1), findByMobileAnyStatus: jest.fn(async () => []) } as any,
             activeChannelsService as any,
             {
                 findAll: jest.fn(async () => [{ clientId: 'test-client-1', mobile: MAIN }]),
@@ -171,6 +175,59 @@ describe('join turn + weekly reconnect (2026-12-02)', () => {
 
             expect(telegramService.tryJoiningChannel).not.toHaveBeenCalled();
             expect((service as any).joinChannelMap.has('15580300001')).toBe(false);
+        });
+
+        it('every users row expired: the turn skips it with no connect, one backup_expired warning a day', async () => {
+            await seed('15580230001', { warmupPhase: WarmupPhase.GROWING, channels: 100 });
+            await seed('15580230002', { warmupPhase: WarmupPhase.GROWING, channels: 120 });
+            const getClient = stubTelegram(() => ids(120));
+            const users = (service as any).usersService;
+            users.findByMobileAnyStatus.mockImplementation(async (mobile: string) => mobile === '15580230001'
+                ? [{ mobile, expired: true }, { mobile, expired: true }]
+                : [{ mobile, expired: true }, { mobile, expired: false }]);
+
+            await service.refillJoinQueue();
+            await (service as any).processJoinChannelSequentially();
+            await service.refillJoinQueue();
+            await (service as any).processJoinChannelSequentially();
+
+            // ...01 (all rows expired) is never connected; ...02 has one live row and connects as before.
+            expect(getClient.mock.calls.map(([m]) => m)).not.toContain('15580230001');
+            expect(getClient.mock.calls.map(([m]) => m)).toContain('15580230002');
+            expect((service as any).joinChannelMap.has('15580230001')).toBe(false);
+            expect(line('users-session kind=backup_expired')).toEqual([
+                `users-session kind=backup_expired pool=buffer mobile=${maskMobile('15580230001')} rows=2 action=skip_join_turn`,
+            ]);
+        });
+
+        it('no users rows at all is not the expired case: the turn still tries to connect', async () => {
+            await seed('15580240001', { warmupPhase: WarmupPhase.GROWING, channels: 100 });
+            const getClient = stubTelegram(() => ids(100));
+            await service.refillJoinQueue();
+            await (service as any).processJoinChannelSequentially();
+            expect(getClient).toHaveBeenCalledWith('15580240001', expect.anything());
+            expect(line('users-session kind=backup_expired')).toHaveLength(0);
+        });
+
+        it('buffer never tries an approval-only channel: flagged on the list or flagged since', async () => {
+            await seed('15580250001', { warmupPhase: WarmupPhase.GROWING, channels: 100 });
+            stubTelegram(() => ids(100));
+            activeChannelsService.getActiveChannels.mockResolvedValue([
+                { channelId: 'a1', username: 'a1', canSendMsgs: true, joinRequestRequired: true },
+                { channelId: 'a2', username: 'a2', canSendMsgs: true },
+                { channelId: 'a3', username: 'a3', canSendMsgs: true },
+            ]);
+            // a2 was flagged by another account's request after this list was built.
+            (activeChannelsService as any).findOne = jest.fn(async (id: string) => (id === 'a2'
+                ? { channelId: 'a2', username: 'a2', canSendMsgs: true, joinRequestRequired: true }
+                : null));
+            await service.refillJoinQueue();
+
+            await (service as any).processJoinChannelSequentially();
+
+            // The selection asks for approval-only channels to be left out.
+            expect(activeChannelsService.getActiveChannels).toHaveBeenCalledWith(expect.any(Number), 0, expect.any(Array), { excludeJoinRequestRequired: true });
+            expect(telegramService.tryJoiningChannel.mock.calls.map(([, ch]: any[]) => ch.channelId)).toEqual(['a3']);
         });
 
         it('an account retired or gone live after select is never connected at its turn', async () => {
@@ -319,36 +376,77 @@ describe('join turn + weekly reconnect (2026-12-02)', () => {
             expect(events).toEqual(['turn:join_start', 'turn:join_end', 'reconnect']);
         });
 
-        it('skips a run while the previous run in this process is still running, then runs again once it ends', async () => {
+        it('newest run wins: an old run stops between accounts, then the new run takes a fresh due list', async () => {
             await seed('15580800001', { warmupPhase: WarmupPhase.GROWING, lastConnectedAt: ago(9) });
             await seed('15580800002', { warmupPhase: WarmupPhase.GROWING, lastConnectedAt: ago(8) });
+            await seed('15580800003', { warmupPhase: WarmupPhase.GROWING, lastConnectedAt: ago(7) });
             let release!: () => void;
             let started = false;
-            const spy = jest.spyOn(service as any, 'runHealthCheck').mockImplementation((async () => {
+            const events: string[] = [];
+            const spy = jest.spyOn(service as any, 'runHealthCheck').mockImplementation((async (mobile: string) => {
+                events.push(`start:${mobile}`);
                 if (!started) {
                     started = true;
                     await new Promise<void>((resolve) => { release = resolve; });
                 }
+                // A real check stamps the connect, so the fresh list no longer holds it.
+                await BufferClientModel.collection.updateOne({ mobile }, { $set: { lastConnectedAt: new Date() } });
+                events.push(`end:${mobile}`);
                 return { passed: true, performed: true, reason: 'ok' };
             }) as any);
-            jest.spyOn(service as any, 'reconnectQuotaFor').mockReturnValue(1);
+            jest.spyOn(service as any, 'reconnectQuotaFor').mockReturnValue(3);
 
             const first = service.runReconnectChecks();
             while (!started) await new Promise((r) => setTimeout(r, 5));
-            const second = await service.runReconnectChecks();
-
-            expect(second).toEqual({ population: 0, due: 0, quota: 0, connected: 0, skipped: 0 });
-            expect(line('reconnect-check kind=skip')).toEqual(['reconnect-check kind=skip pool=buffer reason=running']);
-            expect(spy).toHaveBeenCalledTimes(1);
-
+            const second = service.runReconnectChecks();
+            for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
+            // The old run is mid-connect: it is not cut, and the new run has not connected anything.
+            expect(events).toEqual(['start:15580800001']);
             release();
-            await first;
-            expect(line('reconnect-check kind=run')).toHaveLength(1);
+            const [oldOut, newOut] = await Promise.all([first, second]);
 
-            // The guard clears when the run ends: the next hour runs normally.
-            await service.runReconnectChecks();
-            expect(spy).toHaveBeenCalledTimes(2);
-            expect(line('reconnect-check kind=run')).toHaveLength(2);
+            expect(oldOut).toEqual(expect.objectContaining({ due: 3, connected: 1, reason: 'superseded' }));
+            expect(newOut).toEqual(expect.objectContaining({ due: 2, connected: 2, reason: 'list_end' }));
+            expect(events).toEqual([
+                'start:15580800001', 'end:15580800001',
+                'start:15580800002', 'end:15580800002',
+                'start:15580800003', 'end:15580800003',
+            ]);
+            expect(spy).toHaveBeenCalledTimes(3);
+            const runs = line('reconnect-check kind=run');
+            expect(runs).toHaveLength(2);
+            expect(runs[0]).toMatch(/^reconnect-check kind=run pool=buffer population=3 due=3 quota=3 connected=1 failed=0 skipped=0 oldestDays=9\.0 elapsedS=\d+ reason=superseded$/);
+            expect(runs[1]).toContain('due=2 quota=3 connected=2 failed=0 skipped=0');
+            expect(runs[1]).toContain('reason=list_end');
+        });
+
+        it('stops at the time limit between accounts and logs the summary', async () => {
+            for (let i = 0; i < 5; i++) await seed(`1558082000${i}`, { warmupPhase: WarmupPhase.GROWING, lastConnectedAt: ago(7 + i) });
+            const spy = jest.spyOn(service as any, 'runHealthCheck').mockImplementation((async () => {
+                await new Promise((r) => setTimeout(r, 40));
+                return { passed: false, performed: true, reason: 'timeout' };
+            }) as any);
+
+            const out = await service.runReconnectChecks({ ...BUFFER_RECONNECT_RUN, timeLimitMs: 30 });
+
+            // The first check runs to its end (never cut mid-connect); the limit stops the run before the second.
+            expect(spy).toHaveBeenCalledTimes(1);
+            expect(out).toEqual(expect.objectContaining({ due: 5, connected: 0, failed: 1, skipped: 0, reason: 'time_limit' }));
+            const runs = line('reconnect-check kind=run');
+            expect(runs).toHaveLength(1);
+            expect(runs[0]).toContain('connected=0 failed=1 skipped=0');
+            expect(runs[0]).toContain('reason=time_limit');
+        });
+
+        it('logs the summary with reason=quota when the quota is reached first', async () => {
+            for (let i = 0; i < 3; i++) await seed(`1558083000${i}`, { warmupPhase: WarmupPhase.GROWING, lastConnectedAt: ago(7 + i) });
+            jest.spyOn(service as any, 'runHealthCheck').mockResolvedValue({ passed: true, performed: true, reason: 'ok' });
+            jest.spyOn(service as any, 'reconnectQuotaFor').mockReturnValue(2);
+
+            const out = await service.runReconnectChecks(BUFFER_RECONNECT_RUN);
+
+            expect(out).toEqual(expect.objectContaining({ connected: 2, reason: 'quota' }));
+            expect(line('reconnect-check kind=run')[0]).toContain('reason=quota');
         });
 
         it('clears the guard when a run throws, so the next hour still runs', async () => {
@@ -362,6 +460,8 @@ describe('join turn + weekly reconnect (2026-12-02)', () => {
 
             expect(spy).toHaveBeenCalledTimes(1);
             expect(line('reconnect-check kind=skip')).toHaveLength(0);
+            // The failed run still logged its summary.
+            expect(line('reconnect-check kind=run')[0]).toContain('reason=error');
         });
     });
 
@@ -376,6 +476,28 @@ describe('join turn + weekly reconnect (2026-12-02)', () => {
             // Measured 2026-12-04: each check waits ~7.5 min for a join turn; 7 x 7.5 = 52.5 min < 55.
             expect(RECONNECT_MAX_PER_RUN * 7.5).toBeLessThanOrEqual(55);
             expect(RECONNECT_DUE_MS).toBe(6 * DAY);
+        });
+
+        it('buffer: every 4 h, 4x the cap, quota scaled to the 4 h window, time limit under 4 h', () => {
+            expect(BUFFER_RECONNECT_WINDOW_HOURS).toBe(4);
+            expect(BUFFER_RECONNECT_MAX_PER_RUN).toBe(80);
+            expect(BUFFER_RECONNECT_TIME_LIMIT_MS).toBe((3 * 60 + 50) * 60 * 1000);
+            expect(BUFFER_RECONNECT_TIME_LIMIT_MS).toBeLessThan(4 * 60 * 60 * 1000);
+            const q = (pop: number, due: number) => reconnectQuota(pop, due, BUFFER_RECONNECT_MAX_PER_RUN, BUFFER_RECONNECT_WINDOW_HOURS);
+            expect(q(605, 0)).toBe(17); // 605 x 4 / 144
+            expect(q(605, 60)).toBe(20); // 60 x 4 / 12
+            expect(q(605, 1000)).toBe(80);
+        });
+
+        it('a buffer run sizes its quota from BUFFER_RECONNECT_RUN', async () => {
+            const ago = (days: number) => new Date(Date.now() - days * DAY);
+            for (let i = 0; i < 30; i++) await BufferClientModel.collection.insertOne({ ...makeBufferClientData({ mobile: `1558091${String(i).padStart(4, '0')}`, status: 'active', clientId: 'test-client-1' }), warmupPhase: WarmupPhase.GROWING, lastConnectedAt: ago(8) } as any);
+            jest.spyOn(service as any, 'runHealthCheck').mockResolvedValue({ passed: true, performed: true, reason: 'ok' });
+
+            const out = await service.runReconnectChecks(BUFFER_RECONNECT_RUN);
+
+            // max(ceil(30 x 4 / 144), ceil(30 x 4 / 12)) = 10; the hourly default would be 3.
+            expect(out).toEqual(expect.objectContaining({ population: 30, due: 30, quota: 10, connected: 10, reason: 'quota' }));
         });
 
         it('the run uses that capped quota', async () => {

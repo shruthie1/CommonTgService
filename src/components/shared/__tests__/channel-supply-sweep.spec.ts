@@ -61,7 +61,7 @@ function makePromote(docs: any[], opts: { health?: any[] | Error; lowTry?: numbe
     const svc: any = new PromoteClientService(
         model,
         { hasActiveClientSetup: jest.fn(() => false), tryJoiningChannel: jest.fn(async () => undefined), getChannelInfo: jest.fn(async () => ({ ids: [] })) } as any,
-        {} as any,
+        { findByMobileAnyStatus: jest.fn(async () => []) } as any,
         active as any,
         { findAll: jest.fn().mockResolvedValue([]) } as any,
         { getActiveChannels: jest.fn().mockResolvedValue([]) } as any,

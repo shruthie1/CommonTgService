@@ -423,12 +423,21 @@ export class ActiveChannelsService {
     }
   }
 
-  async getActiveChannels(limit = this.DEFAULT_LIMIT, skip = this.DEFAULT_SKIP, notIds: string[] = []): Promise<ActiveChannel[]> {
+  /**
+   * opts.excludeJoinRequestRequired: leave out approval-only channels (joinRequestRequired: true). Buffer joins
+   * pass it (2026-12-04): a join request never adds a channel and ends that account's turn.
+   */
+  async getActiveChannels(
+    limit = this.DEFAULT_LIMIT,
+    skip = this.DEFAULT_SKIP,
+    notIds: string[] = [],
+    opts: { excludeJoinRequestRequired?: boolean } = {},
+  ): Promise<ActiveChannel[]> {
     try {
       if (limit <= 0) return [];
       const queryLimit = Math.min(Math.max(limit * 3, limit), 100);
 
-      const query = this.buildJoinBaseQuery(notIds);
+      const query = this.buildJoinBaseQuery(notIds, opts);
 
       const prior = await this.channelIntelligenceReadService.getFleetPrior();
 
@@ -495,7 +504,7 @@ export class ActiveChannelsService {
   }
 
   /** The joinable-channel filter shared by every join selection (getActiveChannels, getChannelSupplyCandidates). */
-  private buildJoinBaseQuery(notIds: string[]): Record<string, unknown> {
+  private buildJoinBaseQuery(notIds: string[], opts: { excludeJoinRequestRequired?: boolean } = {}): Record<string, unknown> {
     const negativePattern = ActiveChannelsService.JOIN_NEGATIVE_KEYWORDS.join('|');
     return {
       $and: [
@@ -522,6 +531,7 @@ export class ActiveChannelsService {
           forbidden: { $ne: true },
           private: { $ne: true },
           broadcast: { $ne: true },
+          ...(opts.excludeJoinRequestRequired ? { joinRequestRequired: { $ne: true } } : {}),
         },
       ],
     };

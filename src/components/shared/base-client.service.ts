@@ -305,13 +305,52 @@ export const RECONNECT_DUE_MS = 6 * 24 * 60 * 60 * 1000;
 export const RECONNECT_MAX_PER_RUN = 7;
 
 /**
- * Connects per hourly reconnect run: the population spread over 144 h (6 days), or the due backlog
- * over 12 h, whichever is larger; at most RECONNECT_MAX_PER_RUN. The 12 h backlog term
- * keeps any due entry under 7 days after a burst (a restart, a backlog at launch).
+ * Connects per reconnect run of `windowHours`: the population spread over 144 h (6 days), or the due
+ * backlog over 12 h, whichever is larger, times the hours the run covers; at most `cap`. The 12 h
+ * backlog term keeps any due entry under 7 days after a burst (a restart, a backlog at launch).
  */
-export function reconnectQuota(population: number, due: number, cap: number = RECONNECT_MAX_PER_RUN): number {
-    return Math.min(cap, Math.max(Math.ceil(population / 144), Math.ceil(due / 12)));
+export function reconnectQuota(population: number, due: number, cap: number = RECONNECT_MAX_PER_RUN, windowHours = 1): number {
+    return Math.min(cap, Math.max(Math.ceil((population * windowHours) / 144), Math.ceil((due * windowHours) / 12)));
 }
+
+/** Buffer reconnect runs every 4 h (owner 2026-12-04): cms-buffer-reconnect cron `17 *\/4 * * *`. */
+export const BUFFER_RECONNECT_WINDOW_HOURS = 4;
+/** Owner 2026-12-04: 4x the old hourly cap of 20, for the 4 h window. The time limit usually ends the run first. */
+export const BUFFER_RECONNECT_MAX_PER_RUN = 80;
+/** A buffer run stops at 3 h 50 min, so it ends before the next 4-hourly run starts. */
+export const BUFFER_RECONNECT_TIME_LIMIT_MS = (3 * 60 + 50) * 60 * 1000;
+
+/** How one reconnect run is sized. Defaults: hourly window, RECONNECT_MAX_PER_RUN, no time limit. */
+export interface ReconnectRunOptions {
+    cap?: number;
+    windowHours?: number;
+    timeLimitMs?: number;
+}
+
+export const BUFFER_RECONNECT_RUN: Readonly<ReconnectRunOptions> = Object.freeze({
+    cap: BUFFER_RECONNECT_MAX_PER_RUN,
+    windowHours: BUFFER_RECONNECT_WINDOW_HOURS,
+    timeLimitMs: BUFFER_RECONNECT_TIME_LIMIT_MS,
+});
+
+/** Why a reconnect run ended: quota reached, due list done, time limit, a newer run started, or a throw. */
+export type ReconnectStopReason = 'quota' | 'list_end' | 'time_limit' | 'superseded' | 'error';
+
+export interface ReconnectRunResult {
+    population: number;
+    due: number;
+    quota: number;
+    /** Checks that connected and passed. */
+    connected: number;
+    /** Checks that connected (or tried) and failed. connected + failed counts toward the quota. */
+    failed: number;
+    skipped: number;
+    elapsedMs: number;
+    reason: ReconnectStopReason;
+}
+
+/** Counters one run fills as it goes; oldestLastConnect: undefined = no due entry, 0 = never connected. */
+type ReconnectRunStats = Omit<ReconnectRunResult, 'elapsedMs' | 'reason'> & { oldestLastConnect: number | undefined };
 
 export abstract class BaseClientService<TDoc extends BaseClientDocument> implements OnModuleInit, OnModuleDestroy {
     protected readonly logger: Logger;
@@ -1695,6 +1734,12 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
                 this.removeFromJoinMap(mobile);
                 return;
             }
+            // The turn connects on the users session; with every users row expired that connect can only
+            // throw "User not found". Skip without connecting (2026-12-04: 19 promote accounts did that every round).
+            if (await this.hasOnlyExpiredUsersRows(mobile)) {
+                this.removeFromJoinMap(mobile);
+                return;
+            }
             const phase = current.warmupPhase ?? this.joinCandidatePhase.get(mobile);
             if (phase) this.joinCandidatePhase.set(mobile, phase);
             client = await connectionManager.getClient(mobile, { autoDisconnect: false, handler: false });
@@ -1735,6 +1780,26 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
                 await this.deactivateClient(mobile, reason, { permanent: true });
             }
         }
+    }
+
+    /** Last `users-session kind=backup_expired` warning per mobile: at most one a day per process. */
+    private readonly backupExpiredWarnedAt = new Map<string, number>();
+
+    /**
+     * True when the mobile has users rows and every one is expired: a default connect (users session)
+     * cannot work. No rows at all is not this case (false). Warns once a day per mobile; the fix is
+     * POST /{buffer,promote}clients/repairBackup/:mobile.
+     */
+    protected async hasOnlyExpiredUsersRows(mobile: string): Promise<boolean> {
+        const rows = (await this.usersService.findByMobileAnyStatus(mobile)) ?? [];
+        if (rows.length === 0 || !rows.every((row) => row?.expired === true)) return false;
+        const now = Date.now();
+        const last = this.backupExpiredWarnedAt.get(mobile);
+        if (last === undefined || now - last >= this.ONE_DAY_MS) {
+            this.backupExpiredWarnedAt.set(mobile, now);
+            this.logger.warn(`users-session kind=backup_expired pool=${this.clientType} mobile=${maskMobile(mobile)} rows=${rows.length} action=skip_join_turn`);
+        }
+        return true;
     }
 
     /**
@@ -2527,84 +2592,120 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
     }
 
     /** Connects for this run (reconnectQuota); a method so a test can pin it. */
-    protected reconnectQuotaFor(population: number, due: number): number {
-        return reconnectQuota(population, due);
+    protected reconnectQuotaFor(population: number, due: number, opts: ReconnectRunOptions = {}): number {
+        return reconnectQuota(population, due, opts.cap ?? RECONNECT_MAX_PER_RUN, opts.windowHours ?? 1);
     }
 
-    /** Hourly weekly-reconnect run (scheduled per pool on the process that runs its joins). */
-    async runReconnectChecks(): Promise<{ population: number; due: number; quota: number; connected: number; skipped: number }> {
+    /**
+     * Weekly-reconnect run (scheduled per pool on the process that runs its joins). Buffer passes
+     * BUFFER_RECONNECT_RUN (every 4 h); promote runs hourly with the defaults.
+     */
+    async runReconnectChecks(opts: ReconnectRunOptions = {}): Promise<ReconnectRunResult> {
         const mains = this.poolProfile.excludePrimaryMobiles ? await this.getPrimaryClientMobiles() : new Set<string>();
-        return this.runPeriodicHealthChecks(mains);
+        return this.runPeriodicHealthChecks(mains, opts);
     }
 
-    /** True while a reconnect run (hourly job or updateInfo) is in progress in this process. */
-    protected isReconnectCheckRunning = false;
+    /** The reconnect run in progress in this process (scheduled job or updateInfo), if any. */
+    private currentReconnectRun: { abort: AbortController; done: Promise<void> } | undefined;
 
     /**
      * The one periodic health check = the weekly reconnect (owner 2026-12-02). Connects due entries
      * oldest first, up to the run quota, each through runHealthCheck (in-use key and CMS lease guards,
      * lastChecked / lastConnectedAt stamps, backup repair). Each check takes the process lane, so it
      * waits for a join turn in progress and the round waits for it.
+     *
+     * Newest run wins (owner 2026-12-04): a new run stops the one in progress at its next safe point
+     * (between accounts, never during a connect), waits for it to end, then selects a fresh due list.
+     * A run also stops at opts.timeLimitMs. Every run logs one `reconnect-check kind=run` line at its end.
      */
-    protected async runPeriodicHealthChecks(extraExcludedMobiles: Iterable<string> = []): Promise<{ population: number; due: number; quota: number; connected: number; skipped: number }> {
-        // One run at a time per process (2026-12-04): a run still waiting for the lane when the next
-        // hour fires would otherwise overlap it, and overlapping runs never finish.
-        if (this.isReconnectCheckRunning) {
-            this.logger.log(`reconnect-check kind=skip pool=${this.clientType} reason=running`);
-            return { population: 0, due: 0, quota: 0, connected: 0, skipped: 0 };
-        }
-        this.isReconnectCheckRunning = true;
-        // M5: at most BACKUP_LOGINS_PER_RUN new backup logins per run (each is a Telegram login on a pool account).
-        this.healthCheckBackupBudget = { left: BACKUP_LOGINS_PER_RUN };
+    protected async runPeriodicHealthChecks(extraExcludedMobiles: Iterable<string> = [], opts: ReconnectRunOptions = {}): Promise<ReconnectRunResult> {
+        const startedAt = Date.now();
+        const previous = this.currentReconnectRun;
+        const abort = new AbortController();
+        let finish!: () => void;
+        const done = new Promise<void>((resolve) => { finish = resolve; });
+        this.currentReconnectRun = { abort, done };
+        // M5: at most BACKUP_LOGINS_PER_RUN new backup logins per run (each is a Telegram login on a pool
+        // account). Owned by this run, so a newer run never resets it.
+        const backupBudget = { left: BACKUP_LOGINS_PER_RUN };
+        const stats: ReconnectRunStats = { population: 0, due: 0, quota: 0, connected: 0, failed: 0, skipped: 0, oldestLastConnect: undefined };
+        let reason: ReconnectStopReason = 'error';
         try {
-            return await this.runPeriodicHealthChecksInner(extraExcludedMobiles);
+            if (previous) {
+                previous.abort.abort();
+                await previous.done;
+            }
+            reason = await this.runPeriodicHealthChecksInner(Array.from(extraExcludedMobiles), opts, abort.signal, startedAt, backupBudget, stats);
+            const { oldestLastConnect: _oldest, ...counts } = stats;
+            return { ...counts, elapsedMs: Date.now() - startedAt, reason };
         } finally {
-            this.healthCheckBackupBudget = undefined;
-            this.isReconnectCheckRunning = false;
+            if (this.currentReconnectRun?.abort === abort) this.currentReconnectRun = undefined;
+            const oldestDays = stats.oldestLastConnect === undefined
+                ? 'none'
+                : stats.oldestLastConnect === 0 ? 'never' : ((Date.now() - stats.oldestLastConnect) / this.ONE_DAY_MS).toFixed(1);
+            this.logger.log(
+                `reconnect-check kind=run pool=${this.clientType} population=${stats.population} due=${stats.due} quota=${stats.quota} ` +
+                `connected=${stats.connected} failed=${stats.failed} skipped=${stats.skipped} oldestDays=${oldestDays} ` +
+                `elapsedS=${Math.round((Date.now() - startedAt) / 1000)} reason=${reason}`,
+            );
+            finish();
         }
     }
 
-    /** M5: set for the length of one periodic health-check run; unset = no cap (operator single-account check). */
-    protected healthCheckBackupBudget: { left: number } | undefined;
     /** Codex b2-r3 P2: last mobile a capped healDeadSessions run reached; the next run starts after it. */
     protected healCursor: string | undefined;
     /** Codex b2-r5 P2: last mobile a capped repairInUseMainBackups run attempted; the next run starts after it. */
     protected mainBackupCursor: string | undefined;
 
-    private async runPeriodicHealthChecksInner(extraExcludedMobiles: Iterable<string>): Promise<{ population: number; due: number; quota: number; connected: number; skipped: number }> {
-        const excluded = Array.from(extraExcludedMobiles);
+    /** Fills `stats` as it goes (the caller logs them even on a throw); returns why the run stopped. */
+    private async runPeriodicHealthChecksInner(
+        excluded: string[],
+        opts: ReconnectRunOptions,
+        signal: AbortSignal,
+        startedAt: number,
+        backupBudget: { left: number },
+        stats: ReconnectRunStats,
+    ): Promise<ReconnectStopReason> {
+        const deadline = opts.timeLimitMs !== undefined ? startedAt + opts.timeLimitMs : Infinity;
+        // Safe points only: before selection, after the pause between accounts, and after taking the lane.
+        const stopNow = (): ReconnectStopReason | undefined =>
+            signal.aborted ? 'superseded' : Date.now() >= deadline ? 'time_limit' : undefined;
+        let stop = stopNow();
+        if (stop) return stop;
         const { population, due } = await this.selectReconnectCandidates(excluded);
-        const quota = this.reconnectQuotaFor(population, due.length);
-        let connected = 0;
-        let skipped = 0;
+        stats.population = population;
+        stats.due = due.length;
+        stats.quota = this.reconnectQuotaFor(population, due.length, opts);
+        const oldest = due[0];
+        stats.oldestLastConnect = oldest
+            ? Math.max(
+                ClientHelperUtils.getTimestamp(oldest.lastConnectedAt) || 0,
+                ClientHelperUtils.getTimestamp(oldest.lastChecked) || 0,
+                ClientHelperUtils.getTimestamp(oldest.organicActivityAt) || 0,
+            )
+            : undefined;
         for (const doc of due) {
-            if (connected >= quota) break;
-            if (connected + skipped > 0) {
+            if (stats.connected + stats.failed >= stats.quota) return 'quota';
+            if (stats.connected + stats.failed + stats.skipped > 0) {
                 await sleep(ClientHelperUtils.gaussianRandom(16000, 2500, 12000, 20000));
             }
+            stop = stopNow();
+            if (stop) return stop;
             const releaseLane = await this.acquireLane();
             try {
-                if (this.getReconnectBusyMobiles().has(doc.mobile)) { skipped++; continue; }
-                if (!(await this.isReconnectStillDue(doc.mobile, excluded))) { skipped++; continue; }
-                const result = await this.runHealthCheck(doc.mobile);
-                if (result.performed) connected++; else skipped++;
+                stop = stopNow();
+                if (stop) return stop;
+                if (this.getReconnectBusyMobiles().has(doc.mobile)) { stats.skipped++; continue; }
+                if (!(await this.isReconnectStillDue(doc.mobile, excluded))) { stats.skipped++; continue; }
+                const result = await this.runHealthCheck(doc.mobile, { backupBudget });
+                if (!result.performed) stats.skipped++;
+                else if (result.passed) stats.connected++;
+                else stats.failed++;
             } finally {
                 releaseLane();
             }
         }
-        const oldest = due[0];
-        const oldestDays = oldest
-            ? ((Date.now() - Math.max(
-                ClientHelperUtils.getTimestamp(oldest.lastConnectedAt) || 0,
-                ClientHelperUtils.getTimestamp(oldest.lastChecked) || 0,
-                ClientHelperUtils.getTimestamp(oldest.organicActivityAt) || 0,
-            )) / this.ONE_DAY_MS)
-            : 0;
-        this.logger.log(
-            `reconnect-check kind=run pool=${this.clientType} population=${population} due=${due.length} quota=${quota} ` +
-            `connected=${connected} skipped=${skipped} oldestDays=${oldest && oldestDays < 10_000 ? oldestDays.toFixed(1) : (oldest ? 'never' : 'none')}`,
-        );
-        return { population, due: due.length, quota, connected, skipped };
+        return stats.connected + stats.failed >= stats.quota ? 'quota' : 'list_end';
     }
 
     protected async performHealthCheck(mobile: string, lastChecked: number, now: number): Promise<{ passed: boolean; performed: boolean }> {
@@ -2644,7 +2745,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
     /** One health-check connect, no interval gate. `poolSessionOnly`: no pool session means skip, not users session. */
     protected async runHealthCheck(
         mobile: string,
-        opts: { poolSessionOnly?: boolean } = {},
+        opts: { poolSessionOnly?: boolean; backupBudget?: { left: number } } = {},
     ): Promise<{ passed: boolean; performed: boolean; reason: string; permanent?: boolean }> {
         let telegramClient: TelegramManager | null = null;
         // The health check tests the POOL session: the key the live process runs on and the only one whose
@@ -2699,7 +2800,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
             });
             this.logger.debug(`Health check passed for ${maskMobile(mobile)}`);
             // Separate step, never part of the verdict: keep the users backup working (still under the lease).
-            if (poolSession && telegramClient?.client) await this.ensureBackupOnPoolClient(mobile, poolSession, telegramClient.client);
+            if (poolSession && telegramClient?.client) await this.ensureBackupOnPoolClient(mobile, poolSession, telegramClient.client, opts.backupBudget);
             await sleep(5000);
             return { passed: true, performed: true, reason: poolSession ? 'pool_session_ok' : 'users_session_ok' };
         } catch (error) {
@@ -2731,9 +2832,10 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
      * -> log in a fresh one on this client (owner 2026-11-30). The backup keepalive itself is the users maintenance
      * job (account-maintenance.service.ts), not this check. Never throws, never touches the pool doc.
      */
-    protected async ensureBackupOnPoolClient(mobile: string, poolSession: string, poolClient: TelegramClient): Promise<void> {
+    protected async ensureBackupOnPoolClient(mobile: string, poolSession: string, poolClient: TelegramClient, budget?: { left: number }): Promise<void> {
         try {
-            const result = await this.repairExpiredBackup(mobile, poolSession, poolClient, this.healthCheckBackupBudget ? { budget: this.healthCheckBackupBudget } : {});
+            // budget: the calling reconnect run's M5 cap; unset = no cap (operator single-account check).
+            const result = await this.repairExpiredBackup(mobile, poolSession, poolClient, budget ? { budget } : {});
             if (result !== 'repaired' && result !== 'none_needed') this.logger.warn(`users-session kind=backup_retry_needed mobile=${maskMobile(mobile)} reason=${result}`);
         } catch (error) {
             this.logger.warn(`users-session kind=backup_retry_needed mobile=${maskMobile(mobile)} reason=error: ${parseError(error, `backupEnsure:${maskMobile(mobile)}`, false).message.split('\n')[0].slice(0, 120)}`);
@@ -3677,7 +3779,8 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
 
     /**
      * Join candidates for one mobile: skips channels with a live join request for this mobile,
-     * and orders approval-only channels after instant-join channels.
+     * and orders approval-only channels after instant-join channels. Buffer leaves approval-only
+     * channels out (2026-12-04): a request never adds a channel and ends the account's turn.
      */
     protected async fetchJoinCandidates(
         mobile: string,
@@ -3691,10 +3794,16 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
         this.joinPendingSkipped += pending.length;
         const notIds = pending.length ? Array.from(new Set([...excludedIds, ...pending])) : excludedIds;
         // Curated activeChannels pool until 220, then the broader channels collection.
+        const selectOpts = { excludeJoinRequestRequired: this.skipsApprovalOnlyChannels() };
         const result: (Channel | ActiveChannel)[] = currentChannels < 220
-            ? await this.activeChannelsService.getActiveChannels(capped, 0, notIds)
-            : await this.channelsService.getActiveChannels(capped, 0, notIds);
+            ? await this.activeChannelsService.getActiveChannels(capped, 0, notIds, selectOpts)
+            : await this.channelsService.getActiveChannels(capped, 0, notIds, selectOpts);
         return this.orderInstantJoinFirst<Channel | ActiveChannel>(result);
+    }
+
+    /** Buffer join turns never try approval-only channels (2026-12-04). Promote keeps trying them last. */
+    protected skipsApprovalOnlyChannels(): boolean {
+        return this.clientType === 'buffer';
     }
 
     /** Stable reorder: channels flagged joinRequestRequired go after instant-join channels. */
@@ -3819,6 +3928,14 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
                     try {
                         activeChannel = await this.activeChannelsService.findOne(currentChannel.channelId);
                     } catch { /* ignore */ }
+
+                    // Approval-only (flagged when the list was built, or since by another account's request):
+                    // buffer skips it with no Telegram call. Supply turns keep their own order.
+                    if (!isSupplyTurn && this.skipsApprovalOnlyChannels()
+                        && (currentChannel.joinRequestRequired === true || activeChannel?.joinRequestRequired === true)) {
+                        this.logger.debug(`Skipping approval-only channel ${currentChannel.channelId || currentChannel.username || 'unknown'} for ${maskMobile(mobile)}`);
+                        continue;
+                    }
 
                     if (activeChannel && !this.isJoinableChannelCandidate(activeChannel)) {
                         this.logger.debug(`Skipping unsafe active channel ${currentChannel.channelId}`);

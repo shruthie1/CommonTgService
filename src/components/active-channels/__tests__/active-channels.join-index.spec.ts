@@ -79,4 +79,32 @@ describe('activeChannels join-candidates index', () => {
     expect(scans).toEqual(['join_candidates_participants']);
     expect(cursor.executionStats.totalDocsExamined).toBeLessThanOrEqual(200);
   });
+
+  test('excludeJoinRequestRequired leaves out approval-only channels and still uses the index (buffer, 2026-12-04)', async () => {
+    await model.collection.deleteMany({});
+    const docs = Array.from({ length: 400 }, (_, i) => ({
+      channelId: String(200000 + i), title: `Desi chat ${i}`, username: `desi_b${i}`,
+      canSendMsgs: i % 2 === 0, participantsCount: i % 2 === 0 ? 5000 : 50,
+      banned: false, forbidden: false, private: false, broadcast: false,
+      // 150 of the 200 candidates need approval; 50 are instant-join.
+      ...(i % 8 !== 0 ? { joinRequestRequired: true } : {}),
+    }));
+    await model.collection.insertMany(docs);
+    const service = new ActiveChannelsService(model, {} as any, readStub as any);
+
+    const spy = jest.spyOn(model, 'aggregate');
+    const buffer = await service.getActiveChannels(100, 0, [], { excludeJoinRequestRequired: true });
+    const [pipeline, options] = spy.mock.calls[0] as [any[], any];
+    spy.mockRestore();
+    const promote = await service.getActiveChannels(100, 0, []);
+
+    expect(buffer).toHaveLength(50);
+    expect(buffer.every((c: any) => c.joinRequestRequired !== true)).toBe(true);
+    // Without the option (promote) the flagged channels stay in.
+    expect(promote.some((c: any) => c.joinRequestRequired === true)).toBe(true);
+
+    const explain = await model.collection.aggregate(pipeline, options).explain('executionStats');
+    const cursor = explain.stages ? explain.stages[0].$cursor : explain;
+    expect(indexScans(cursor.queryPlanner.winningPlan)).toEqual(['join_candidates_participants']);
+  });
 });
