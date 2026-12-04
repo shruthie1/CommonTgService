@@ -297,13 +297,19 @@ export const HEAL_DEFAULT_LIMIT = 50;
  * is 6 days old, so the hourly runs reach it before 7 days.
  */
 export const RECONNECT_DUE_MS = 6 * 24 * 60 * 60 * 1000;
+/**
+ * Most connects per hourly reconnect run (2026-12-04). Each check waits for the join lane, about one
+ * join turn (~7.5 min measured on cms), so 7 x 7.5 = 52.5 min fits the hour. Weekly guarantee:
+ * 7 x 168 runs = 1,176 connects/week, against 605 buffer and 315 promote entries.
+ */
+export const RECONNECT_MAX_PER_RUN = 7;
 
 /**
  * Connects per hourly reconnect run: the population spread over 144 h (6 days), or the due backlog
- * over 12 h, whichever is larger; at most HEALTH_CHECK_CONNECTIONS_PER_RUN. The 12 h backlog term
+ * over 12 h, whichever is larger; at most RECONNECT_MAX_PER_RUN. The 12 h backlog term
  * keeps any due entry under 7 days after a burst (a restart, a backlog at launch).
  */
-export function reconnectQuota(population: number, due: number, cap: number = HEALTH_CHECK_CONNECTIONS_PER_RUN): number {
+export function reconnectQuota(population: number, due: number, cap: number = RECONNECT_MAX_PER_RUN): number {
     return Math.min(cap, Math.max(Math.ceil(population / 144), Math.ceil(due / 12)));
 }
 
@@ -2447,8 +2453,6 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
 
     // ---- Health Check (redesigned: organic activity instead of SetPrivacy) ----
 
-    /** Per-run health-check connects (owner 2026-10-27; was 25). */
-    protected readonly PERIODIC_HEALTH_CHECK_LIMIT = HEALTH_CHECK_CONNECTIONS_PER_RUN;
     /** A failed health check is not retried for this long (both runs, every tier). */
     protected readonly HEALTH_CHECK_RETRY_AFTER_MS = 24 * 60 * 60 * 1000;
 
@@ -2524,7 +2528,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
 
     /** Connects for this run (reconnectQuota); a method so a test can pin it. */
     protected reconnectQuotaFor(population: number, due: number): number {
-        return reconnectQuota(population, due, this.PERIODIC_HEALTH_CHECK_LIMIT);
+        return reconnectQuota(population, due);
     }
 
     /** Hourly weekly-reconnect run (scheduled per pool on the process that runs its joins). */
@@ -2533,6 +2537,9 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
         return this.runPeriodicHealthChecks(mains);
     }
 
+    /** True while a reconnect run (hourly job or updateInfo) is in progress in this process. */
+    protected isReconnectCheckRunning = false;
+
     /**
      * The one periodic health check = the weekly reconnect (owner 2026-12-02). Connects due entries
      * oldest first, up to the run quota, each through runHealthCheck (in-use key and CMS lease guards,
@@ -2540,12 +2547,20 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
      * waits for a join turn in progress and the round waits for it.
      */
     protected async runPeriodicHealthChecks(extraExcludedMobiles: Iterable<string> = []): Promise<{ population: number; due: number; quota: number; connected: number; skipped: number }> {
+        // One run at a time per process (2026-12-04): a run still waiting for the lane when the next
+        // hour fires would otherwise overlap it, and overlapping runs never finish.
+        if (this.isReconnectCheckRunning) {
+            this.logger.log(`reconnect-check kind=skip pool=${this.clientType} reason=running`);
+            return { population: 0, due: 0, quota: 0, connected: 0, skipped: 0 };
+        }
+        this.isReconnectCheckRunning = true;
         // M5: at most BACKUP_LOGINS_PER_RUN new backup logins per run (each is a Telegram login on a pool account).
         this.healthCheckBackupBudget = { left: BACKUP_LOGINS_PER_RUN };
         try {
             return await this.runPeriodicHealthChecksInner(extraExcludedMobiles);
         } finally {
             this.healthCheckBackupBudget = undefined;
+            this.isReconnectCheckRunning = false;
         }
     }
 

@@ -11,7 +11,7 @@
 import { Connection, Model } from 'mongoose';
 import { BufferClient, BufferClientSchema } from '../../buffer-clients/schemas/buffer-client.schema';
 import { BufferClientService } from '../../buffer-clients/buffer-client.service';
-import { WarmupPhase, reconnectQuota, RECONNECT_DUE_MS } from '../base-client.service';
+import { WarmupPhase, reconnectQuota, RECONNECT_DUE_MS, RECONNECT_MAX_PER_RUN } from '../base-client.service';
 import {
     MongoTestContext, startMongo, stopMongo,
     makeBufferClientData, resetCounter,
@@ -318,20 +318,79 @@ describe('join turn + weekly reconnect (2026-12-02)', () => {
 
             expect(events).toEqual(['turn:join_start', 'turn:join_end', 'reconnect']);
         });
+
+        it('skips a run while the previous run in this process is still running, then runs again once it ends', async () => {
+            await seed('15580800001', { warmupPhase: WarmupPhase.GROWING, lastConnectedAt: ago(9) });
+            await seed('15580800002', { warmupPhase: WarmupPhase.GROWING, lastConnectedAt: ago(8) });
+            let release!: () => void;
+            let started = false;
+            const spy = jest.spyOn(service as any, 'runHealthCheck').mockImplementation((async () => {
+                if (!started) {
+                    started = true;
+                    await new Promise<void>((resolve) => { release = resolve; });
+                }
+                return { passed: true, performed: true, reason: 'ok' };
+            }) as any);
+            jest.spyOn(service as any, 'reconnectQuotaFor').mockReturnValue(1);
+
+            const first = service.runReconnectChecks();
+            while (!started) await new Promise((r) => setTimeout(r, 5));
+            const second = await service.runReconnectChecks();
+
+            expect(second).toEqual({ population: 0, due: 0, quota: 0, connected: 0, skipped: 0 });
+            expect(line('reconnect-check kind=skip')).toEqual(['reconnect-check kind=skip pool=buffer reason=running']);
+            expect(spy).toHaveBeenCalledTimes(1);
+
+            release();
+            await first;
+            expect(line('reconnect-check kind=run')).toHaveLength(1);
+
+            // The guard clears when the run ends: the next hour runs normally.
+            await service.runReconnectChecks();
+            expect(spy).toHaveBeenCalledTimes(2);
+            expect(line('reconnect-check kind=run')).toHaveLength(2);
+        });
+
+        it('clears the guard when a run throws, so the next hour still runs', async () => {
+            await seed('15580810001', { warmupPhase: WarmupPhase.GROWING, lastConnectedAt: ago(9) });
+            const select = jest.spyOn(service as any, 'selectReconnectCandidates').mockRejectedValueOnce(new Error('db down'));
+            await expect(service.runReconnectChecks()).rejects.toThrow('db down');
+            select.mockRestore();
+            const spy = jest.spyOn(service as any, 'runHealthCheck').mockResolvedValue({ passed: true, performed: true, reason: 'ok' });
+
+            await service.runReconnectChecks();
+
+            expect(spy).toHaveBeenCalledTimes(1);
+            expect(line('reconnect-check kind=skip')).toHaveLength(0);
+        });
     });
 
     describe('reconnect pace', () => {
-        it('quota = max(population / 144 h, due / 12 h), capped at 20 per run', () => {
-            expect(reconnectQuota(607, 0)).toBe(5);
-            expect(reconnectQuota(316, 0)).toBe(3);
-            expect(reconnectQuota(607, 190)).toBe(16);
-            expect(reconnectQuota(607, 1000)).toBe(20);
+        it('quota = max(population / 144 h, due / 12 h), capped at 7 per run (fits the hour)', () => {
+            expect(reconnectQuota(605, 0)).toBe(5);
+            expect(reconnectQuota(315, 0)).toBe(3);
+            expect(reconnectQuota(605, 60)).toBe(5);
+            expect(reconnectQuota(605, 190)).toBe(7);
+            expect(reconnectQuota(605, 1000)).toBe(7);
+            expect(RECONNECT_MAX_PER_RUN).toBe(7);
+            // Measured 2026-12-04: each check waits ~7.5 min for a join turn; 7 x 7.5 = 52.5 min < 55.
+            expect(RECONNECT_MAX_PER_RUN * 7.5).toBeLessThanOrEqual(55);
             expect(RECONNECT_DUE_MS).toBe(6 * DAY);
         });
 
-        it('hourly oldest-first runs at that pace connect every entry within 7 days, from any start', () => {
-            // 607 entries with last connects spread over the past 30 days (worst case: all overdue).
-            const N = 607;
+        it('the run uses that capped quota', async () => {
+            const ago = (days: number) => new Date(Date.now() - days * DAY);
+            for (let i = 0; i < 200; i++) await BufferClientModel.collection.insertOne({ ...makeBufferClientData({ mobile: `1558090${String(i).padStart(4, '0')}`, status: 'active', clientId: 'test-client-1' }), warmupPhase: WarmupPhase.GROWING, lastConnectedAt: ago(8) } as any);
+            const spy = jest.spyOn(service as any, 'runHealthCheck').mockResolvedValue({ passed: true, performed: true, reason: 'ok' });
+
+            const out = await service.runReconnectChecks();
+
+            expect(out).toEqual(expect.objectContaining({ population: 200, due: 200, quota: 7, connected: 7 }));
+            expect(spy).toHaveBeenCalledTimes(7);
+        });
+
+        it.each([605, 315])('hourly oldest-first runs at that pace connect all %i entries within 7 days, from any start', (N) => {
+            // N entries with last connects spread over the past 30 days (worst case: all overdue).
             const HOUR = 60 * 60 * 1000;
             let now = 0;
             const last = Array.from({ length: N }, (_, i) => now - ((i * 30 * DAY) / N));

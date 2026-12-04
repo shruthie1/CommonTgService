@@ -676,6 +676,38 @@ describe('PromoteClientService coverage', () => {
             expect(calledMobiles(spy)).toEqual(['15559640002']);
         });
 
+        it('one run at a time: the hourly job and updateInfo skip while a run is in progress', async () => {
+            await mk('15559645001');
+            await mk('15559645002');
+            let release!: () => void;
+            let started = false;
+            const spy = jest.spyOn(service as any, 'runHealthCheck').mockImplementation((async () => {
+                if (!started) {
+                    started = true;
+                    await new Promise<void>((resolve) => { release = resolve; });
+                }
+                return { passed: true, performed: true, reason: 'ok' };
+            }) as any);
+            const logs: string[] = [];
+            jest.spyOn((service as any).logger, 'log').mockImplementation((...args: unknown[]) => { logs.push(String(args[0])); });
+            pinQuota(1);
+
+            const first = service.runReconnectChecks();
+            while (!started) await new Promise((r) => setTimeout(r, 5));
+            await expect(service.runReconnectChecks()).resolves.toEqual({ population: 0, due: 0, quota: 0, connected: 0, skipped: 0 });
+            await service.updateInfo();
+            release();
+            await first;
+
+            expect(spy).toHaveBeenCalledTimes(1);
+            expect(logs.filter((l) => l.startsWith('reconnect-check kind=skip'))).toEqual([
+                'reconnect-check kind=skip pool=promote reason=running',
+                'reconnect-check kind=skip pool=promote reason=running',
+            ]);
+            await service.updateInfo();
+            expect(spy).toHaveBeenCalledTimes(2);
+        });
+
         it('skips an entry whose check was attempted within 24 h', async () => {
             await mk('15559650001');
             await mk('15559650002');
