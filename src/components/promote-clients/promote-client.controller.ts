@@ -45,6 +45,13 @@ export class PromoteClientController {
     return this.clientService.create(createClientDto);
   }
 
+  @Get('authorizations/:mobile')
+  @ApiOperation({ summary: 'List Telegram sessions on the pool key (read-only)', description: 'GetAuthorizations only, on an idle active promote pool account that is not a main. No users.session fallback, no write, no retire. IP masked to 2 octets, no auth hash.' })
+  @ApiParam({ name: 'mobile', description: 'Mobile number', required: true })
+  async poolAuthorizations(@Param('mobile') mobile: string) {
+    return this.clientService.poolAuthorizations(mobile);
+  }
+
   @Get('search')
   @ApiOperation({ summary: 'Search promote clients', description: 'Searches promote client records by supported fields.' })
   @ApiQuery({ name: 'mobile', required: false, description: 'Mobile number' })

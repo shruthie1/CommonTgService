@@ -64,6 +64,7 @@ import { accountRoleEventsCollectionOf, classifyRoleEventReason, recordAccountRo
 import { accountFacetReadCollectionOf, type AccountHealthView } from './account-facet-read';
 import { ACCOUNT_HEALTH_COLLECTION } from './account-health';
 import { checkPoolSessionInUse } from './pool-session-in-use';
+import { listPoolAuthorizations, type PoolAuthorizationsResult } from './pool-authorizations';
 import { decidePoolRetire, evidenceFromError, isAccountWideReason, isDuplicateKeyCollision, isSessionScopedReason, retireEvidenceFor, retireGuardLine, sameSessionKey, withFailedSession, type RetireEvidence } from './session-retire-guard';
 import { acquireCmsPoolLease, type CmsLeaseAcquire, type CmsPoolLease, type LeaseDb } from './cms-pool-lease';
 import { createNewSession as createNewSessionFromContext } from '../Telegram/manager/auth-operations';
@@ -2911,6 +2912,35 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
     /** CMS lease on this mobile's pool key (cms-pool-lease.ts). Held / unreadable: { ok: false }, do not connect. */
     protected acquirePoolLease(mobile: string): Promise<CmsLeaseAcquire> {
         return acquireCmsPoolLease((this.model as unknown as { db?: LeaseDb })?.db, mobile, { logger: this.logger });
+    }
+
+    /**
+     * Read-only session list on the pool key (pool-authorizations.ts, owner 2026-12-07). Connects like
+     * client-operations.createClient (generateTGConfig profile, pool session) but outside the connection manager,
+     * whose connect-error path expires the account. No write, no retire.
+     */
+    async poolAuthorizations(mobile: string): Promise<PoolAuthorizationsResult> {
+        const result = await listPoolAuthorizations(mobile, {
+            findPoolDoc: (m) => this.findOne(m, false) as Promise<{ mobile?: string | null; session?: string | null; status?: string | null; inUse?: boolean | null } | null>,
+            primaryMobiles: () => this.getPrimaryClientMobiles(),
+            poolKeyBusy: (m, doc) => checkPoolSessionInUse((this.model as unknown as { db?: ParkedGuardDb })?.db, m, doc),
+            acquireLease: (m) => this.acquirePoolLease(m),
+            endLease: (lease, teardownOk, m) => this.endPoolLease(lease, teardownOk, m),
+            createClient: async (m, poolSession) => {
+                const { apiId, apiHash, params } = await generateTGConfig(m);
+                // Same identity profile as client-operations.createClient; retries off: one connect, one request.
+                const client = new TelegramClient(new StringSession(poolSession), apiId, apiHash, {
+                    ...params, connectionRetries: 1, requestRetries: 1, autoReconnect: false, floodSleepThreshold: 0,
+                });
+                return {
+                    connect: () => client.connect(),
+                    getAuthorizations: () => client.invoke(new Api.account.GetAuthorizations()) as unknown as Promise<{ authorizations: Array<Record<string, unknown>> }>,
+                    destroy: () => client.destroy(),
+                };
+            },
+        });
+        this.logger.log(`pool-authorizations ${this.clientType} mobile=${maskMobile(mobile)} ok=${result.ok}${result.ok === true ? ` sessions=${result.sessions.length}` : ` refused=${result.refused ?? '-'} error=${result.error ?? '-'}`}`);
+        return result;
     }
 
     // ---- Warmup Step Execution ----
