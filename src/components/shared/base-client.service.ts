@@ -1449,7 +1449,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
     }
 
     /** Mobiles that own a client channel (clientChannels). Kept out of join selection; reconnect still checks them. */
-    protected getChannelOwnerMobiles(): Promise<Set<string>> {
+    getChannelOwnerMobiles(): Promise<Set<string>> {
         return readChannelOwnerMobiles((this.model as unknown as { db?: DbLike })?.db);
     }
 

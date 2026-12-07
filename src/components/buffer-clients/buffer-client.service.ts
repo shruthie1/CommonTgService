@@ -1305,6 +1305,7 @@ export class BufferClientService extends BaseClientService<BufferClientDocument>
             capFor: (clientId) => capPerClient?.get(clientId) ?? this.MAX_HEALTHY_BUFFER_CLIENTS_PER_CLIENT,
             maxNewPerRun: this.config.maxNewClientsPerTrigger,
             inactiveSince: ClientHelperUtils.getDateStringDaysAgo(this.INACTIVE_USER_CUTOFF_DAYS, this.ONE_DAY_MS),
+            ownerMobiles: () => this.getChannelOwnerMobiles(),
             enrolOne: (document, clientId, availableDate) => this.createBufferClientFromUser(document, clientId, availableDate),
         });
     }

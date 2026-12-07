@@ -16,6 +16,7 @@ describe('AccountMaintenanceService lifecycle ownership', () => {
     };
     const bufferClientService = {
       findAll: jest.fn().mockResolvedValue([{ mobile: '10000000001' }]),
+      getChannelOwnerMobiles: jest.fn().mockResolvedValue(new Set<string>()),
     };
     const promoteClientService = {
       findAll: jest.fn().mockResolvedValue([

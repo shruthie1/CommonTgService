@@ -16,6 +16,7 @@ import { getTelegramChannelLiveFacts } from '../../utils/telegram-utils/channel-
 import { isEligibleDiscoveredChannel } from './channel-eligibility';
 import { containsToken } from '../../components/shared/session-retire-guard';
 import { ClientChannelsService } from '../../components/client-channels/client-channels.service';
+import { canonMobile, ownerMobileForms } from '../../components/client-channels/client-channel-create';
 
 type MaintenanceUser = { mobile: string; tgId: string } & Record<string, any>;
 
@@ -128,8 +129,17 @@ export class AccountMaintenanceService {
       ),
     ];
     const poolMobiles = new Set(lifecycleMobiles);
+    // Client-channel owners are never opened here (owner 2026-12-07). Fail closed: no owner list, no run.
+    let owners: Set<string>;
+    try {
+      owners = await this.bufferClientService.getChannelOwnerMobiles();
+    } catch (error) {
+      this.logger.error('Raw-user maintenance skipped: client-channel owner read failed', error);
+      return [];
+    }
+    const excludedMobiles = [...lifecycleMobiles, ...ownerMobileForms(owners)];
     this.logger.log(
-      `Raw-user query excludes lifecycle pool mobiles: buffer=${bufferClients.length}, promote=${promoteClients.length}, unique=${lifecycleMobiles.length}`,
+      `Raw-user query excludes lifecycle pool mobiles: buffer=${bufferClients.length}, promote=${promoteClients.length}, unique=${lifecycleMobiles.length}, channelOwners=${owners.size}`,
     );
 
     // Sorted by mobile so a mobile's duplicate docs are adjacent; within a mobile
@@ -139,7 +149,7 @@ export class AccountMaintenanceService {
       {
         expired: false,
         updatedAt: { $lt: weekAgo },
-        ...(lifecycleMobiles.length ? { mobile: { $nin: lifecycleMobiles } } : {}),
+        ...(excludedMobiles.length ? { mobile: { $nin: excludedMobiles } } : {}),
         $or: [
           { createdAt: { $gt: monthAgo }, updatedAt: { $lt: weekAgo } },
           {
@@ -166,6 +176,8 @@ export class AccountMaintenanceService {
     for (const row of rows) {
       // Belt and braces: a pool mobile is never connected here, even if the query let one through.
       if (seenMobiles.has(row.mobile) || poolMobiles.has(row.mobile)) continue;
+      const canon = canonMobile(row.mobile);
+      if (canon && owners.has(canon)) continue;
       seenMobiles.add(row.mobile);
       representatives.push(row);
     }

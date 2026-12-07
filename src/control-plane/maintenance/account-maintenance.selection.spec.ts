@@ -53,7 +53,7 @@ describe('AccountMaintenanceService raw-user selection and retry state', () => {
     };
   }
 
-  function createService() {
+  function createService(ownerMobiles: () => Promise<Set<string>> = async () => new Set()) {
     // Real UsersService methods over the test model; the telegram lookup in the
     // default list query is best-effort (wrapped in try/catch) in the real code.
     const usersService = Object.assign(Object.create(UsersService.prototype), {
@@ -61,7 +61,7 @@ describe('AccountMaintenanceService raw-user selection and retry state', () => {
       telegramService: { getOwnAccountMobiles: jest.fn().mockResolvedValue([]) },
       delete: jest.fn().mockResolvedValue(undefined),
     });
-    const pool = { findAll: jest.fn().mockResolvedValue([]) };
+    const pool = { findAll: jest.fn().mockResolvedValue([]), getChannelOwnerMobiles: jest.fn(ownerMobiles) };
     const channels = {
       createMultiple: jest.fn().mockResolvedValue('ok'),
       findExistingChannelIds: jest.fn().mockResolvedValue([]),
@@ -120,6 +120,33 @@ describe('AccountMaintenanceService raw-user selection and retry state', () => {
     await service.processEligibleUsers(2, 0);
 
     expect(getClient.mock.calls.map(([mobile]) => mobile)).toEqual(['919999990001', '919999990002']);
+  });
+
+  it('never opens a client-channel owner session (owner 2026-12-07)', async () => {
+    await seed([
+      { mobile: '919999990001' },
+      { mobile: '919999990002', tgId: '778' },
+      { mobile: '+919999990003', tgId: '779' },
+    ]);
+    const getClient = jest.spyOn(connectionManager, 'getClient').mockImplementation(async (mobile) => makeManager(mobile) as any);
+    jest.spyOn(connectionManager, 'unregisterClient').mockResolvedValue(undefined as any);
+    const { service } = createService(async () => new Set(['919999990002', '919999990003']));
+
+    const result = await service.processEligibleUsers(400, 0);
+
+    expect(getClient.mock.calls.map(([mobile]) => mobile)).toEqual(['919999990001']);
+    expect(result.processed).toBe(1);
+  });
+
+  it('skips the whole run when the client-channel owner read fails (fail closed)', async () => {
+    await seed([{ mobile: '919999990001' }]);
+    const getClient = jest.spyOn(connectionManager, 'getClient').mockImplementation(async (mobile) => makeManager(mobile) as any);
+    const { service } = createService(async () => { throw new Error('mongo down'); });
+
+    const result = await service.processEligibleUsers(400, 0);
+
+    expect(getClient).not.toHaveBeenCalled();
+    expect(result.processed).toBe(0);
   });
 
   it('refreshes the doc when getMe returns an empty phone instead of failing on the mobile setter', async () => {
