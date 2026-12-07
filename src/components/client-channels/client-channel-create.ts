@@ -149,7 +149,16 @@ async function withOwnerSession<R extends { ok: boolean }>(
     work: (client: OwnerChannelClient, ctx: { stage: OwnerChannelStage; leaseLost(): boolean }) => Promise<R>,
     onError: (stage: OwnerChannelStage, error: string) => R,
 ): Promise<R | Fail> {
-    const doc = await deps.findOwnerDoc(input);
+    // Every step up to the lease runs before any Telegram call: a throw here is a stage result, never an exception,
+    // so the caller knows no channel can exist (owner 2026-12-07).
+    let doc: Awaited<ReturnType<OwnerChannelDeps['findOwnerDoc']>>;
+    let primaries: Set<string>;
+    try {
+        doc = await deps.findOwnerDoc(input);
+        primaries = await deps.primaryMobiles();
+    } catch (error) {
+        return { ok: false, stage: 'precheck', error: errText(error) };
+    }
     const mobile = typeof doc?.mobile === 'string' && doc.mobile.trim() ? doc.mobile.trim() : input;
     if (!doc) return { ok: false, stage: 'precheck', refused: 'no_user_doc' };
     if (doc.status !== 'active') return { ok: false, stage: 'precheck', refused: `status_${doc.status ?? 'missing'}` };
@@ -157,10 +166,15 @@ async function withOwnerSession<R extends { ok: boolean }>(
     if (doc.inPool === true) return { ok: false, stage: 'precheck', refused: 'in_pool' };
     const poolSession = typeof doc.session === 'string' ? doc.session.trim() : '';
     if (!poolSession) return { ok: false, stage: 'precheck', refused: 'no_session' };
-    if ((await deps.primaryMobiles()).has(mobile)) return { ok: false, stage: 'precheck', refused: 'is_main' };
-    const use = await deps.poolKeyBusy(mobile, doc);
-    if (use.busy) return { ok: false, stage: 'lease', refused: `busy_${use.reason ?? 'unknown'}` };
-    const lease = await deps.acquireLease(mobile);
+    if (primaries.has(mobile)) return { ok: false, stage: 'precheck', refused: 'is_main' };
+    let lease: Awaited<ReturnType<OwnerChannelDeps['acquireLease']>>;
+    try {
+        const use = await deps.poolKeyBusy(mobile, doc);
+        if (use.busy) return { ok: false, stage: 'lease', refused: `busy_${use.reason ?? 'unknown'}` };
+        lease = await deps.acquireLease(mobile);
+    } catch (error) {
+        return { ok: false, stage: 'lease', error: errText(error) };
+    }
     if (!lease.ok) return { ok: false, stage: 'lease', refused: `lease_${lease.reason ?? 'unknown'}` };
 
     let client: OwnerChannelClient | null = null;

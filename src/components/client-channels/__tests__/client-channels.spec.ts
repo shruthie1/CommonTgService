@@ -85,6 +85,17 @@ describe('createChannelOnOwner (one try, stop on error)', () => {
     }
     const spec = { title: 'Divya', usernames: ['divya_vc_2', 'divya_vc_2_1', 'divya_vc_2_2'], botUsername: 'cmsbot' };
 
+    it('a throw before connect (owner doc, mains, busy check, lease) is a stage result, never an exception; no connect', async () => {
+        for (const [key, stage] of [['findOwnerDoc', 'precheck'], ['primaryMobiles', 'precheck'], ['poolKeyBusy', 'lease'], ['acquireLease', 'lease']] as const) {
+            const w = world();
+            (w.deps[key] as jest.Mock).mockRejectedValue(new Error('mongo down'));
+            const out = await createChannelOnOwner('919000000001', spec, w.deps);
+            expect(out).toEqual({ ok: false, stage, error: 'mongo down' });
+            expect(w.deps.createClient).not.toHaveBeenCalled();
+            expect(w.release).not.toHaveBeenCalled();
+        }
+    });
+
     it('creates, sets the username, adds the bot, then disconnects and releases the lease', async () => {
         const w = world();
         const out = await createChannelOnOwner('919000000001', spec, w.deps);
@@ -366,6 +377,49 @@ describe('with MongoDB', () => {
                 await s.run('divya2');
                 expect(await M.countDocuments({})).toBe(0);
             }
+        });
+        // Review 2026-12-07: a kept reservation is resolved on the next run, never replaced by a new owner.
+        const pendingDoc = (over: Record<string, unknown> = {}) => ({
+            clientId: 'divya2', channelId: '-1002', username: 'divya_vc_2', ownerMobile: '923000000009', admins: [], pinnedMsgId: null,
+            status: 'pending', source: 'new', createdAt: new Date(), retiredAt: null, ...over,
+        });
+        it('retry adopts a pending channel that now verifies: active, no new owner, no create call', async () => {
+            await M.collection.insertOne(pendingDoc());
+            fetchOk([{ id: -1002, type: 'channel', username: 'divya_vc_2' }, { status: 'administrator' }]);
+            const { s, buffer, users } = svc({ ok: true, channelId: '-1099', username: 'divya_vc_2_1' });
+            const out = await s.run('divya2');
+            expect(out).toMatchObject({ ok: true, adopted: true, username: 'divya_vc_2', channelId: '-1002', owner: expect.stringContaining('0009') });
+            expect(buffer.createOwnedChannel).not.toHaveBeenCalled();
+            expect(users.getDormantAccounts).not.toHaveBeenCalled();
+            expect(await M.find({}).lean()).toEqual([expect.objectContaining({ status: 'active', ownerMobile: '923000000009', admins: ['cmsbot'] })]);
+        });
+        it('retry with a pending channel that still fails verify: pending_unresolved, nothing created, no owner picked', async () => {
+            await M.collection.insertOne(pendingDoc());
+            fetchOk([{ id: -1002, type: 'channel', username: 'divya_vc_2' }, { status: 'left' }]);
+            const { s, buffer, users } = svc({ ok: true, channelId: '-1099', username: 'divya_vc_2_1' });
+            const out = await s.run('divya2');
+            expect(out).toMatchObject({ ok: false, stage: 'pending_unresolved', channelId: '-1002', username: 'divya_vc_2', owner: expect.stringContaining('0009') });
+            expect(buffer.createOwnedChannel).not.toHaveBeenCalled();
+            expect(users.getDormantAccounts).not.toHaveBeenCalled();
+            expect(await M.countDocuments({ status: 'pending' })).toBe(1);
+            expect(await M.countDocuments({})).toBe(1);
+        });
+        it('retry adopts nothing when the username now points at a different channel', async () => {
+            await M.collection.insertOne(pendingDoc());
+            fetchOk([{ id: -1077, type: 'channel', username: 'divya_vc_2' }, { status: 'administrator' }]);
+            const { s, buffer } = svc({ ok: true, channelId: '-1099', username: 'divya_vc_2_1' });
+            expect(await s.run('divya2')).toMatchObject({ ok: false, stage: 'pending_unresolved' });
+            expect(buffer.createOwnedChannel).not.toHaveBeenCalled();
+        });
+        it('retry with a pending doc that has no channel id: pending_unresolved without any call', async () => {
+            await M.collection.insertOne(pendingDoc({ channelId: null }));
+            const fetchSpy = fetchOk([]);
+            const { s, buffer, users } = svc({ ok: true, channelId: '-1099', username: 'divya_vc_2_1' });
+            const out = await s.run('divya2');
+            expect(out).toMatchObject({ ok: false, stage: 'pending_unresolved', channelId: null });
+            expect(fetchSpy).not.toHaveBeenCalled();
+            expect(buffer.createOwnedChannel).not.toHaveBeenCalled();
+            expect(users.getDormantAccounts).not.toHaveBeenCalled();
         });
         it('createOwnedChannel throws: the reservation is kept (a channel may exist)', async () => {
             const { s, buffer } = svc(null);

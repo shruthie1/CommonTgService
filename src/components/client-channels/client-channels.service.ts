@@ -20,8 +20,8 @@ import {
 export interface BotRef { username: string; token: string }
 
 export type ClientChannelRunResult =
-    | { ok: true; clientId: string; source: 'reused' | 'new'; username: string; channelId: string | null; owner: string | null; existing?: boolean; verify?: { resolves: boolean; botAdmin: boolean } }
-    | { ok: false; clientId: string; stage: string; refused?: string; error?: string; owner?: string; channelId?: string };
+    | { ok: true; clientId: string; source: 'reused' | 'new'; username: string; channelId: string | null; owner: string | null; existing?: boolean; adopted?: boolean; verify?: { resolves: boolean; botAdmin: boolean } }
+    | { ok: false; clientId: string; stage: string; refused?: string; error?: string; owner?: string; channelId?: string | null; username?: string };
 
 /**
  * Per-client channels (owner 2026-12-07): create the channel and record it in clientChannels, the single source of
@@ -75,6 +75,10 @@ export class ClientChannelsService {
         const bot = await this.cmsBot();
         if (!bot) return { ok: false, clientId, stage: 'bot', refused: 'no_active_client_updates_bot' };
 
+        // A kept reservation (a channel may exist) is resolved, never replaced: no new owner, no second channel.
+        const pending = await this.model.findOne({ clientId, status: 'pending' }).sort({ createdAt: -1 }).lean().exec();
+        if (pending) return this.resolvePending(clientId, pending, bot);
+
         // clients.channelLink is retired (owner 2026-12-07): the reused pair docs were recorded once; a client with no
         // active doc now always gets a new channel.
         const owner = await this.pickOwnerMobile();
@@ -94,6 +98,7 @@ export class ClientChannelsService {
             if (NO_CHANNEL_STAGES.has(created.stage)) {
                 await this.model.deleteOne({ _id: reservation._id, status: 'pending' });
             } else {
+                if (created.channelId) await this.model.updateOne({ _id: reservation._id, status: 'pending' }, { $set: { channelId: created.channelId } });
                 this.logger.warn(`client-channel kind=owner_kept_pending client=${clientId} owner=${masked} stage=${created.stage}`);
             }
             return { ok: false, clientId, stage: created.stage, refused: created.refused, error: created.error, owner: masked, channelId: created.channelId };
@@ -108,6 +113,26 @@ export class ClientChannelsService {
             $set: { channelId: created.channelId, username: created.username, admins: [bot.username], status: 'active', createdAt: new Date() },
         });
         return { ok: true, clientId, source: 'new', username: created.username, channelId: created.channelId, owner: masked, verify };
+    }
+
+    /**
+     * A pending doc for the client: re-verify the channel it recorded (bot resolves it by username and is admin). Pass:
+     * finalise to active, as a normal success. Fail, or no channel id: `pending_unresolved`, nothing created. An
+     * operator then fixes the channel by hand (public username + CMS bot admin) and runs again, or retires the doc.
+     */
+    private async resolvePending(clientId: string, pending: Record<string, any>, bot: BotRef): Promise<ClientChannelRunResult> {
+        const owner = pending.ownerMobile ? maskMobile(pending.ownerMobile) : undefined;
+        const unresolved = (error: string): ClientChannelRunResult => ({
+            ok: false, clientId, stage: 'pending_unresolved', error, owner, channelId: pending.channelId ?? null, username: pending.username,
+        });
+        if (!pending.channelId) return unresolved('pending reservation has no channel id; check the owner account by hand');
+        const { chatId, ...verify } = await verifyChannel(bot, pending.username);
+        const sameChannel = chatId === String(pending.channelId);
+        if (!verify.resolves || !verify.botAdmin || !sameChannel) {
+            return unresolved(`resolves=${verify.resolves} botAdmin=${verify.botAdmin} sameChannel=${sameChannel}${verify.error ? ` ${verify.error}` : ''}`);
+        }
+        await this.model.updateOne({ _id: pending._id, status: 'pending' }, { $set: { status: 'active', admins: [bot.username], createdAt: new Date() } });
+        return { ok: true, clientId, source: 'new', username: pending.username, channelId: pending.channelId, owner: owner ?? null, adopted: true, verify };
     }
 
     /**
@@ -165,12 +190,12 @@ async function botApi(token: string, method: string, params: Record<string, unkn
 }
 
 /** Bot API only (no user session): the username resolves to a channel and the bot is an administrator there. */
-export async function verifyChannel(bot: BotRef, username: string): Promise<{ resolves: boolean; botAdmin: boolean; error?: string }> {
+export async function verifyChannel(bot: BotRef, username: string): Promise<{ resolves: boolean; botAdmin: boolean; chatId?: string; error?: string }> {
     try {
         const chat = await botApi(bot.token, 'getChat', { chat_id: `@${username}` });
         const resolves = chat?.type === 'channel' && String(chat?.username ?? '').toLowerCase() === username.toLowerCase();
         const member = await botApi(bot.token, 'getChatMember', { chat_id: chat.id, user_id: Number(bot.token.split(':')[0]) });
-        return { resolves, botAdmin: member?.status === 'administrator' };
+        return { resolves, botAdmin: member?.status === 'administrator', chatId: chat?.id != null ? String(chat.id) : undefined };
     } catch (error) {
         return { resolves: false, botAdmin: false, error: error instanceof Error ? error.message : String(error) };
     }
