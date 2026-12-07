@@ -28,6 +28,11 @@ const scheduleJob = schedule.scheduleJob as jest.Mock;
 
 describe('ScheduledJobsService scheduler ownership', () => {
   const originalLocalServer = process.env.LOCAL_SERVER;
+  const services = new Set<ScheduledJobsService>();
+  afterEach(() => {
+    for (const service of services) service.onModuleDestroy();
+    services.clear();
+  });
 
   beforeEach(() => {
     process.env.LOCAL_SERVER = 'true';
@@ -52,7 +57,7 @@ describe('ScheduledJobsService scheduler ownership', () => {
       enabled: jest.fn((name: string) => enabled.includes(name)),
       activeSchedulers: jest.fn(() => enabled),
     };
-    return new ScheduledJobsService(
+    const service = new ScheduledJobsService(
       config as any,
       { checkBufferClients: jest.fn(), rotateReadyBufferClients: jest.fn(), joinBufferClients: jest.fn(), updateBufferClientInfo: jest.fn() } as any,
       {
@@ -69,6 +74,8 @@ describe('ScheduledJobsService scheduler ownership', () => {
       analyticsHealth as any,
       { run: jest.fn().mockResolvedValue({ status: 'skipped', reason: 'test' }) } as any, // PoolSnapshotWriter
     );
+    services.add(service);
+    return service;
   }
 
   function jobNames(): string[] {
@@ -439,6 +446,23 @@ describe('ScheduledJobsService scheduler ownership', () => {
     );
     expect(jobNames()).not.toContain('maintenance-promote-ready-rotation');
     service.onModuleDestroy();
+  });
+
+  it('runs channel publishing only on the CMS scheduler', async () => {
+    const publisher = { runDuePosts: jest.fn().mockResolvedValue(undefined) };
+    for (const owner of ['CMS_SCHEDULER', 'UMS_SCHEDULER', 'UMS_TEST_SCHEDULER']) {
+      scheduleJob.mockClear();
+      const service = createService([owner]);
+      (service as any).channelPosts = publisher;
+      service.onModuleInit();
+      const postJob = scheduleJob.mock.calls.find(([name]) => name === 'cms-client-channel-posts');
+      if (owner === 'CMS_SCHEDULER') {
+        expect(postJob[1]).toBe('*/10 * * * *');
+        await postJob[3]();
+      } else expect(postJob).toBeUndefined();
+      service.onModuleDestroy();
+    }
+    expect(publisher.runDuePosts).toHaveBeenCalledTimes(1);
   });
 
   it('registers all promote lifecycle work, including an hourly ready rotation, only for UMS', async () => {

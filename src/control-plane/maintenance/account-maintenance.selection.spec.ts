@@ -72,6 +72,7 @@ describe('AccountMaintenanceService raw-user selection and retry state', () => {
       channels as any,
       pool as any,
       pool as any,
+      { engageRandomChannel: jest.fn().mockResolvedValue(undefined) } as any,
     );
     return { service, usersService };
   }

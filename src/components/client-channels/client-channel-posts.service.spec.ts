@@ -1,0 +1,212 @@
+import { Model } from 'mongoose';
+import { ClientChannelPostsService, clientChannelPostIntervalMs, nextChannelPostAt, formatClientChannelPost } from './client-channel-posts.service';
+import { ClientChannelSchema } from './client-channel.schema';
+import { MongoTestContext, startMongo, stopMongo } from '../__tests__/api-test-helpers';
+import { MODULE_METADATA } from '@nestjs/common/constants';
+import { ClientChannelsModule } from './client-channels.module';
+import { ClientChannelsService } from './client-channels.service';
+
+const DAY = 86_400_000;
+describe('channel post interval', () => {
+    it.each([undefined, '', ' ', 'bad', '-1', '0', 'Infinity', '1e100'])('defaults to three days for %s', (value) => {
+        expect(clientChannelPostIntervalMs(value === undefined ? {} : { CLIENT_CHANNEL_POST_INTERVAL_DAYS: value })).toBe(3 * DAY);
+    });
+    it('uses the optional env value and keeps jitter after the minimum interval', () => {
+        expect(clientChannelPostIntervalMs({ CLIENT_CHANNEL_POST_INTERVAL_DAYS: ' 5 ' })).toBe(5 * DAY);
+        expect(clientChannelPostIntervalMs({ CLIENT_CHANNEL_POST_INTERVAL_DAYS: '1' })).toBe(DAY);
+        expect(clientChannelPostIntervalMs({ CLIENT_CHANNEL_POST_INTERVAL_DAYS: '0.5' })).toBe(0.5 * DAY);
+        const now = new Date(0);
+        expect(nextChannelPostAt(now, 3 * DAY, false, () => 0).getTime()).toBe(3 * DAY);
+        expect(nextChannelPostAt(now, 3 * DAY, false, () => 1).getTime()).toBe(3 * DAY + 6 * 3_600_000);
+        expect(nextChannelPostAt(now, 3 * DAY, true, () => 0.5).getTime()).toBe(1.5 * DAY);
+    });
+    it('exports both services to the maintenance and scheduler consumers', () => {
+        expect(Reflect.getMetadata(MODULE_METADATA.EXPORTS, ClientChannelsModule))
+            .toEqual(expect.arrayContaining([ClientChannelsService, ClientChannelPostsService]));
+    });
+
+    it('formats short posts as Telegram HTML and escapes generated text', () => {
+        expect(formatClientChannelPost('Chill & relaxed <today>?', 'engagement', '@persona_chat'))
+            .toBe('<b>✨ Aaj ka mood?</b>\n\nChill &amp; relaxed &lt;today&gt;?\n\n💌 <a href="https://t.me/persona_chat">Message karo</a>');
+        expect(formatClientChannelPost('Say hi!', 'availability', 'persona_chat')).toContain('<b>💚 Thodi gupshup?</b>');
+    });
+});
+
+describe('durable client channel publishing', () => {
+    let mongo: MongoTestContext;
+    let model: Model<any>;
+    const originalKeys = process.env.GROQ_API_KEYS;
+    const originalInterval = process.env.CLIENT_CHANNEL_POST_INTERVAL_DAYS;
+    let requests: jest.Mock;
+    let online: boolean;
+    let generation: string;
+    let sendFails: boolean;
+    const clients = { findOne: jest.fn() };
+    const bots = { getBots: jest.fn() };
+
+    beforeAll(async () => {
+        mongo = await startMongo('channel-publishing-test');
+        model = mongo.connection.model('ChannelPostTest', ClientChannelSchema);
+    });
+    afterAll(async () => { await stopMongo(mongo); });
+    beforeEach(async () => {
+        await model.deleteMany({});
+        process.env.GROQ_API_KEYS = 'test-key';
+        delete process.env.CLIENT_CHANNEL_POST_INTERVAL_DAYS;
+        online = true;
+        generation = 'Din kaisa gaya? 😊\nMann ho toh message kar dena.';
+        sendFails = false;
+        clients.findOne.mockResolvedValue({ name: 'Persona', username: 'persona_chat', repl: 'https://persona.test' });
+        bots.getBots.mockResolvedValue([{ username: 'channel_bot', token: '123:fake', lifecycle: 'active_verified', status: 'active' }]);
+        requests = jest.fn().mockImplementation(async (url: string, options: any) => {
+            if (url.endsWith('/telegram-health')) return { ok: true, json: async () => ({ connected: online, status: online ? 'healthy' : 'unhealthy' }) };
+            if (url.includes('groq.com')) return { ok: true, json: async () => ({ choices: [{ message: { content: generation } }] }) };
+            if (url.endsWith('/getChatMember')) return { ok: true, json: async () => ({ ok: true, result: { status: 'administrator', can_post_messages: true } }) };
+            if (url.endsWith('/sendMessage')) {
+                if (sendFails) throw new Error('ambiguous network timeout');
+                return { ok: true, json: async () => ({ ok: true, result: { message_id: 1234 } }) };
+            }
+            throw new Error('Unexpected request');
+        });
+        jest.spyOn(global, 'fetch').mockImplementation(requests);
+    });
+    afterEach(() => {
+        jest.restoreAllMocks();
+        if (originalKeys === undefined) delete process.env.GROQ_API_KEYS; else process.env.GROQ_API_KEYS = originalKeys;
+        if (originalInterval === undefined) delete process.env.CLIENT_CHANNEL_POST_INTERVAL_DAYS; else process.env.CLIENT_CHANNEL_POST_INTERVAL_DAYS = originalInterval;
+    });
+    const service = () => new ClientChannelPostsService(model, clients as any, bots as any);
+    const sends = () => requests.mock.calls.filter(([url]) => url.endsWith('/sendMessage'));
+    const seed = (extra = {}) => model.create({ clientId: 'persona1', channelId: '-100123', username: 'channel_persona',
+        status: 'active', source: 'new', createdAt: new Date(), admins: ['channel_bot'], nextPostAt: new Date(Date.now() - 1000), ...extra });
+
+    it('initializes an old document without posting immediately, and proceeds to the next due channel', async () => {
+        await seed({ clientId: 'legacy', nextPostAt: null });
+        await model.updateOne({ clientId: 'legacy' }, { $unset: { nextPostAt: 1 } });
+        await seed();
+        await service().runDuePosts();
+        const old = await model.findOne({ clientId: 'legacy' }).lean();
+        expect(old.nextPostAt.getTime()).toBeGreaterThanOrEqual(Date.now() - 1000);
+        expect(old.nextPostAt.getTime()).toBeLessThanOrEqual(Date.now() + 3 * DAY);
+        expect(sends()).toHaveLength(1);
+    });
+
+    it('publishes once across concurrent CMS workers and preserves its cooldown on restart', async () => {
+        await seed();
+        await Promise.all([service().runDuePosts(), service().runDuePosts()]);
+        await service().runDuePosts();
+        expect(sends()).toHaveLength(1);
+        const row = await model.findOne({ clientId: 'persona1' }).lean();
+        expect(row.lastPublishedMessageId).toBe(1234);
+        expect(row.nextPostAt.getTime() - row.lastPostAttemptAt.getTime()).toBeGreaterThanOrEqual(3 * DAY);
+        expect(row.lastPostKind).toBe('availability');
+        expect(JSON.parse(sends()[0][1].body)).toMatchObject({ parse_mode: 'HTML' });
+        expect(JSON.parse(sends()[0][1].body).text).toContain('href="https://t.me/persona_chat"');
+    });
+
+    it('uses the configured interval with no required env default', async () => {
+        process.env.CLIENT_CHANNEL_POST_INTERVAL_DAYS = '5';
+        await seed();
+        await service().runDuePosts();
+        const row = await model.findOne({ clientId: 'persona1' }).lean();
+        expect(row.nextPostAt.getTime() - row.lastPostAttemptAt.getTime()).toBeGreaterThanOrEqual(5 * DAY);
+    });
+
+    it('falls back to engagement when offline and alternates after an availability post', async () => {
+        online = false;
+        await seed();
+        await service().runDuePosts();
+        expect((await model.findOne({ clientId: 'persona1' })).lastPostKind).toBe('engagement');
+        await model.updateOne({ clientId: 'persona1' }, { $set: { lastPostKind: 'availability', lastPostText: 'Previous', nextPostAt: new Date(0) } });
+        online = true;
+        await service().runDuePosts();
+        expect((await model.findOne({ clientId: 'persona1' })).lastPostKind).toBe('engagement');
+    });
+
+    it('does not retry an ambiguous send after a new worker starts', async () => {
+        await seed();
+        sendFails = true;
+        await service().runDuePosts();
+        await service().runDuePosts();
+        expect(sends()).toHaveLength(1);
+        expect((await model.findOne({ clientId: 'persona1' })).lastPublishedAt).toBeNull();
+    });
+
+    it('rechecks availability after generation before consuming a slot', async () => {
+        await seed();
+        const implementation = requests.getMockImplementation();
+        requests.mockImplementation(async (url, options) => {
+            const result = await implementation(url, options);
+            if (url.includes('groq.com')) online = false;
+            return result;
+        });
+        await service().runDuePosts();
+        expect(sends()).toHaveLength(0);
+        expect((await model.findOne({ clientId: 'persona1' })).lastPostAttemptAt).toBeNull();
+        // Next poll can still produce an engagement post for the offline service.
+        await service().runDuePosts();
+        expect(sends()).toHaveLength(1);
+        expect((await model.findOne({ clientId: 'persona1' })).lastPostKind).toBe('engagement');
+    });
+
+    it('does not publish if the channel is retired while AI generation is running', async () => {
+        await seed();
+        const implementation = requests.getMockImplementation();
+        requests.mockImplementation(async (url, options) => {
+            if (url.includes('groq.com')) await model.updateOne({ clientId: 'persona1' }, { $set: { status: 'retired' } });
+            return implementation(url, options);
+        });
+        await service().runDuePosts();
+        expect(sends()).toHaveLength(0);
+    });
+
+    it('respects current Telegram posting permission even for a recorded bot admin', async () => {
+        await seed();
+        const implementation = requests.getMockImplementation();
+        requests.mockImplementation(async (url, options) => url.endsWith('/getChatMember')
+            ? { ok: true, json: async () => ({ ok: true, result: { status: 'administrator', can_post_messages: false } }) }
+            : implementation(url, options));
+        await service().runDuePosts();
+        expect(sends()).toHaveLength(0);
+        expect(requests.mock.calls.some(([url]) => url.includes('groq.com'))).toBe(false);
+    });
+
+    it('honors a Telegram rate-limit wait beyond the posting interval without sending again', async () => {
+        await seed();
+        const implementation = requests.getMockImplementation();
+        requests.mockImplementation(async (url, options) => url.endsWith('/sendMessage')
+            ? { ok: false, json: async () => ({ ok: false, parameters: { retry_after: 7 * DAY / 1000 } }) }
+            : implementation(url, options));
+        await service().runDuePosts();
+        await service().runDuePosts();
+        expect(sends()).toHaveLength(1);
+        expect((await model.findOne({ clientId: 'persona1' })).nextPostAt.getTime())
+            .toBeGreaterThanOrEqual(Date.now() + 7 * DAY - 1000);
+    });
+
+    it.each(['missing key', 'no admin', 'invalid content', 'retired', 'future'])('skips %s and releases the publisher guard', async (reason) => {
+        await seed({ ...(reason === 'retired' ? { status: 'retired' } : {}), ...(reason === 'future' ? { nextPostAt: new Date(Date.now() + DAY) } : {}) });
+        if (reason === 'missing key') delete process.env.GROQ_API_KEYS;
+        if (reason === 'no admin') bots.getBots.mockResolvedValue([]);
+        if (reason === 'invalid content') generation = 'https://unapproved.test';
+        const publisher = service();
+        await publisher.runDuePosts();
+        expect(sends()).toHaveLength(0);
+        expect((publisher as any).running).toBe(false);
+    });
+
+    it.each(['x'.repeat(121), 'First\nSecond\nThird', 'Only one line', `${'x'.repeat(61)}\nShort`])('rejects oversized bodies or the wrong line count', async (body) => {
+        await seed();
+        generation = body;
+        await service().runDuePosts();
+        expect(sends()).toHaveLength(0);
+    });
+
+    it('a bad channel does not stop the next channel from posting', async () => {
+        await seed({ clientId: 'broken' });
+        await seed();
+        clients.findOne.mockRejectedValueOnce(new Error('missing client'));
+        await service().runDuePosts();
+        expect(sends()).toHaveLength(1);
+    });
+});

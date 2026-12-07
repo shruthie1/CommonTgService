@@ -70,7 +70,8 @@ report.[0-9]*.[0-9]*.[0-9]*.[0-9]*.json
 *.tsbuildinfo
 
 # Build output
-/dist
+/dist/**
+!/dist/**/
 
 # sync-core runtime artifacts (do not commit)
 .sync-state

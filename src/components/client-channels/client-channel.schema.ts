@@ -43,6 +43,24 @@ export class ClientChannel {
 
     @Prop({ type: Date, default: null })
     retiredAt: Date | null;
+
+    @Prop({ type: Date, default: null })
+    nextPostAt: Date | null;
+
+    @Prop({ type: Date, default: null })
+    lastPostAttemptAt: Date | null;
+
+    @Prop({ type: Date, default: null })
+    lastPublishedAt: Date | null;
+
+    @Prop({ type: Number, default: null })
+    lastPublishedMessageId: number | null;
+
+    @Prop({ type: String, default: null })
+    lastPostText: string | null;
+
+    @Prop({ type: String, enum: ['availability', 'engagement'], default: null })
+    lastPostKind: 'availability' | 'engagement' | null;
 }
 
 export const ClientChannelSchema = SchemaFactory.createForClass(ClientChannel);

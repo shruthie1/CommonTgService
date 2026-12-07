@@ -21,6 +21,7 @@ import { AccountMaintenanceService } from '../maintenance/account-maintenance.se
 import { AnalyticsHealthCheck } from '../../components/daily-analytics/analytics-health.check';
 import { PoolSnapshotWriter } from '../../components/monitor/pool-snapshot.writer';
 import { PaymentHealthService } from '../../components/payment-health/payment-health.service';
+import { ClientChannelPostsService } from '../../components/client-channels/client-channel-posts.service';
 
 const IST = 'Asia/Kolkata';
 /**
@@ -62,6 +63,7 @@ export class ScheduledJobsService implements OnModuleInit, OnModuleDestroy {
     private readonly analyticsHealth: AnalyticsHealthCheck,
     private readonly poolSnapshot: PoolSnapshotWriter,
     @Optional() private readonly paymentHealth?: PaymentHealthService,
+    @Optional() private readonly channelPosts?: ClientChannelPostsService,
   ) {}
 
   onModuleInit(): void {
@@ -106,6 +108,10 @@ export class ScheduledJobsService implements OnModuleInit, OnModuleDestroy {
 
   private registerCmsJobs(): void {
     if (!this.config.enabled('CMS_SCHEDULER')) return;
+
+    this.register('cms-client-channel-posts', '*/10 * * * *', async () => {
+      await this.channelPosts?.runDuePosts();
+    });
 
     // Run buffer warmup advancement 4× daily (was once) at spread, non-round IST times so no
     // fixed-interval fingerprint and each run stays a SMALL batch. Throughput comes from
@@ -231,7 +237,7 @@ export class ScheduledJobsService implements OnModuleInit, OnModuleDestroy {
     );
     if (this.isDailyResetRecoveryWindow()) {
       this.afterStartup('ums-daily-promote-reset-recovery', 15_000, () =>
-        this.runDailyPromoteReset(),
+        this.isDailyResetRecoveryWindow() ? this.runDailyPromoteReset() : Promise.resolve(),
       );
     }
   }
@@ -285,7 +291,7 @@ export class ScheduledJobsService implements OnModuleInit, OnModuleDestroy {
     );
     if (this.isDailyResetRecoveryWindow()) {
       this.afterStartup('ums-test-daily-user-stats-reset-recovery', 15_000, () =>
-        this.runDailyUserStatsReset(),
+        this.isDailyResetRecoveryWindow() ? this.runDailyUserStatsReset() : Promise.resolve(),
       );
     }
     // No startup run of processEligibleUsers: it re-logged into up to 400
@@ -338,7 +344,10 @@ export class ScheduledJobsService implements OnModuleInit, OnModuleDestroy {
     const value = (type: string) =>
       Number(parts.find((part) => part.type === type)?.value || 0);
     const minutes = value('hour') * 60 + value('minute');
-    return minutes >= 25 && minutes < 60;
+    // A restart after 01:00 must still catch up a missed reset. The IST-day claim
+    // and per-row reset stamp make this safe when today's reset already completed.
+    // Before 00:25, leave the regular rollover time intact.
+    return minutes >= 25;
   }
 
   /** UTC half-hour slot, e.g. 2026-10-24T05:30, used as the run-claim key of a 30-min job. */

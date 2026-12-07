@@ -11,6 +11,8 @@ import { checkPoolSessionInUse } from '../shared/pool-session-in-use';
 import type { ParkedGuardDb } from '../clients/parked-session-guard';
 import { Logger } from '../../utils/logger';
 import { CLIENT_CHANNEL_MODEL, ClientChannelDocument } from './client-channel.schema';
+import type { TelegramClient } from 'telegram';
+import { joinAndReactToClientChannel } from './client-channel-engagement';
 import {
     canonMobile, eligibleOwners, readChannelOwnerMobiles, usernameVariants, type DbLike,
 } from './client-channel-create';
@@ -37,6 +39,15 @@ export class ClientChannelsService {
         @Inject(forwardRef(() => BotsService)) private readonly botsService: BotsService,
         @Inject(forwardRef(() => UsersService)) private readonly usersService: UsersService,
     ) {}
+
+    async engageRandomChannel(client: TelegramClient): Promise<void> {
+        const [channel] = await this.model.aggregate<{ channelId: string; username: string }>([
+            { $match: { status: 'active', channelId: { $type: 'string', $ne: '' }, username: { $type: 'string', $ne: '' } } },
+            { $sample: { size: 1 } },
+            { $project: { _id: 0, channelId: 1, username: 1 } },
+        ]);
+        if (channel) await joinAndReactToClientChannel(client, channel);
+    }
 
     async run(clientId: string): Promise<ClientChannelRunResult> {
         if (this.running) throw new ConflictException('a client-channel run is in progress');

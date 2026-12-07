@@ -563,6 +563,12 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
 
   async update(clientId: string, updateClientDto: UpdateClientDto): Promise<Client> {
     this.ensureInitialized();
+    // clientId is a stable identity used by running workers, related collections and
+    // the clientsMap key. A rename here would strand those readers under the old ID.
+    const requestedClientId = (updateClientDto as { clientId?: unknown }).clientId;
+    if (requestedClientId !== undefined && requestedClientId !== clientId) {
+      throw new BadRequestException('Cannot rename clientId through a client update');
+    }
     // Guard the active session against blank/whitespace overwrites. Mongoose `required`
     // treats a whitespace-only string as present, so without this a stray update with
     // session '' or '   ' would silently destroy the live (non-renewable) session =>

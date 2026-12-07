@@ -23,6 +23,51 @@ This document is intentionally concise and operational. It is meant to replace s
   Accounts warming up or actively used by the promotion engine.
 - `clients`
   The currently assigned main account per `clientId` used by `tg-aut-local`.
+  `clientId` is stable: PATCH may update other fields but cannot rename it. The service
+  rejects identity mutations before notifications or writes, including direct internal callers.
+- `clientChannels`
+  Per-client Telegram channels. Raw-user maintenance samples one active record with a
+  stored channel ID and username after a successful account refresh and channel discovery.
+  It reuses the user's connection, verifies the resolved channel ID, joins if needed,
+  and adds one allowed positive reaction to an unreacted post among the latest ten messages.
+  Empty inventory, unavailable channels, disabled reactions, and missing eligible posts
+  are skipped; no feedback comments are posted. Session/account failures retain the normal
+  retirement path, and disconnect cleanup still runs. Pool accounts remain excluded from
+  raw-user maintenance; buffer/promote reconnect loops do not run this step.
+
+### Scheduled client-channel posts
+
+CMS polls due active `clientChannels` every ten minutes. `CLIENT_CHANNEL_POST_INTERVAL_DAYS`
+is optional: absent, blank, invalid, non-positive, or beyond the supported date range defaults to **3 days in code**.
+An explicit positive override replaces the default; three days is not a hard lower bound.
+The first post is assigned a random slot within that interval; later slots are at least
+that interval apart plus up to six hours of jitter (10% of the interval for shorter settings).
+The persisted `nextPostAt` survives restarts; an interval change applies when the next slot
+is assigned. Retired channels and records without a channel ID are excluded.
+
+The publisher uses existing `GROQ_API_KEYS` and a verified `CLIENT_UPDATES` bot recorded
+as an admin on the channel, confirming its current posting permission through Bot API.
+No owner-account Telegram connection is opened. Missing keys or bot permissions skip publishing.
+Posts alternate between a chat-service availability invitation and an engagement question;
+availability requires a healthy connected `/telegram-health` response before and after AI
+generation. Offline/unknown health uses engagement copy instead. Posts use a bold heading,
+two short AI-generated lines in casual Hinglish (at most 60 characters each, 120 total), and a message link to the client's current username.
+The publisher escapes generated text and sends Telegram HTML; AI cannot inject markup or links.
+Previous text is supplied to the generator to reduce repetition.
+
+An atomic Mongo claim reserves the next slot before one Bot API send. A timeout can mean
+Telegram accepted the post: sends are never retried or failed over within that slot, including
+after a process crash. This favors avoiding duplicates; a failed/ambiguous send may skip a slot.
+Successful sends record message ID, time, kind, and text. Failed requests/content validation
+back off at least an hour; server rate-limit waits can extend the cooldown. Missing prerequisites
+and offline availability checks are reconsidered on the next poll. The publisher never schedules automated comments or reactions; reactions
+remain exclusively part of the existing raw-user refresh flow described above.
+
+Daily-reset startup recovery runs from 00:25 IST through the rest of that IST day, for
+both UMS promotion counters and UMS-test user reporting windows. Before 00:25 it waits
+for the regular rollover. Completed IST-day claims skip repeats; promotion row stamps
+preserve sends recorded after a successful reset even when its completion write failed.
+User reporting cleanup continues to preserve rows created after the current IST midnight.
 
 ## Conversation-State Contract (`userData`)
 

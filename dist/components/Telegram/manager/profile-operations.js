@@ -36,6 +36,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.updatePrivacy = updatePrivacy;
 exports.updatePrivacyforDeletedAccount = updatePrivacyforDeletedAccount;
 exports.updatePrivacyBatch = updatePrivacyBatch;
+exports.setOnlineStatus = setOnlineStatus;
 exports.updateProfile = updateProfile;
 exports.updateUsername = updateUsername;
 exports.updateProfilePic = updateProfilePic;
@@ -170,6 +171,9 @@ async function updatePrivacyBatch(ctx, settings) {
         }
     }
     return true;
+}
+async function setOnlineStatus(ctx) {
+    await ctx.client.invoke(new telegram_1.Api.account.UpdateStatus({ offline: false }));
 }
 async function updateProfile(ctx, firstName, about) {
     const data = { lastName: '' };
