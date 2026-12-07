@@ -20,6 +20,8 @@ import { ONBOARDING_PACING, type PoolProfile } from './pool-profile';
 import { accountRoleEventsCollectionOf, recordAccountRoleEventSoon } from '../../clients/account-role-events';
 import { POOL_CLAIM_BODY_MAX_TIME_MS } from './pool-claim';
 import type { RetireEvidence } from '../session-retire-guard';
+import { assertNotChannelOwner } from '../../client-channels/channel-owner-guard';
+import type { DbLike } from '../../client-channels/client-channel-create';
 
 export interface SetAsPort {
     profile: Readonly<PoolProfile>;
@@ -75,6 +77,9 @@ export async function setAsPoolClient(
     if (await port.otherPoolExistsByMobile(canonicalMobile)) {
         throw new BadRequestException(`Mobile ${canonicalMobile} is already enrolled in ${otherCollection}; refusing to create a cross-pool ${cfg.entityName}`);
     }
+
+    // Client-channel owners are never enrolled (owner 2026-12-07): 400 for an owner, the read error when it fails.
+    await assertNotChannelOwner((port.model as unknown as { db?: DbLike }).db, canonicalMobile);
 
     // D7 (owner 2026-10-27): the operator path passes the same eligibility filter as auto-enrolment,
     // checked in Mongo before any Telegram connect.

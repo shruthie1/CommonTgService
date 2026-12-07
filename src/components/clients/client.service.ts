@@ -60,7 +60,8 @@ import {
   poolHealthFields, resolveAccountHealthView, resolveAccountHealthViews, resolveAccountHealthViewsByReader,
 } from '../shared/account-facet-read';
 import { buildSpamEligibleFilter, HARSH_RECHECK_AFTER_MS } from '../buffer-clients/schemas/buffer-client.schema';
-import { ownerMobileForms, readChannelOwnerMobiles, type DbLike } from '../client-channels/client-channel-create';
+import { type DbLike } from '../client-channels/client-channel-create';
+import { channelOwnerExclusion } from '../client-channels/channel-owner-guard';
 import { probeSpamBot, SpamProbeResult, SPAMBOT_TOTAL_TIMEOUT_MS } from '../Telegram/utils/spambot-probe';
 import {
   buildTier3Query,
@@ -3194,7 +3195,7 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
       if (client.clientId !== clientId && client.mobile) busy.add(client.mobile);
     }
     // Client-channel owners are never swapped in (owner 2026-12-07).
-    for (const mobile of ownerMobileForms(await readChannelOwnerMobiles((this.clientModel as unknown as { db?: DbLike })?.db))) busy.add(mobile);
+    for (const mobile of await channelOwnerExclusion((this.clientModel as unknown as { db?: DbLike })?.db)) busy.add(mobile);
     return [...busy];
   }
 

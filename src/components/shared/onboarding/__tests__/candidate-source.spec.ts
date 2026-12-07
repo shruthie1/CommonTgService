@@ -53,7 +53,7 @@ describe('runEnrolmentBatch: client-channel owners are never enrolled (owner 202
         };
     }
     const logger = { debug: jest.fn(), log: jest.fn(), warn: jest.fn(), error: jest.fn() };
-    function input(ownerMobiles: () => Promise<Set<string>>, enrolOne: jest.Mock) {
+    function input(ownerExclusion: () => Promise<string[]>, enrolOne: jest.Mock) {
         return {
             label: 'promote' as const,
             logger,
@@ -63,14 +63,14 @@ describe('runEnrolmentBatch: client-channel owners are never enrolled (owner 202
             capFor: () => 10,
             maxNewPerRun: 5,
             inactiveSince: '2026-09-08',
-            ownerMobiles,
+            ownerExclusion,
             enrolOne,
         };
     }
 
     it('skips the owner and enrols the next candidate', async () => {
         const enrolOne = jest.fn(async () => true);
-        const r = await runEnrolmentBatch(input(async () => new Set(['919000000001']), enrolOne));
+        const r = await runEnrolmentBatch(input(async () => ['919000000001', '+919000000001'], enrolOne));
         expect(enrolOne.mock.calls.map((c: any[]) => c[0].mobile)).toEqual(['919000000002']);
         expect(r.createdCount).toBe(1);
     });

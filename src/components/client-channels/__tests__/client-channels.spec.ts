@@ -7,6 +7,7 @@ import { Connection, Model } from 'mongoose';
 import {
     clearChannelTtlOnOwner, createChannelOnOwner, eligibleOwners, usernameVariants,
     type OwnerChannelClient, type OwnerChannelDeps, type OwnerCandidate,
+    readChannelOwnerMobiles,
 } from '../client-channel-create';
 import { ClientChannelSchema, CLIENT_CHANNELS_COLLECTION } from '../client-channel.schema';
 import { ClientChannelsService } from '../client-channels.service';
@@ -330,18 +331,47 @@ describe('with MongoDB', () => {
             expect(await M.countDocuments({ clientId: 'divya1', status: 'active', source: 'new' })).toBe(1);
             expect(await M.countDocuments({ clientId: 'divya1', source: 'reused' })).toBe(1);
         });
-        it('a failed Telegram step writes nothing and returns the exact error', async () => {
+        it('a failed step after CreateChannel keeps the owner reserved (pending, never active) and returns the exact error', async () => {
             const { s } = svc({ ok: false, stage: 'set_username', error: 'CHANNELS_ADMIN_PUBLIC_TOO_MUCH', channelId: '-1009' });
             const out = await s.run('divya2');
             expect(out).toMatchObject({ ok: false, stage: 'set_username', error: 'CHANNELS_ADMIN_PUBLIC_TOO_MUCH', channelId: '-1009' });
-            expect(await M.countDocuments({})).toBe(0);
+            expect(await M.countDocuments({})).toBe(1);
+            expect(await M.countDocuments({ status: 'pending', ownerMobile: '923000000005', clientId: 'divya2' })).toBe(1);
+            expect(await s.activeFor('divya2')).toEqual({ clientId: 'divya2', username: null, channelId: null });
         });
-        it('a failed verify writes nothing', async () => {
+        it('a failed verify keeps the owner reserved with the channel it made; nothing active', async () => {
             fetchOk([{ id: -1002, type: 'channel', username: 'divya_vc_2' }, { status: 'left' }]);
             const { s } = svc({ ok: true, channelId: '-1002', username: 'divya_vc_2' });
             const out = await s.run('divya2');
             expect(out).toMatchObject({ ok: false, stage: 'verify' });
-            expect(await M.countDocuments({})).toBe(0);
+            expect(await M.countDocuments({ status: 'active' })).toBe(0);
+            expect(await M.findOne({ clientId: 'divya2' }).lean<any>()).toMatchObject({ status: 'pending', ownerMobile: '923000000005', channelId: '-1002', username: 'divya_vc_2' });
+        });
+        // Owner 2026-12-07: the owner is recorded before any Telegram action, so no picker can take it mid-create.
+        it('the owner is reserved before createOwnedChannel runs, and counts as an owner then', async () => {
+            fetchOk([{ id: -1002, type: 'channel', username: 'divya_vc_2' }, { status: 'administrator' }]);
+            const { s, buffer } = svc({ ok: true, channelId: '-1002', username: 'divya_vc_2' });
+            let seen: unknown[] = [];
+            buffer.createOwnedChannel.mockImplementation(async () => {
+                seen = [...await readChannelOwnerMobiles(connection.db as any)];
+                return { ok: true, channelId: '-1002', username: 'divya_vc_2' };
+            });
+            await s.run('divya2');
+            expect(seen).toEqual(['923000000005']);
+            expect(await M.countDocuments({})).toBe(1);
+        });
+        it('no channel can exist (precheck, lease, connect, username check): the reservation is released', async () => {
+            for (const stage of ['precheck', 'lease', 'connect', 'check_username']) {
+                const { s } = svc({ ok: false, stage, refused: 'x' });
+                await s.run('divya2');
+                expect(await M.countDocuments({})).toBe(0);
+            }
+        });
+        it('createOwnedChannel throws: the reservation is kept (a channel may exist)', async () => {
+            const { s, buffer } = svc(null);
+            buffer.createOwnedChannel.mockRejectedValue(new Error('socket closed'));
+            await expect(s.run('divya2')).rejects.toThrow('socket closed');
+            expect(await M.countDocuments({ status: 'pending', ownerMobile: '923000000005' })).toBe(1);
         });
         it('success writes one doc with the owner and the bot', async () => {
             fetchOk([{ id: -1002, type: 'channel', username: 'divya_vc_2' }, { status: 'administrator' }]);

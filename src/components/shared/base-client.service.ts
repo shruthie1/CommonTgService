@@ -65,7 +65,8 @@ import { accountFacetReadCollectionOf, type AccountHealthView } from './account-
 import { ACCOUNT_HEALTH_COLLECTION } from './account-health';
 import { checkPoolSessionInUse } from './pool-session-in-use';
 import { listPoolAuthorizations, type PoolAuthorizationsResult } from './pool-authorizations';
-import { canonMobile, clearChannelTtlOnOwner, createChannelOnOwner, ownerMobileForms, readChannelOwnerMobiles, type DbLike, type OwnerChannelDeps, type OwnerChannelResult, type OwnerChannelSpec, type OwnerTtlResult } from '../client-channels/client-channel-create';
+import { canonMobile, clearChannelTtlOnOwner, createChannelOnOwner, ownerMobileForms, type DbLike, type OwnerChannelDeps, type OwnerChannelResult, type OwnerChannelSpec, type OwnerTtlResult } from '../client-channels/client-channel-create';
+import { channelOwnerExclusion } from '../client-channels/channel-owner-guard';
 import { decidePoolRetire, evidenceFromError, isAccountWideReason, isDuplicateKeyCollision, isSessionScopedReason, retireEvidenceFor, retireGuardLine, sameSessionKey, withFailedSession, type RetireEvidence } from './session-retire-guard';
 import { acquireCmsPoolLease, type CmsLeaseAcquire, type CmsPoolLease, type LeaseDb } from './cms-pool-lease';
 import { createNewSession as createNewSessionFromContext } from '../Telegram/manager/auth-operations';
@@ -1449,8 +1450,8 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
     }
 
     /** Mobiles that own a client channel (clientChannels). Kept out of join selection; reconnect still checks them. */
-    getChannelOwnerMobiles(): Promise<Set<string>> {
-        return readChannelOwnerMobiles((this.model as unknown as { db?: DbLike })?.db);
+    channelOwnerExclusion(): Promise<string[]> {
+        return channelOwnerExclusion((this.model as unknown as { db?: DbLike })?.db);
     }
 
     protected isPrimaryClientMobile(mobile: string, primaryClientMobiles: Set<string>): boolean {
@@ -1869,7 +1870,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
             ...this.joinChannelMap.keys(),
             ...primaryClientMobiles,
             // Client-channel owners stay quiet: no joins (owner 2026-12-07).
-            ...ownerMobileForms(await this.getChannelOwnerMobiles()),
+            ...(await this.channelOwnerExclusion()),
         ]);
 
         const query: Record<string, unknown> = {
@@ -2015,7 +2016,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
         const cfg = this.poolProfile.joinSweep;
         const pacing = ONBOARDING_PACING.joinSweep;
         const query: Record<string, unknown> = {
-            mobile: { $nin: Array.from(new Set([...preservedMobiles, ...primaryClientMobiles, ...ownerMobileForms(await this.getChannelOwnerMobiles())])) },
+            mobile: { $nin: Array.from(new Set([...preservedMobiles, ...primaryClientMobiles, ...(await this.channelOwnerExclusion())])) },
             status: 'active',
             ...this.getJoinCapacityEligibilityFilter(),
         };

@@ -53,7 +53,7 @@ describe('AccountMaintenanceService raw-user selection and retry state', () => {
     };
   }
 
-  function createService(ownerMobiles: () => Promise<Set<string>> = async () => new Set()) {
+  function createService(ownerExclusion: () => Promise<string[] | null> = async () => []) {
     // Real UsersService methods over the test model; the telegram lookup in the
     // default list query is best-effort (wrapped in try/catch) in the real code.
     const usersService = Object.assign(Object.create(UsersService.prototype), {
@@ -61,7 +61,7 @@ describe('AccountMaintenanceService raw-user selection and retry state', () => {
       telegramService: { getOwnAccountMobiles: jest.fn().mockResolvedValue([]) },
       delete: jest.fn().mockResolvedValue(undefined),
     });
-    const pool = { findAll: jest.fn().mockResolvedValue([]), getChannelOwnerMobiles: jest.fn(ownerMobiles) };
+    const pool = { findAll: jest.fn().mockResolvedValue([]), channelOwnerExclusion: jest.fn(ownerExclusion) };
     const channels = {
       createMultiple: jest.fn().mockResolvedValue('ok'),
       findExistingChannelIds: jest.fn().mockResolvedValue([]),
@@ -130,7 +130,7 @@ describe('AccountMaintenanceService raw-user selection and retry state', () => {
     ]);
     const getClient = jest.spyOn(connectionManager, 'getClient').mockImplementation(async (mobile) => makeManager(mobile) as any);
     jest.spyOn(connectionManager, 'unregisterClient').mockResolvedValue(undefined as any);
-    const { service } = createService(async () => new Set(['919999990002', '919999990003']));
+    const { service } = createService(async () => ['919999990002', '+919999990002', '919999990003', '+919999990003']);
 
     const result = await service.processEligibleUsers(400, 0);
 
@@ -142,6 +142,17 @@ describe('AccountMaintenanceService raw-user selection and retry state', () => {
     await seed([{ mobile: '919999990001' }]);
     const getClient = jest.spyOn(connectionManager, 'getClient').mockImplementation(async (mobile) => makeManager(mobile) as any);
     const { service } = createService(async () => { throw new Error('mongo down'); });
+
+    const result = await service.processEligibleUsers(400, 0);
+
+    expect(getClient).not.toHaveBeenCalled();
+    expect(result.processed).toBe(0);
+  });
+
+  it('skips the run when the owner exclusion is not a list (null): never treated as "no owners"', async () => {
+    await seed([{ mobile: '919999990001' }]);
+    const getClient = jest.spyOn(connectionManager, 'getClient').mockImplementation(async (mobile) => makeManager(mobile) as any);
+    const { service } = createService(async () => null);
 
     const result = await service.processEligibleUsers(400, 0);
 

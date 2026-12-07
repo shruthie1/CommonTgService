@@ -21,8 +21,12 @@ describe('ClientService session separation safeguards', () => {
         clientModel?: any;
         usersService?: any;
     }) {
+        // clientChannels (owner guard, fails closed without a db): no owners in these tests.
+        const clientModel = overrides?.clientModel || ({} as any);
+        const inner = clientModel.db;
+        clientModel.db = { collection: (name: string) => (name === 'clientChannels' ? { find: () => ({ toArray: async () => [] }) } : inner?.collection(name)) };
         return new ClientService(
-            overrides?.clientModel || ({} as any),
+            clientModel,
             overrides?.telegramService || { createNewSession: jest.fn(), getActiveClientSetup: jest.fn(), getActiveClientSetupMobiles: jest.fn(() => []) },
             overrides?.bufferClientService || {
                 executeQuery: jest.fn(),

@@ -28,6 +28,7 @@ import { BufferClientService } from '../buffer-clients/buffer-client.service';
 import { PromoteClientService } from '../promote-clients/promote-client.service';
 import { escapeTelegramHtml } from '../../utils/rich-message';
 import { maskMobile } from '../monitor/monitor-util';
+import { channelOwnerExclusion } from '../client-channels/channel-owner-guard';
 import { checkPoolSessionInUse } from '../shared/pool-session-in-use';
 import { acquireCmsPoolLease, type CmsLeaseAcquire, type CmsPoolLease, type LeaseDb } from '../shared/cms-pool-lease';
 import type { ParkedGuardDb } from '../clients/parked-session-guard';
@@ -454,7 +455,7 @@ export class UsersService {
     const base: Record<string, unknown> = {
       expired: { $ne: true },
       session: { $exists: true, $nin: [null, ''] },
-      mobile: { $exists: true, $nin: [null, ''] },
+      mobile: { $exists: true, $nin: [null, '', ...await this.channelOwnerExclusion()] },
     };
     const sample = async (matchExtra: Record<string, unknown>, n: number): Promise<User[]> => {
       if (n <= 0) return [];
@@ -484,7 +485,7 @@ export class UsersService {
   async getDormantAccounts(limit: number = 10, idleDays: number = 30, opts: { foreignOnly?: boolean; oldestFirst?: boolean } = {}): Promise<User[]> {
     const cutoff = new Date(Date.now() - idleDays * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
     // Pool accounts AND live client accounts (the clients collection is not in getOwnAccountMobiles).
-    const excluded: string[] = [];
+    const excluded: string[] = [...await this.channelOwnerExclusion()];
     try { excluded.push(...await this.telegramService.getOwnAccountMobiles()); } catch { }
     try { excluded.push(...(await this.clientsService.findAll()).map(c => c?.mobile).filter(Boolean)); } catch { }
     const sample = (mobile: Record<string, unknown>, n: number): Promise<User[]> => this.userModel.aggregate([
@@ -508,6 +509,11 @@ export class UsersService {
     const foreign = unique(await sample({ $not: /^\+?91/ }, limit));
     if (opts.foreignOnly || foreign.length >= limit) return foreign.slice(0, limit);
     return [...foreign, ...unique(await sample({}, limit))].slice(0, limit);
+  }
+
+  /** Client-channel owners never drive bots or repair admins (owner 2026-12-07). Throws when the read fails. */
+  private channelOwnerExclusion(): Promise<string[]> {
+    return channelOwnerExclusion((this.userModel as unknown as { db?: Parameters<typeof channelOwnerExclusion>[0] }).db);
   }
 
   private hasQueryConstraint(query: any, field: string): boolean {

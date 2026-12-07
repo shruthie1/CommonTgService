@@ -32,8 +32,13 @@ export class ClientChannel {
     @Prop({ type: Number, default: null })
     pinnedMsgId: number | null;
 
-    @Prop({ required: true, enum: ['active', 'retired'] })
-    status: 'active' | 'retired';
+    /**
+     * 'pending' (2026-12-07): the owner is reserved before any Telegram action, so readChannelOwnerMobiles excludes it
+     * at once. Finalised to 'active' on success; kept when a channel may exist; deleted only when none was created.
+     * Every channel read filters status 'active', so a pending doc is never served.
+     */
+    @Prop({ required: true, enum: ['pending', 'active', 'retired'] })
+    status: 'pending' | 'active' | 'retired';
 
     @Prop({ required: true, enum: ['reused', 'new'] })
     source: 'reused' | 'new';

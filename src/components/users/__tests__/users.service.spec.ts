@@ -327,6 +327,31 @@ describe('UsersService (real Mongo)', () => {
             expect(r.map((u: any) => u.mobile)).toEqual(['923000000001', '923000000003', '923000000002']);
             expect((await service.getDormantAccounts(2, 30, { foreignOnly: true, oldestFirst: true })).map((u: any) => u.mobile)).toEqual(['923000000001', '923000000003']);
         });
+
+        // Owner 2026-12-07: client-channel owners (any state, pending included) never become repair admins or bot creators.
+        describe('client-channel owners', () => {
+            afterEach(async () => { await connection.collection('clientChannels').deleteMany({}); });
+
+            test('dormant and bot-creator pickers skip a channel owner', async () => {
+                clientsService.findAll = jest.fn(async () => []);
+                await connection.collection('clientChannels').insertOne({ clientId: 'c1', username: 'c_vc_1', ownerMobile: '923000000001', status: 'pending' });
+                await seedUser({ mobile: '923000000001', lastActive: '2026-01-01' });
+                await seedUser({ mobile: '923000000002', lastActive: '2026-01-01' });
+
+                expect((await service.getDormantAccounts(5, 30)).map((u: any) => u.mobile)).toEqual(['923000000002']);
+                expect((await service.getBotCreatorAccounts(5)).map((u: any) => u.mobile)).toEqual(['923000000002']);
+            });
+
+            test('fail closed: an owner read error throws instead of returning owners', async () => {
+                clientsService.findAll = jest.fn(async () => []);
+                await seedUser({ mobile: '923000000001', lastActive: '2026-01-01' });
+                const spy = jest.spyOn(model.db, 'collection').mockImplementation(() => { throw new Error('mongo down'); });
+                try {
+                    await expect(service.getDormantAccounts(5, 30)).rejects.toThrow('mongo down');
+                    await expect(service.getBotCreatorAccounts(5)).rejects.toThrow('mongo down');
+                } finally { spy.mockRestore(); }
+            });
+        });
     });
 
     describe('leaderboard', () => {

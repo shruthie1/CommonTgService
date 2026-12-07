@@ -764,7 +764,7 @@ export class PromoteClientService extends BaseClientService<PromoteClientDocumen
             capFor: (clientId) => this.MAX_HEALTHY_PROMOTE_CLIENTS_PER_CLIENT,
             maxNewPerRun: this.config.maxNewClientsPerTrigger,
             inactiveSince: ClientHelperUtils.getDateStringDaysAgo(this.INACTIVE_USER_CUTOFF_DAYS, this.ONE_DAY_MS),
-            ownerMobiles: () => this.getChannelOwnerMobiles(),
+            ownerExclusion: () => this.channelOwnerExclusion(),
             enrolOne: (document, clientId, availableDate) => this.createPromoteClientFromUser(document, clientId, availableDate),
         });
     }

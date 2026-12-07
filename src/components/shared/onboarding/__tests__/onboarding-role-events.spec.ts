@@ -25,7 +25,7 @@ async function within500<T>(work: Promise<T>): Promise<T | 'blocked'> {
     }
 }
 
-function makeModel(insertOne: jest.Mock) {
+function makeModel(insertOne: jest.Mock, owners: () => Promise<Array<Record<string, unknown>>> = async () => []) {
     const claims = {
         createIndex: jest.fn(async () => 'mobile_unique'),
         findOneAndUpdate: jest.fn(async () => ({})),
@@ -33,8 +33,9 @@ function makeModel(insertOne: jest.Mock) {
         findOne: jest.fn(async () => null),
     };
     const roleEvents = { insertOne };
+    const clientChannels = { find: jest.fn(() => ({ toArray: owners })) };
     return {
-        db: { collection: jest.fn((name: string) => (name === 'accountRoleEvents' ? roleEvents : claims)) },
+        db: { collection: jest.fn((name: string) => (name === 'accountRoleEvents' ? roleEvents : name === 'clientChannels' ? clientChannels : claims)) },
         findOneAndUpdate: jest.fn(() => ({ exec: async () => ({}) })),
         aggregate: jest.fn(async () => []),
     };
@@ -154,5 +155,23 @@ describe('accountRoleEvents: operator set-as', () => {
             setAsPoolClient(setAsPort(PROMOTE_PROFILE, makeModel(insertOne)), '919000000132', 'shruthi1', '2026-11-08').then(() => 'done'),
         );
         expect(outcome).toBe('done');
+    });
+});
+
+describe('operator set-as: client-channel owners (owner 2026-12-07)', () => {
+    it('refuses an owner with a 400 before any Telegram connect', async () => {
+        const model = makeModel(jest.fn(), async () => [{ ownerMobile: '919000000140' }]);
+        const err = await setAsPoolClient(setAsPort(BUFFER_PROFILE, model), '+919000000140', 'shruthi1', '2026-11-08').catch((e) => e);
+        expect(err?.getStatus?.()).toBe(400);
+        expect(String(err?.message)).toContain('owns a client channel');
+        expect(connectionManager.getClient).not.toHaveBeenCalled();
+        expect(model.findOneAndUpdate).not.toHaveBeenCalled();
+    });
+
+    it('fails closed when the owner read fails: no connect, no pool write', async () => {
+        const model = makeModel(jest.fn(), async () => { throw new Error('mongo down'); });
+        await expect(setAsPoolClient(setAsPort(PROMOTE_PROFILE, model), '919000000141', 'shruthi1', '2026-11-08')).rejects.toThrow('mongo down');
+        expect(connectionManager.getClient).not.toHaveBeenCalled();
+        expect(model.findOneAndUpdate).not.toHaveBeenCalled();
     });
 });

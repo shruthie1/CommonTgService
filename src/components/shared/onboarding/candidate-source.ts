@@ -9,7 +9,6 @@ import { ClientHelperUtils } from '../client-helper.utils';
 import type { CheckEntry } from '../check-summary-notification';
 import type { EnrolmentLogger } from './enrolment';
 import { maskMobile } from '../../monitor/monitor-util';
-import { ownerMobileForms } from '../../client-channels/client-channel-create';
 
 export interface ClientEnrolmentNeed {
     clientId: string;
@@ -129,8 +128,8 @@ export interface EnrolmentBatchInput {
     capFor(clientId: string): number;
     maxNewPerRun: number;
     inactiveSince: string;
-    /** Client-channel owner mobiles (canonical). Never enrolled; a read error skips the run. */
-    ownerMobiles(): Promise<Set<string>>;
+    /** Client-channel owner mobiles for `$nin` (channelOwnerExclusion). Never enrolled; a read error skips the run. */
+    ownerExclusion(): Promise<string[]>;
     enrolOne(document: { mobile: string; tgId: string }, clientId: string, availableDate: string): Promise<boolean>;
 }
 
@@ -143,7 +142,8 @@ export async function runEnrolmentBatch(input: EnrolmentBatchInput): Promise<{ c
     // Client-channel owners stay out of every pool (owner 2026-12-07). Fail closed: no owner list, no enrolment.
     let ownerForms: string[];
     try {
-        ownerForms = ownerMobileForms(await input.ownerMobiles());
+        ownerForms = await input.ownerExclusion();
+        if (!Array.isArray(ownerForms)) throw new Error('owner exclusion is not a list');
     } catch (error) {
         input.logger.error(`enrolment kind=owner_read_failed pool=${input.label}; run skipped`, error);
         return { createdCount: 0, attemptedCount: 0, createdEntries: [] };

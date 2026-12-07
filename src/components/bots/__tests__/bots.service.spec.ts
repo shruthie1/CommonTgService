@@ -881,6 +881,20 @@ describe('BotsService - per-channel repair admins (random dormant account per ch
     expect(telegramService.joinByInviteLink).toHaveBeenCalledWith(D2.mobile, 'https://t.me/+abcHASH');
   });
 
+  test('fail closed (owner 2026-12-07): a failed dormant read (e.g. client-channel owner read) skips the repair and says why', async () => {
+    wire();
+    await httpBot();
+    admins = { '-100http': [] };
+    botApi({ 'tok-p': { can_promote_members: true, can_invite_users: true } });
+    usersService.getDormantAccounts.mockRejectedValue(new Error('clientChannels owner read: mongo down'));
+
+    const res = await (service as any).ensureManagerCoverage(false);
+
+    expect(res.failures).toEqual(['HTTP_FAILURES: repair admin skipped, dormant account read failed: clientChannels owner read: mongo down']);
+    expect(telegramService.joinByInviteLink).not.toHaveBeenCalled();
+    expect(botApiCalls).toEqual([]);
+  });
+
   test('a chat whose only add-admins account is @myvcacc is not covered', async () => {
     wire();
     await httpBot();

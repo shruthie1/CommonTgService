@@ -80,21 +80,32 @@ export class ClientChannelsService {
         const owner = await this.pickOwnerMobile();
         if (!owner) return { ok: false, clientId, stage: 'pick_owner', refused: 'no_eligible_owner' };
         const masked = maskMobile(owner);
+        // Reserve the owner before any Telegram action (owner 2026-12-07): a pending doc counts as an owner at once.
+        const reservation = await this.model.create({
+            clientId, channelId: null, username: usernameVariants(clientId)[0], ownerMobile: canonMobile(owner) ?? owner,
+            admins: [], pinnedMsgId: null, status: 'pending', source: 'new', createdAt: new Date(), retiredAt: null,
+        });
         const created = await this.bufferClientService.createOwnedChannel(owner, {
             title: String(client.name ?? clientId),
             usernames: usernameVariants(clientId),
             botUsername: bot.username,
         });
         if (created.ok !== true) {
+            if (NO_CHANNEL_STAGES.has(created.stage)) {
+                await this.model.deleteOne({ _id: reservation._id, status: 'pending' });
+            } else {
+                this.logger.warn(`client-channel kind=owner_kept_pending client=${clientId} owner=${masked} stage=${created.stage}`);
+            }
             return { ok: false, clientId, stage: created.stage, refused: created.refused, error: created.error, owner: masked, channelId: created.channelId };
         }
         const verify = await verifyChannel(bot, created.username);
         if (!verify.resolves || !verify.botAdmin) {
+            await this.model.updateOne({ _id: reservation._id, status: 'pending' }, { $set: { channelId: created.channelId, username: created.username } });
+            this.logger.warn(`client-channel kind=owner_kept_pending client=${clientId} owner=${masked} stage=verify`);
             return { ok: false, clientId, stage: 'verify', error: `resolves=${verify.resolves} botAdmin=${verify.botAdmin}${verify.error ? ` ${verify.error}` : ''}`, owner: masked, channelId: created.channelId };
         }
-        await this.model.create({
-            clientId, channelId: created.channelId, username: created.username, ownerMobile: canonMobile(owner) ?? owner,
-            admins: [bot.username], pinnedMsgId: null, status: 'active', source: 'new', createdAt: new Date(), retiredAt: null,
+        await this.model.updateOne({ _id: reservation._id, status: 'pending' }, {
+            $set: { channelId: created.channelId, username: created.username, admins: [bot.username], status: 'active', createdAt: new Date() },
         });
         return { ok: true, clientId, source: 'new', username: created.username, channelId: created.channelId, owner: masked, verify };
     }
@@ -134,6 +145,9 @@ export class ClientChannelsService {
         return null;
     }
 }
+
+/** createOwnedChannel stages that end before CreateChannel is sent: no channel can exist, so the reservation is released. */
+const NO_CHANNEL_STAGES: ReadonlySet<string> = new Set(['precheck', 'lease', 'connect', 'check_username']);
 
 /** How many dormant candidates to read (least recently active first) before the lease checks. */
 const OWNER_CANDIDATES = 20;

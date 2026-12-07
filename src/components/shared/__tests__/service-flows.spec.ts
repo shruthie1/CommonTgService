@@ -154,6 +154,8 @@ function makeBufferService(bufferModel: any, clientsList: any[] = [{ clientId: '
     );
     // Parked-responder guard (P4 review): free here; the guard itself is covered in base-client.coverage.spec.
     jest.spyOn(svc as any, 'parkedSessionVerdict').mockResolvedValue({ busy: false });
+    // Client-channel owner guard (fails closed without a db): no owners here; covered in channel-owner-guard.spec.
+    jest.spyOn(svc, 'channelOwnerExclusion').mockResolvedValue([]);
     return svc;
 }
 
@@ -171,6 +173,8 @@ function makePromoteService(promoteModel: any, clientsList: any[] = [{ clientId:
     );
     // Parked-responder guard (P4 review): free here; the guard itself is covered in base-client.coverage.spec.
     jest.spyOn(svc as any, 'parkedSessionVerdict').mockResolvedValue({ busy: false });
+    // Client-channel owner guard (fails closed without a db): no owners here; covered in channel-owner-guard.spec.
+    jest.spyOn(svc, 'channelOwnerExclusion').mockResolvedValue([]);
     return svc;
 }
 

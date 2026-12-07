@@ -2166,7 +2166,11 @@ export class BotsService implements OnModuleInit, OnModuleDestroy {
         proposedActions.push(`add a random dormant account as repair admin in ${target.category} (join by one-use invite link, promoted by @${promoter.bot.username})`);
         if (dryRun) return { failures, proposedActions, stopPrivilegedWork: false, coverage };
 
-        const pool = await this.usersService.getDormantAccounts(this.maxRepairAdminTries * 4).catch(() => []);
+        let pool: Awaited<ReturnType<UsersService['getDormantAccounts']>>;
+        try { pool = await this.usersService.getDormantAccounts(this.maxRepairAdminTries * 4); } catch (err: any) {
+            // Fail closed (owner 2026-12-07): no dormant list (e.g. the client-channel owner read failed) = no repair admin this run.
+            failures.push(`${target.category}: repair admin skipped, dormant account read failed: ${err?.message || err}`); return { failures, proposedActions, stopPrivilegedWork: false, coverage };
+        }
         const managers = new Set(this.getChannelManagerMobiles());
         const candidates = pool.filter(u => u?.mobile && u.tgId && !managers.has(u.mobile) && !managing.has(u.mobile) && !this.adminActionBlocked(u.mobile));
         if (candidates.length === 0) { failures.push(`${target.category}: no dormant account available to become repair admin`); return { failures, proposedActions, stopPrivilegedWork: false, coverage }; }

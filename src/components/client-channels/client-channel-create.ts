@@ -21,9 +21,9 @@ export interface DbLike {
     collection(name: string): CollectionLike;
 }
 
-/** Every mobile that owns (or owned) a client channel, canonical form. Throws on a read error. */
+/** Every mobile that owns (or owned, or has reserved) a client channel, canonical form. Throws on a read error or no db. */
 export async function readChannelOwnerMobiles(db: DbLike | undefined | null): Promise<Set<string>> {
-    if (!db) return new Set();
+    if (!db) throw new Error('clientChannels owner read: no database handle');
     const rows = await db.collection(CLIENT_CHANNELS_COLLECTION)
         .find({ ownerMobile: { $type: 'string' } }, { projection: { _id: 0, ownerMobile: 1 } })
         .toArray();
