@@ -15,7 +15,6 @@ import { parseError } from '../../utils';
 import { getTelegramChannelLiveFacts } from '../../utils/telegram-utils/channel-live-facts';
 import { isEligibleDiscoveredChannel } from './channel-eligibility';
 import { containsToken } from '../../components/shared/session-retire-guard';
-import { ClientChannelsService } from '../../components/client-channels/client-channels.service';
 import { canonMobile } from '../../components/client-channels/client-channel-create';
 
 type MaintenanceUser = { mobile: string; tgId: string } & Record<string, any>;
@@ -46,7 +45,6 @@ export class AccountMaintenanceService {
     private readonly activeChannelsService: ActiveChannelsService,
     private readonly bufferClientService: BufferClientService,
     private readonly promoteClientService: PromoteClientService,
-    private readonly clientChannelsService: ClientChannelsService,
   ) {}
 
   async processEligibleUsers(
@@ -294,15 +292,6 @@ export class AccountMaintenanceService {
         );
       }
       await this.persistDiscoveredChannels(dialogs);
-      try {
-        await this.clientChannelsService.engageRandomChannel(manager.client);
-      } catch (engagementError) {
-        const raw = engagementError as { errorMessage?: string; message?: string };
-        const text = `${raw?.errorMessage ?? ''} ${raw?.message ?? ''}`;
-        // Session/account failures still belong to the existing retirement path below.
-        if (MAINTENANCE_DEAD_CODES.some((code) => containsToken(text, code))) throw engagementError;
-        this.logger.warn(`Client-channel engagement skipped: ${parseError(engagementError, 'ClientChannelEngagement', false).message}`);
-      }
     } catch (error) {
       const details = parseError(
         error,

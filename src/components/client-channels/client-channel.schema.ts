@@ -52,24 +52,6 @@ export class ClientChannel {
     /** Why the doc was retired (e.g. operator retire-pending). The owner stays excluded either way. */
     @Prop({ type: String, default: null })
     retiredReason: string | null;
-
-    @Prop({ type: Date, default: null })
-    nextPostAt: Date | null;
-
-    @Prop({ type: Date, default: null })
-    lastPostAttemptAt: Date | null;
-
-    @Prop({ type: Date, default: null })
-    lastPublishedAt: Date | null;
-
-    @Prop({ type: Number, default: null })
-    lastPublishedMessageId: number | null;
-
-    @Prop({ type: String, default: null })
-    lastPostText: string | null;
-
-    @Prop({ type: String, enum: ['availability', 'engagement'], default: null })
-    lastPostKind: 'availability' | 'engagement' | null;
 }
 
 export const ClientChannelSchema = SchemaFactory.createForClass(ClientChannel);

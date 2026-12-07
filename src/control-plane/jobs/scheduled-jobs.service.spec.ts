@@ -448,23 +448,6 @@ describe('ScheduledJobsService scheduler ownership', () => {
     service.onModuleDestroy();
   });
 
-  it('runs channel publishing only on the CMS scheduler', async () => {
-    const publisher = { runDuePosts: jest.fn().mockResolvedValue(undefined) };
-    for (const owner of ['CMS_SCHEDULER', 'UMS_SCHEDULER', 'UMS_TEST_SCHEDULER']) {
-      scheduleJob.mockClear();
-      const service = createService([owner]);
-      (service as any).channelPosts = publisher;
-      service.onModuleInit();
-      const postJob = scheduleJob.mock.calls.find(([name]) => name === 'cms-client-channel-posts');
-      if (owner === 'CMS_SCHEDULER') {
-        expect(postJob[1]).toBe('*/10 * * * *');
-        await postJob[3]();
-      } else expect(postJob).toBeUndefined();
-      service.onModuleDestroy();
-    }
-    expect(publisher.runDuePosts).toHaveBeenCalledTimes(1);
-  });
-
   it('registers all promote lifecycle work, including an hourly ready rotation, only for UMS', async () => {
     const service = createService(['UMS_SCHEDULER']);
     service.onModuleInit();

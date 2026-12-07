@@ -43,11 +43,9 @@ test('B10 banned buffer and promote pool mobiles with stale users rows: nothing 
             createdAt: new Date(Date.now() - 20 * DAY), updatedAt: new Date(Date.now() - 10 * DAY),
         } as any);
     }
-    const engagement = { engageRandomChannel: jest.fn().mockResolvedValue(undefined) };
-    const svc = new AccountMaintenanceService(w.users, null as any, null as any, w.buffer, w.promote, engagement as any);
+    const svc = new AccountMaintenanceService(w.users, null as any, null as any, w.buffer, w.promote);
     const r = await svc.processEligibleUsers(300, 0);
     expect(r).toEqual({ processed: 0, skipped: false });
-    expect(engagement.engageRandomChannel).not.toHaveBeenCalled();
     expect(w.server.log.some((e) => e.type === 'connect')).toBe(false);
     for (const [mobile, coll] of [[BUF, w.bufferModel], [PROM, w.promoteModel]] as const) {
         expect(((await (coll as any).collection.findOne({ mobile })) as any).status).toBe('active');

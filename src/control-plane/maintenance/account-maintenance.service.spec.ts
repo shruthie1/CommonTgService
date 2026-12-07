@@ -42,7 +42,6 @@ describe('AccountMaintenanceService lifecycle ownership', () => {
       activeChannelsService as any,
       bufferClientService as any,
       promoteClientService as any,
-      { engageRandomChannel: jest.fn().mockResolvedValue(undefined) } as any,
     );
     return { service, usersService, channelsService, activeChannelsService, bufferClientService, promoteClientService };
   }
@@ -190,37 +189,6 @@ describe('AccountMaintenanceService lifecycle ownership', () => {
       expect(usersService.updateByFilter).toHaveBeenCalledTimes(1);
       expect(persist).toHaveBeenCalledTimes(1);
       expect(usersService.delete).not.toHaveBeenCalled();
-      expect(connectionManager.unregisterClient).toHaveBeenCalledWith('10000000009');
-    });
-
-    it('engages after discovery and still disconnects', async () => {
-      const manager = makeManager();
-      const { service, persist } = setup(manager);
-      const engage = (service as any).clientChannelsService.engageRandomChannel;
-      await (service as any).updateUser({ mobile: '10000000009', tgId: '99' });
-      expect(engage).toHaveBeenCalledWith(manager.client);
-      expect(persist.mock.invocationCallOrder[0]).toBeLessThan(engage.mock.invocationCallOrder[0]);
-      expect(connectionManager.unregisterClient).toHaveBeenCalledWith('10000000009');
-    });
-
-    it('a channel failure still disconnects and allows the next user to refresh', async () => {
-      const { service, usersService } = setup(makeManager());
-      const engage = (service as any).clientChannelsService.engageRandomChannel;
-      engage.mockRejectedValueOnce(new Error('FLOOD_WAIT_300'));
-      await (service as any).updateUser({ mobile: '10000000009', tgId: '99' });
-      await (service as any).updateUser({ mobile: '10000000010', tgId: '100' });
-      expect(usersService.updateByFilter).toHaveBeenCalledTimes(2);
-      expect(engage).toHaveBeenCalledTimes(2);
-      expect(usersService.delete).not.toHaveBeenCalled();
-      expect(connectionManager.unregisterClient).toHaveBeenNthCalledWith(1, '10000000009');
-      expect(connectionManager.unregisterClient).toHaveBeenNthCalledWith(2, '10000000010');
-    });
-
-    it('a session failure during engagement still follows session retirement', async () => {
-      const { service, usersService } = setup(makeManager());
-      (service as any).clientChannelsService.engageRandomChannel.mockRejectedValue(new Error('AUTH_KEY_UNREGISTERED'));
-      await (service as any).updateUser({ mobile: '10000000009', tgId: '99' });
-      expect(usersService.delete).toHaveBeenCalled();
       expect(connectionManager.unregisterClient).toHaveBeenCalledWith('10000000009');
     });
 
