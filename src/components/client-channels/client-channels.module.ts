@@ -1,0 +1,20 @@
+import { Module, forwardRef } from '@nestjs/common';
+import { MongooseModule } from '@nestjs/mongoose';
+import { BufferClientModule } from '../buffer-clients/buffer-client.module';
+import { ClientModule } from '../clients/client.module';
+import { BotsModule } from '../bots/bots.module';
+import { CLIENT_CHANNEL_MODEL, CLIENT_CHANNELS_COLLECTION, ClientChannelSchema } from './client-channel.schema';
+import { ClientChannelsController } from './client-channels.controller';
+import { ClientChannelsService } from './client-channels.service';
+
+@Module({
+    imports: [
+        MongooseModule.forFeature([{ name: CLIENT_CHANNEL_MODEL, schema: ClientChannelSchema, collection: CLIENT_CHANNELS_COLLECTION }]),
+        forwardRef(() => BufferClientModule),
+        forwardRef(() => ClientModule),
+        forwardRef(() => BotsModule),
+    ],
+    controllers: [ClientChannelsController],
+    providers: [ClientChannelsService],
+})
+export class ClientChannelsModule {}

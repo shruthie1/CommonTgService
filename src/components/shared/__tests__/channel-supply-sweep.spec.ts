@@ -43,7 +43,7 @@ function makePromote(docs: any[], opts: { health?: any[] | Error; lowTry?: numbe
         })),
         findOneAndUpdate: jest.fn(async () => ({ channels: 300 })),
         updateOne: jest.fn(async () => ({})),
-        db: { collection: jest.fn((name: string) => (name === 'accountHealth' ? { find: healthFind } : { find: jest.fn() })) },
+        db: { collection: jest.fn((name: string) => (name === 'accountHealth' ? { find: healthFind } : name === 'clientChannels' ? { find: () => ({ toArray: async () => [] }) } : { find: jest.fn() })) },
     };
     const active = {
         countLowTryChannels: jest.fn(async (ids: string[]) => (typeof opts.lowTry === 'function' ? opts.lowTry(ids) : opts.lowTry ?? 0)),

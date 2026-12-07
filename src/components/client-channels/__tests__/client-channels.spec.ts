@@ -1,0 +1,310 @@
+/**
+ * Per-client channels (owner 2026-12-07): owner rule, pick order, channel role, the owner flow (no write on partial
+ * failure), owners kept out of swap candidates and join selection, and the clientChannels indexes.
+ * Real MongoDB (memory server) where a collection is involved; Telegram is never touched.
+ */
+import { Connection, Model } from 'mongoose';
+import {
+    channelRole, createChannelOnOwner, isEligibleOwner, OWNER_CONNECT_MAX_AGE_MS, pickOwner, usernameVariants,
+    type OwnerChannelClient, type OwnerChannelDeps, type OwnerCandidate,
+} from '../client-channel-create';
+import { ClientChannelSchema, CLIENT_CHANNELS_COLLECTION } from '../client-channel.schema';
+import { ClientChannelsService } from '../client-channels.service';
+import { ClientService } from '../../clients/client.service';
+import { BufferClient, BufferClientSchema } from '../../buffer-clients/schemas/buffer-client.schema';
+import { BufferClientService } from '../../buffer-clients/buffer-client.service';
+import { WarmupPhase } from '../../shared/base-client.service';
+import {
+    MongoTestContext, startMongo, stopMongo, makeBufferClientData, resetCounter,
+    mockBotsService, mockActiveChannelsService, mockChannelsService, mockSessionService,
+} from '../../__tests__/api-test-helpers';
+
+jest.mock('telegram/Helpers', () => ({
+    ...jest.requireActual('telegram/Helpers'),
+    sleep: jest.fn(() => Promise.resolve()),
+}));
+jest.mock('../../../utils/fetchWithTimeout', () => ({
+    fetchWithTimeout: jest.fn(() => Promise.resolve({ ok: true })),
+}));
+jest.mock('../../../utils/bot-notice', () => ({
+    sendBotNotice: jest.fn(() => Promise.resolve({ sent: true })),
+}));
+
+const NOW = Date.parse('2026-12-07T10:00:00Z');
+const HOUR = 60 * 60 * 1000;
+
+const base = (over: Partial<OwnerCandidate> = {}): OwnerCandidate => ({
+    mobile: '919000000001', clientId: 'divya1', status: 'active', spamStatus: 'harsh', inUse: false, hasSession: true,
+    lastConnectedAt: new Date(NOW - HOUR), lastHealthCheckAttemptAt: new Date(NOW - HOUR - 1000), ...over,
+});
+const ctx = (over: Partial<{ mains: Set<string>; owners: Set<string> }> = {}) => ({ mains: new Set<string>(), owners: new Set<string>(), now: NOW, ...over });
+
+describe('owner rule (isEligibleOwner)', () => {
+    it('accepts a harsh, active, recently connected, free buffer account', () => {
+        expect(isEligibleOwner(base(), ctx())).toBe(true);
+    });
+    it.each([
+        ['not active', { status: 'inactive' }],
+        ['not harsh (swap supply)', { spamStatus: 'free' }],
+        ['never probed', { spamStatus: null }],
+        ['inUse', { inUse: true }],
+        ['no pool session', { hasSession: false }],
+        ['connected more than 7 days ago', { lastConnectedAt: new Date(NOW - OWNER_CONNECT_MAX_AGE_MS - 1) }],
+        ['never connected', { lastConnectedAt: null }],
+        ['a health check failed after the last connect', { lastHealthCheckAttemptAt: new Date(NOW - 1000) }],
+    ])('rejects %s', (_label, over) => {
+        expect(isEligibleOwner(base(over as Partial<OwnerCandidate>), ctx())).toBe(false);
+    });
+    it('rejects a main, in either mobile form', () => {
+        expect(isEligibleOwner(base(), ctx({ mains: new Set(['919000000001']) }))).toBe(false);
+        expect(isEligibleOwner(base({ mobile: '+919000000001' }), ctx({ mains: new Set(['919000000001']) }))).toBe(false);
+    });
+    it('rejects an account that already owns a channel', () => {
+        expect(isEligibleOwner(base(), ctx({ owners: new Set(['919000000001']) }))).toBe(false);
+    });
+});
+
+describe('pickOwner / channelRole / usernameVariants', () => {
+    const a = base({ mobile: '919000000001', clientId: 'kavya1' });
+    const b = base({ mobile: '919000000002', clientId: 'divya1' });
+    const c = base({ mobile: '919000000003', clientId: 'divya2' });
+    it('prefers the same persona pools, random within them', () => {
+        expect(pickOwner([a, b, c], 'divya2', () => 0)?.mobile).toBe('919000000002');
+        expect(pickOwner([a, b, c], 'divya2', () => 0.99)?.mobile).toBe('919000000003');
+    });
+    it('falls back to any persona, and null when none', () => {
+        expect(pickOwner([a], 'divya2', () => 0)?.mobile).toBe('919000000001');
+        expect(pickOwner([], 'divya2')).toBeNull();
+    });
+    it('the lowest clientId of a shared channel keeps it, the other gets a new one', () => {
+        const all = [{ clientId: 'divya2', channelLink: 'paid_girrl_divya' }, { clientId: 'divya1', channelLink: 'Paid_Girrl_Divya' }];
+        expect(channelRole('divya1', 'paid_girrl_divya', all)).toBe('reused');
+        expect(channelRole('divya2', 'paid_girrl_divya', all)).toBe('new');
+        expect(channelRole('solo1', 'solo_ch', [{ clientId: 'solo1', channelLink: 'solo_ch' }])).toBe('reused');
+    });
+    it('usernames are persona-based, three tries', () => {
+        expect(usernameVariants('divya2')).toEqual(['divya_vc_2', 'divya_vc_2_1', 'divya_vc_2_2']);
+    });
+});
+
+describe('createChannelOnOwner (one try, stop on error)', () => {
+    function world(over: Partial<OwnerChannelClient> = {}, taken: string[] = []) {
+        const calls: string[] = [];
+        const release = jest.fn(async () => undefined);
+        const client: OwnerChannelClient = {
+            connect: jest.fn(async () => { calls.push('connect'); }),
+            checkUsername: jest.fn(async (u: string) => { calls.push(`check:${u}`); return !taken.includes(u); }),
+            createBroadcast: jest.fn(async (t: string) => { calls.push(`create:${t}`); return { id: '-1001234' }; }),
+            setUsername: jest.fn(async (_id: string, u: string) => { calls.push(`username:${u}`); }),
+            addBotAdmin: jest.fn(async (_id: string, bot: string) => { calls.push(`bot:${bot}`); }),
+            destroy: jest.fn(async () => { calls.push('destroy'); }),
+            ...over,
+        };
+        const deps: OwnerChannelDeps = {
+            findPoolDoc: jest.fn(async () => ({ mobile: '919000000001', session: 'S', status: 'active', inUse: false })),
+            primaryMobiles: jest.fn(async () => new Set<string>()),
+            poolKeyBusy: jest.fn(async () => ({ busy: false })),
+            acquireLease: jest.fn(async () => ({ ok: true, lease: { lost: false, onLost: () => undefined } as any })),
+            endLease: release,
+            createClient: jest.fn(async () => client),
+        };
+        return { client, deps, calls, release };
+    }
+    const spec = { title: 'Divya', usernames: ['divya_vc_2', 'divya_vc_2_1', 'divya_vc_2_2'], botUsername: 'cmsbot' };
+
+    it('creates, sets the username, adds the bot, then disconnects and releases the lease', async () => {
+        const w = world();
+        const out = await createChannelOnOwner('919000000001', spec, w.deps);
+        expect(out).toEqual({ ok: true, channelId: '-1001234', username: 'divya_vc_2' });
+        expect(w.calls).toEqual(['connect', 'check:divya_vc_2', 'create:Divya', 'username:divya_vc_2', 'bot:cmsbot', 'destroy']);
+        expect(w.release).toHaveBeenCalledWith(expect.anything(), true, '919000000001');
+    });
+    it('takes the next variant when a username is taken', async () => {
+        const w = world({}, ['divya_vc_2']);
+        const out = await createChannelOnOwner('919000000001', spec, w.deps);
+        expect(out).toMatchObject({ ok: true, username: 'divya_vc_2_1' });
+    });
+    it('all three taken: stops before creating anything', async () => {
+        const w = world({}, spec.usernames);
+        const out = await createChannelOnOwner('919000000001', spec, w.deps);
+        expect(out).toMatchObject({ ok: false, stage: 'check_username' });
+        expect(w.client.createBroadcast).not.toHaveBeenCalled();
+    });
+    it('a restriction error stops at its stage with the exact text and the created channel id, no retry', async () => {
+        const w = world({ addBotAdmin: jest.fn(async () => { throw new Error('CHAT_ADMIN_REQUIRED'); }) });
+        const out = await createChannelOnOwner('919000000001', spec, w.deps);
+        expect(out).toEqual({ ok: false, stage: 'add_bot', error: 'CHAT_ADMIN_REQUIRED', channelId: '-1001234' });
+        expect(w.client.addBotAdmin).toHaveBeenCalledTimes(1);
+        expect(w.release).toHaveBeenCalled();
+    });
+    it('a busy key or a main is never connected', async () => {
+        const busy = world();
+        (busy.deps.poolKeyBusy as jest.Mock).mockResolvedValue({ busy: true, reason: 'live_lease' });
+        expect(await createChannelOnOwner('919000000001', spec, busy.deps)).toMatchObject({ ok: false, refused: 'busy_live_lease' });
+        expect(busy.deps.createClient).not.toHaveBeenCalled();
+        const main = world();
+        (main.deps.primaryMobiles as jest.Mock).mockResolvedValue(new Set(['919000000001']));
+        expect(await createChannelOnOwner('919000000001', spec, main.deps)).toMatchObject({ ok: false, refused: 'is_main' });
+        expect(main.deps.createClient).not.toHaveBeenCalled();
+    });
+});
+
+describe('with MongoDB', () => {
+    let mongo: MongoTestContext;
+    let connection: Connection;
+
+    beforeAll(async () => {
+        jest.setTimeout(60_000);
+        mongo = await startMongo('client-channels-test');
+        connection = mongo.connection;
+    });
+    afterAll(async () => { await stopMongo(mongo); });
+    afterEach(async () => {
+        await connection.db!.collection(CLIENT_CHANNELS_COLLECTION).deleteMany({});
+        jest.restoreAllMocks();
+    });
+
+    const ownerDoc = (clientId: string, ownerMobile: string | null, status = 'active') => ({
+        clientId, channelId: null, username: `${clientId}_u`, ownerMobile, admins: [], pinnedMsgId: null,
+        status, source: ownerMobile ? 'new' : 'reused', createdAt: new Date(), retiredAt: null,
+    });
+
+    describe('indexes', () => {
+        let M: Model<any>;
+        beforeAll(async () => {
+            M = connection.model('ClientChannelIdx', ClientChannelSchema, CLIENT_CHANNELS_COLLECTION);
+            await M.init();
+        });
+        it('many reused docs (ownerMobile null) are allowed', async () => {
+            await M.create(ownerDoc('a1', null));
+            await expect(M.create(ownerDoc('b1', null))).resolves.toBeTruthy();
+        });
+        it('one channel per owner mobile', async () => {
+            await M.create(ownerDoc('a2', '919000000001'));
+            await expect(M.create(ownerDoc('b2', '919000000001'))).rejects.toThrow(/duplicate key/);
+        });
+        it('one active channel per client; a retired one does not count', async () => {
+            await M.create(ownerDoc('a2', '919000000001', 'retired'));
+            await M.create(ownerDoc('a2', '919000000002'));
+            await expect(M.create(ownerDoc('a2', '919000000003'))).rejects.toThrow(/duplicate key/);
+        });
+    });
+
+    describe('swap candidates (busyCandidateMobiles)', () => {
+        it('includes every channel owner, both mobile forms', async () => {
+            await connection.db!.collection(CLIENT_CHANNELS_COLLECTION).insertOne(ownerDoc('divya2', '919000000009'));
+            const svc: any = Object.create(ClientService.prototype);
+            svc.clientModel = { db: connection.db };
+            svc.telegramService = { getActiveClientSetupMobiles: () => [] };
+            svc.findAll = async () => [];
+            const busy: string[] = await svc.busyCandidateMobiles('divya2', '919000000100');
+            expect(busy).toEqual(expect.arrayContaining(['919000000009', '+919000000009', '919000000100']));
+        });
+    });
+
+    describe('join selection', () => {
+        let BufferModel: Model<BufferClient>;
+        let service: BufferClientService;
+        beforeAll(async () => {
+            BufferModel = connection.model<BufferClient>('BufferClientCc', BufferClientSchema);
+            await BufferModel.init();
+        });
+        beforeEach(() => {
+            resetCounter();
+            const channelsService: any = mockChannelsService();
+            channelsService.getActiveChannels = jest.fn().mockResolvedValue([]);
+            service = new BufferClientService(
+                BufferModel as any,
+                { hasActiveClientSetup: jest.fn(() => false), getActiveClientSetupMobiles: jest.fn(() => []) } as any,
+                { search: jest.fn(async () => []), update: jest.fn(async () => 1), findByMobileAnyStatus: jest.fn(async () => []) } as any,
+                mockActiveChannelsService() as any,
+                { findAll: jest.fn(async () => []), getActiveClientAssignment: jest.fn(async () => null) } as any,
+                channelsService as any,
+                { findAll: jest.fn(async () => []), existsByMobile: jest.fn(async () => false), model: connection.model<any>('PromoteForCc', BufferClientSchema) } as any,
+                mockSessionService() as any,
+                mockBotsService() as any,
+            );
+            jest.spyOn(service as any, 'createTimeout').mockImplementation(() => 1 as any);
+        });
+        afterEach(async () => { await BufferModel.deleteMany({}); });
+
+        it('refill and sweep never queue a channel owner', async () => {
+            for (const mobile of ['15580000001', '15580000002']) {
+                await service.create(makeBufferClientData({ mobile, status: 'active', clientId: 'test-client-1' }));
+                await BufferModel.collection.updateOne({ mobile }, { $set: { warmupJitter: 0, warmupPhase: WarmupPhase.GROWING, channels: 50 } });
+            }
+            await connection.db!.collection(CLIENT_CHANNELS_COLLECTION).insertOne(ownerDoc('test-client-2', '15580000002'));
+
+            await service.refillJoinQueue();
+            expect([...(service as any).joinChannelMap.keys()]).toEqual(['15580000001']);
+
+            (service as any).joinChannelMap.clear();
+            await service.joinchannelForBufferClients(false);
+            expect([...(service as any).joinChannelMap.keys()]).toEqual(['15580000001']);
+        });
+    });
+
+    describe('ClientChannelsService (no write on partial failure)', () => {
+        let M: Model<any>;
+        beforeAll(async () => {
+            M = connection.model('ClientChannelSvc', ClientChannelSchema, CLIENT_CHANNELS_COLLECTION);
+            await M.init();
+        });
+        const clients = [
+            { clientId: 'divya1', channelLink: 'paid_girrl_divya', name: 'Divya', mobile: '919100000001' },
+            { clientId: 'divya2', channelLink: 'paid_girrl_divya', name: 'Divya', mobile: '919100000002' },
+        ];
+        const bots = [{ username: 'cmsbot', token: '111:abc', lifecycle: 'active_verified', status: 'active', lastValidatedAt: new Date() }];
+        function svc(created: unknown, poolRows: OwnerCandidate[] = [base({ mobile: '919000000005', clientId: 'divya1', lastConnectedAt: new Date(), lastHealthCheckAttemptAt: null })]) {
+            const buffer: any = {
+                model: { find: () => ({ lean: () => ({ exec: async () => poolRows }) }) },
+                createOwnedChannel: jest.fn(async () => created),
+            };
+            const s = new ClientChannelsService(M as any, { findAll: async () => clients } as any, buffer, { getBots: async () => bots } as any);
+            return { s, buffer };
+        }
+        const fetchOk = (results: unknown[]) => {
+            const queue = [...results];
+            return jest.spyOn(global, 'fetch' as any).mockImplementation(async () => ({ status: 200, json: async () => ({ ok: true, result: queue.shift() }) }) as any);
+        };
+
+        it('reused: records the pair channel with no owner, no Telegram session', async () => {
+            fetchOk([{ id: -1001, type: 'channel' }]);
+            const { s, buffer } = svc({});
+            const out = await s.run('divya1');
+            expect(out).toMatchObject({ ok: true, source: 'reused', username: 'paid_girrl_divya', channelId: '-1001', owner: null });
+            expect(buffer.createOwnedChannel).not.toHaveBeenCalled();
+            expect(await M.countDocuments({ clientId: 'divya1', ownerMobile: null, source: 'reused' })).toBe(1);
+        });
+        it('a failed Telegram step writes nothing and returns the exact error', async () => {
+            const { s } = svc({ ok: false, stage: 'set_username', error: 'CHANNELS_ADMIN_PUBLIC_TOO_MUCH', channelId: '-1009' });
+            const out = await s.run('divya2');
+            expect(out).toMatchObject({ ok: false, stage: 'set_username', error: 'CHANNELS_ADMIN_PUBLIC_TOO_MUCH', channelId: '-1009' });
+            expect(await M.countDocuments({})).toBe(0);
+        });
+        it('a failed verify writes nothing', async () => {
+            fetchOk([{ id: -1002, type: 'channel', username: 'divya_vc_2' }, { status: 'left' }]);
+            const { s } = svc({ ok: true, channelId: '-1002', username: 'divya_vc_2' });
+            const out = await s.run('divya2');
+            expect(out).toMatchObject({ ok: false, stage: 'verify' });
+            expect(await M.countDocuments({})).toBe(0);
+        });
+        it('success writes one doc with the owner and the bot', async () => {
+            fetchOk([{ id: -1002, type: 'channel', username: 'divya_vc_2' }, { status: 'administrator' }]);
+            const { s, buffer } = svc({ ok: true, channelId: '-1002', username: 'divya_vc_2' });
+            const out = await s.run('divya2');
+            expect(out).toMatchObject({ ok: true, source: 'new', username: 'divya_vc_2', verify: { resolves: true, botAdmin: true } });
+            expect(buffer.createOwnedChannel).toHaveBeenCalledWith('919000000005', { title: 'Divya', usernames: usernameVariants('divya2'), botUsername: 'cmsbot' });
+            const doc = await M.findOne({ clientId: 'divya2' }).lean<any>();
+            expect(doc).toMatchObject({ ownerMobile: '919000000005', admins: ['cmsbot'], status: 'active', source: 'new', channelId: '-1002' });
+        });
+        it('no eligible owner (all are mains or owners): no Telegram call, no write', async () => {
+            await M.create(ownerDoc('x9', '919000000005'));
+            const { s, buffer } = svc({});
+            const out = await s.run('divya2');
+            expect(out).toMatchObject({ ok: false, stage: 'pick_owner', refused: 'no_eligible_owner' });
+            expect(buffer.createOwnedChannel).not.toHaveBeenCalled();
+            expect(await M.countDocuments({ clientId: 'divya2' })).toBe(0);
+        });
+    });
+});

@@ -1,6 +1,9 @@
 import { ClientService } from '../client.service';
 import { buildSpamEligibleFilter } from '../../buffer-clients/schemas/buffer-client.schema';
 
+/** clientChannels (per-client channels, 2026-12-07): no owners in these worlds. */
+const NO_CHANNEL_OWNERS = { find: () => ({ toArray: async () => [] }) };
+
 jest.mock('../../../utils/fetchWithTimeout', () => ({ fetchWithTimeout: jest.fn(() => Promise.resolve({ ok: true })) }));
 jest.mock('../../../utils/bot-notice', () => ({ sendBotNotice: jest.fn(() => Promise.resolve({ sent: true })) }));
 jest.mock('../../Telegram/utils/connection-manager', () => ({
@@ -24,7 +27,7 @@ describe('spam-aware setupClient swap', () => {
     const existingClient = { clientId: 'c1', mobile: '911', session: 'main-session', username: 'u' };
     const clientModel = {
       findOne: jest.fn().mockReturnValue({ lean: () => ({ exec: jest.fn().mockResolvedValue(existingClient) }) }),
-      db: { collection: jest.fn(() => leases) },
+      db: { collection: jest.fn((name: string) => (name === 'clientChannels' ? NO_CHANNEL_OWNERS : leases)) },
     };
     const svc = new ClientService(
       clientModel as any,
@@ -393,7 +396,7 @@ describe('spam-aware setupClient swap', () => {
       const svc = makeService() as any;
       svc.usersService.findByMobileAnyStatus = jest.fn().mockResolvedValue(users);
       // No promoteClients row (isAlreadyRetired also checks it; see cutover-revalidation.spec.ts).
-      svc.clientModel.db = { collection: jest.fn(() => ({ findOne: jest.fn().mockResolvedValue(null) })) };
+      svc.clientModel.db = { collection: jest.fn((name: string) => (name === 'clientChannels' ? NO_CHANNEL_OWNERS : { findOne: jest.fn().mockResolvedValue(null) })) };
       jest.spyOn(svc, 'notify').mockResolvedValue(undefined);
       return svc;
     }
@@ -438,7 +441,7 @@ describe('spam-aware setupClient swap', () => {
   describe('parked-episode exclusion (P4 re-review L1)', () => {
     const fresh = (mobile: string) => cand(mobile, { spamStatus: 'free', spamCheckedAt: new Date(Date.now() - HOUR) });
     const withEpisodes = (svc: any, find: jest.Mock) => {
-      svc.clientModel.db = { collection: jest.fn((name: string) => (name === 'parkedAccounts' ? { find } : null)) };
+      svc.clientModel.db = { collection: jest.fn((name: string) => (name === 'parkedAccounts' ? { find } : name === 'clientChannels' ? NO_CHANNEL_OWNERS : null)) };
       return svc;
     };
 
@@ -486,7 +489,7 @@ describe('spam-aware setupClient swap', () => {
         const find = jest.fn((_filter: any) => ({ toArray: jest.fn().mockResolvedValue([{ mobile: '919000000111' }]) }));
         const control = { findOne: jest.fn(async (filter: any) => docs(enabled)(filter)) };
         const svc: any = makeService();
-        svc.clientModel.db = { collection: jest.fn((name: string) => (name === 'parkedAccounts' ? { find } : name === 'parkedControl' ? control : null)) };
+        svc.clientModel.db = { collection: jest.fn((name: string) => (name === 'parkedAccounts' ? { find } : name === 'parkedControl' ? control : name === 'clientChannels' ? NO_CHANNEL_OWNERS : null)) };
         const got = await svc.findSafeSetupBufferCandidate([fresh('919000000111'), fresh('919000000112')], 'main-session', { clientId: 'c1', remaining: 3, spentMs: 0, skipped: [] });
         expect(got.mobile).toBe(expected);
         expect(control.findOne).toHaveBeenCalled();
@@ -499,7 +502,7 @@ describe('spam-aware setupClient swap', () => {
       const find = jest.fn(() => ({ toArray: jest.fn().mockResolvedValue([{ mobile: '919000000113' }]) }));
       const control = { findOne: jest.fn().mockRejectedValue(new Error('control down')) };
       const svc: any = makeService();
-      svc.clientModel.db = { collection: jest.fn((name: string) => (name === 'parkedAccounts' ? { find } : name === 'parkedControl' ? control : null)) };
+      svc.clientModel.db = { collection: jest.fn((name: string) => (name === 'parkedAccounts' ? { find } : name === 'parkedControl' ? control : name === 'clientChannels' ? NO_CHANNEL_OWNERS : null)) };
       const warn = jest.spyOn((svc as any).logger, 'warn');
       const got = await svc.findSafeSetupBufferCandidate([fresh('919000000113'), fresh('919000000114')], 'main-session', { clientId: 'c1', remaining: 3, spentMs: 0, skipped: [] });
       expect(got.mobile).toBe('919000000114');

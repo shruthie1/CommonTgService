@@ -65,6 +65,7 @@ import { accountFacetReadCollectionOf, type AccountHealthView } from './account-
 import { ACCOUNT_HEALTH_COLLECTION } from './account-health';
 import { checkPoolSessionInUse } from './pool-session-in-use';
 import { listPoolAuthorizations, type PoolAuthorizationsResult } from './pool-authorizations';
+import { createChannelOnOwner, ownerMobileForms, readChannelOwnerMobiles, type DbLike, type OwnerChannelResult, type OwnerChannelSpec } from '../client-channels/client-channel-create';
 import { decidePoolRetire, evidenceFromError, isAccountWideReason, isDuplicateKeyCollision, isSessionScopedReason, retireEvidenceFor, retireGuardLine, sameSessionKey, withFailedSession, type RetireEvidence } from './session-retire-guard';
 import { acquireCmsPoolLease, type CmsLeaseAcquire, type CmsPoolLease, type LeaseDb } from './cms-pool-lease';
 import { createNewSession as createNewSessionFromContext } from '../Telegram/manager/auth-operations';
@@ -1447,6 +1448,11 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
         return primaryClientMobiles;
     }
 
+    /** Mobiles that own a client channel (clientChannels). Kept out of join selection; reconnect still checks them. */
+    protected getChannelOwnerMobiles(): Promise<Set<string>> {
+        return readChannelOwnerMobiles((this.model as unknown as { db?: DbLike })?.db);
+    }
+
     protected isPrimaryClientMobile(mobile: string, primaryClientMobiles: Set<string>): boolean {
         return !!mobile && primaryClientMobiles.has(mobile);
     }
@@ -1862,6 +1868,8 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
         const excludedMobiles = new Set([
             ...this.joinChannelMap.keys(),
             ...primaryClientMobiles,
+            // Client-channel owners stay quiet: no joins (owner 2026-12-07).
+            ...ownerMobileForms(await this.getChannelOwnerMobiles()),
         ]);
 
         const query: Record<string, unknown> = {
@@ -2007,7 +2015,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
         const cfg = this.poolProfile.joinSweep;
         const pacing = ONBOARDING_PACING.joinSweep;
         const query: Record<string, unknown> = {
-            mobile: { $nin: Array.from(new Set([...preservedMobiles, ...primaryClientMobiles])) },
+            mobile: { $nin: Array.from(new Set([...preservedMobiles, ...primaryClientMobiles, ...ownerMobileForms(await this.getChannelOwnerMobiles())])) },
             status: 'active',
             ...this.getJoinCapacityEligibilityFilter(),
         };
@@ -2940,6 +2948,58 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
             },
         });
         this.logger.log(`pool-authorizations ${this.clientType} mobile=${maskMobile(mobile)} ok=${result.ok}${result.ok === true ? ` sessions=${result.sessions.length}` : ` refused=${result.refused ?? '-'} error=${result.error ?? '-'}`}`);
+        return result;
+    }
+
+    /**
+     * Create one client channel on this pool account (client-channel-create.ts, owner 2026-12-07): broadcast channel,
+     * username, CMS bot as admin. Same guards and connect as poolAuthorizations: pool doc active, not inUse, not a
+     * main, key not busy, CMS lease, pool session with its tg-config profile, retries off. Nothing is posted.
+     */
+    async createOwnedChannel(mobile: string, spec: OwnerChannelSpec): Promise<OwnerChannelResult> {
+        const result = await createChannelOnOwner(mobile, spec, {
+            findPoolDoc: (m) => this.findOne(m, false) as Promise<{ mobile?: string | null; session?: string | null; status?: string | null; inUse?: boolean | null } | null>,
+            primaryMobiles: () => this.getPrimaryClientMobiles(),
+            poolKeyBusy: (m, doc) => checkPoolSessionInUse((this.model as unknown as { db?: ParkedGuardDb })?.db, m, doc),
+            acquireLease: (m) => this.acquirePoolLease(m),
+            endLease: (lease, teardownOk, m) => this.endPoolLease(lease, teardownOk, m),
+            createClient: async (m, poolSession) => {
+                const { apiId, apiHash, params } = await generateTGConfig(m);
+                const client = new TelegramClient(new StringSession(poolSession), apiId, apiHash, {
+                    ...params, connectionRetries: 1, requestRetries: 1, autoReconnect: false, floodSleepThreshold: 0,
+                });
+                const channels = new Map<string, Api.InputChannel>();
+                const inputChannel = (id: string): Api.InputChannel => {
+                    const c = channels.get(id);
+                    if (!c) throw new Error(`channel ${id} not created by this client`);
+                    return c;
+                };
+                return {
+                    connect: () => client.connect(),
+                    checkUsername: async (username) => Boolean(await client.invoke(new Api.channels.CheckUsername({ channel: new Api.InputChannelEmpty(), username }))),
+                    createBroadcast: async (title) => {
+                        const updates = await client.invoke(new Api.channels.CreateChannel({ title, about: '', broadcast: true })) as unknown as { chats?: unknown[] };
+                        const chat = (updates?.chats ?? []).find((c): c is Api.Channel => c instanceof Api.Channel);
+                        if (!chat) throw new Error('CreateChannel returned no channel');
+                        const id = `-100${chat.id.toString()}`;
+                        channels.set(id, new Api.InputChannel({ channelId: chat.id, accessHash: chat.accessHash! }));
+                        return { id };
+                    },
+                    setUsername: (id, username) => client.invoke(new Api.channels.UpdateUsername({ channel: inputChannel(id), username })),
+                    addBotAdmin: async (id, botUsername) => client.invoke(new Api.channels.EditAdmin({
+                        channel: inputChannel(id),
+                        userId: await client.getInputEntity(botUsername),
+                        adminRights: new Api.ChatAdminRights({
+                            changeInfo: true, postMessages: true, editMessages: true, deleteMessages: true, banUsers: true,
+                            inviteUsers: true, pinMessages: true, addAdmins: true, anonymous: false, manageCall: false, other: false,
+                        }),
+                        rank: '',
+                    })),
+                    destroy: () => client.destroy(),
+                };
+            },
+        });
+        this.logger.log(`client-channel kind=create pool=${this.clientType} mobile=${maskMobile(mobile)} ok=${result.ok}${result.ok === true ? ` channel=${result.channelId} username=${result.username}` : ` stage=${result.stage} refused=${result.refused ?? '-'} error=${result.error ?? '-'}${result.channelId ? ` channel=${result.channelId}` : ''}`}`);
         return result;
     }
 

@@ -1,0 +1,146 @@
+import { ConflictException, Inject, Injectable, NotFoundException, forwardRef } from '@nestjs/common';
+import { InjectModel } from '@nestjs/mongoose';
+import { Model } from 'mongoose';
+import { BufferClientService } from '../buffer-clients/buffer-client.service';
+import { ClientService } from '../clients/client.service';
+import { BotsService } from '../bots/bots.service';
+import { ChannelCategory } from '../bots/channel-category.enum';
+import { maskMobile } from '../monitor/monitor-util';
+import { Logger } from '../../utils/logger';
+import { CLIENT_CHANNEL_MODEL, ClientChannelDocument } from './client-channel.schema';
+import {
+    canonMobile, channelRole, isEligibleOwner, OWNER_CONNECT_MAX_AGE_MS, pickOwner, readChannelOwnerMobiles, usernameVariants,
+    type DbLike, type OwnerCandidate,
+} from './client-channel-create';
+
+export interface BotRef { username: string; token: string }
+
+export type ClientChannelRunResult =
+    | { ok: true; clientId: string; source: 'reused' | 'new'; username: string; channelId: string | null; owner: string | null; existing?: boolean; verify?: { resolves: boolean; botAdmin: boolean } }
+    | { ok: false; clientId: string; stage: string; refused?: string; error?: string; owner?: string; channelId?: string };
+
+/**
+ * Per-client channels (owner 2026-12-07, scope cut): create the channel and record it in clientChannels. Nothing is
+ * posted, no reader changes, clients.channelLink stays. One client per call; a second call while one runs gets 409.
+ */
+@Injectable()
+export class ClientChannelsService {
+    private readonly logger = new Logger(ClientChannelsService.name);
+    private running = false;
+
+    constructor(
+        @InjectModel(CLIENT_CHANNEL_MODEL) private readonly model: Model<ClientChannelDocument>,
+        @Inject(forwardRef(() => ClientService)) private readonly clientService: ClientService,
+        @Inject(forwardRef(() => BufferClientService)) private readonly bufferClientService: BufferClientService,
+        @Inject(forwardRef(() => BotsService)) private readonly botsService: BotsService,
+    ) {}
+
+    async run(clientId: string): Promise<ClientChannelRunResult> {
+        if (this.running) throw new ConflictException('a client-channel run is in progress');
+        this.running = true;
+        try {
+            const result = await this.runOne(clientId);
+            this.logger.log(`client-channel kind=run client=${clientId} ${JSON.stringify(result)}`);
+            return result;
+        } finally {
+            this.running = false;
+        }
+    }
+
+    private async runOne(clientId: string): Promise<ClientChannelRunResult> {
+        const existing = await this.model.findOne({ clientId, status: 'active' }).lean().exec();
+        if (existing) {
+            return {
+                ok: true, clientId, source: existing.source, username: existing.username, channelId: existing.channelId ?? null,
+                owner: existing.ownerMobile ? maskMobile(existing.ownerMobile) : null, existing: true,
+            };
+        }
+        const clients = await this.clientService.findAll();
+        const client = clients.find((c) => c.clientId === clientId);
+        if (!client) throw new NotFoundException(`client ${clientId} not found`);
+        const channelLink = String(client.channelLink ?? '').trim().replace(/^@/, '');
+        const bot = await this.cmsBot();
+        if (!bot) return { ok: false, clientId, stage: 'bot', refused: 'no_active_client_updates_bot' };
+
+        if (channelRole(clientId, channelLink, clients) === 'reused') {
+            if (!channelLink) return { ok: false, clientId, stage: 'precheck', refused: 'no_channel_link' };
+            const chat = await botApi(bot.token, 'getChat', { chat_id: `@${channelLink}` }).catch(() => null);
+            const channelId = chat && chat.id !== undefined ? String(chat.id) : null;
+            await this.model.create({
+                clientId, channelId, username: channelLink, ownerMobile: null, admins: [], pinnedMsgId: null,
+                status: 'active', source: 'reused', createdAt: new Date(), retiredAt: null,
+            });
+            return { ok: true, clientId, source: 'reused', username: channelLink, channelId, owner: null };
+        }
+
+        const owner = await this.pickOwnerMobile(clientId);
+        if (!owner) return { ok: false, clientId, stage: 'pick_owner', refused: 'no_eligible_owner' };
+        const masked = maskMobile(owner);
+        const created = await this.bufferClientService.createOwnedChannel(owner, {
+            title: String(client.name ?? clientId),
+            usernames: usernameVariants(clientId),
+            botUsername: bot.username,
+        });
+        if (created.ok !== true) {
+            return { ok: false, clientId, stage: created.stage, refused: created.refused, error: created.error, owner: masked, channelId: created.channelId };
+        }
+        const verify = await verifyChannel(bot, created.username);
+        if (!verify.resolves || !verify.botAdmin) {
+            return { ok: false, clientId, stage: 'verify', error: `resolves=${verify.resolves} botAdmin=${verify.botAdmin}${verify.error ? ` ${verify.error}` : ''}`, owner: masked, channelId: created.channelId };
+        }
+        await this.model.create({
+            clientId, channelId: created.channelId, username: created.username, ownerMobile: canonMobile(owner) ?? owner,
+            admins: [bot.username], pinnedMsgId: null, status: 'active', source: 'new', createdAt: new Date(), retiredAt: null,
+        });
+        return { ok: true, clientId, source: 'new', username: created.username, channelId: created.channelId, owner: masked, verify };
+    }
+
+    /** The CMS bot: the most recently validated active CLIENT_UPDATES bot. */
+    private async cmsBot(): Promise<BotRef | null> {
+        const bots = (await this.botsService.getBots(ChannelCategory.CLIENT_UPDATES)) as unknown as Array<Record<string, any>>;
+        const live = bots
+            .filter((b) => b.lifecycle === 'active_verified' && b.status === 'active' && b.username && b.token)
+            .sort((a, b) => new Date(b.lastValidatedAt ?? 0).getTime() - new Date(a.lastValidatedAt ?? 0).getTime());
+        return live[0] ? { username: String(live[0].username).replace(/^@/, ''), token: String(live[0].token) } : null;
+    }
+
+    private async pickOwnerMobile(clientId: string): Promise<string | null> {
+        const now = Date.now();
+        const rows = await this.bufferClientService.model.find(
+            {
+                status: 'active', spamStatus: 'harsh', inUse: { $ne: true },
+                session: { $type: 'string', $ne: '' },
+                lastConnectedAt: { $gte: new Date(now - OWNER_CONNECT_MAX_AGE_MS) },
+            },
+            { _id: 0, mobile: 1, clientId: 1, status: 1, spamStatus: 1, inUse: 1, lastConnectedAt: 1, lastHealthCheckAttemptAt: 1 },
+        ).lean().exec() as unknown as OwnerCandidate[];
+        const mains = new Set((await this.clientService.findAll()).map((c) => canonMobile(c.mobile)).filter((m): m is string => !!m));
+        const owners = await readChannelOwnerMobiles((this.model as unknown as { db?: DbLike }).db);
+        const eligible = rows.map((r) => ({ ...r, hasSession: true })).filter((r) => isEligibleOwner(r, { mains, owners, now }));
+        return pickOwner(eligible, clientId)?.mobile ?? null;
+    }
+}
+
+async function botApi(token: string, method: string, params: Record<string, unknown>): Promise<any> {
+    const res = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(params),
+        signal: AbortSignal.timeout(15_000),
+    });
+    const body = await res.json().catch(() => null) as { ok?: boolean; result?: unknown; description?: string } | null;
+    if (!body?.ok) throw new Error(`bot ${method}: ${body?.description ?? `HTTP ${res.status}`}`);
+    return body.result;
+}
+
+/** Bot API only (no user session): the username resolves to a channel and the bot is an administrator there. */
+export async function verifyChannel(bot: BotRef, username: string): Promise<{ resolves: boolean; botAdmin: boolean; error?: string }> {
+    try {
+        const chat = await botApi(bot.token, 'getChat', { chat_id: `@${username}` });
+        const resolves = chat?.type === 'channel' && String(chat?.username ?? '').toLowerCase() === username.toLowerCase();
+        const member = await botApi(bot.token, 'getChatMember', { chat_id: chat.id, user_id: Number(bot.token.split(':')[0]) });
+        return { resolves, botAdmin: member?.status === 'administrator' };
+    } catch (error) {
+        return { resolves: false, botAdmin: false, error: error instanceof Error ? error.message : String(error) };
+    }
+}
