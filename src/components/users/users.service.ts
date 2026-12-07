@@ -478,8 +478,10 @@ export class UsersService {
    * Random healthy accounts that have been idle for `idleDays` (lastActive is an ISO string), outside the
    * buffer/promote pools and live clients. Foreign (non +91, mostly +92) first, like getBotCreatorAccounts:
    * they are limited less often. Used to give each notification channel its own repair admin.
+   * Client-channel owners (2026-12-07) use the same rule with `foreignOnly` (no +91 fill) and `oldestFirst`
+   * (least recently active first instead of random).
    */
-  async getDormantAccounts(limit: number = 10, idleDays: number = 30): Promise<User[]> {
+  async getDormantAccounts(limit: number = 10, idleDays: number = 30, opts: { foreignOnly?: boolean; oldestFirst?: boolean } = {}): Promise<User[]> {
     const cutoff = new Date(Date.now() - idleDays * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
     // Pool accounts AND live client accounts (the clients collection is not in getOwnAccountMobiles).
     const excluded: string[] = [];
@@ -495,13 +497,16 @@ export class UsersService {
           lastActive: { $lt: cutoff },
         },
       },
-      { $sample: { size: Math.max(1, n) } },
+      ...(opts.oldestFirst
+        // users holds several docs per mobile: over-fetch so the per-mobile dedupe below still fills `limit`.
+        ? [{ $sort: { lastActive: 1 as const, _id: 1 as const } }, { $limit: Math.max(1, n) * 4 }]
+        : [{ $sample: { size: Math.max(1, n) } }]),
     ]).exec() as unknown as Promise<User[]>;
     // users holds one doc per session: keep one per mobile / tgId so "the next account" is a different one.
     const seen = new Set<string>();
     const unique = (docs: User[]) => docs.filter(u => !seen.has(u.mobile) && !seen.has(`tg:${u.tgId}`) && seen.add(u.mobile) && seen.add(`tg:${u.tgId}`));
     const foreign = unique(await sample({ $not: /^\+?91/ }, limit));
-    if (foreign.length >= limit) return foreign.slice(0, limit);
+    if (opts.foreignOnly || foreign.length >= limit) return foreign.slice(0, limit);
     return [...foreign, ...unique(await sample({}, limit))].slice(0, limit);
   }
 

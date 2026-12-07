@@ -7,7 +7,6 @@ import { CLIENT_CHANNELS_COLLECTION } from './client-channel.schema';
  * create a broadcast channel, set its username, add the CMS bot as admin. Nothing is posted.
  */
 
-export const OWNER_CONNECT_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 export const USERNAME_TRIES = 3;
 
 /** Canonical mobile (digits, no '+'), or null when it is not a phone number. */
@@ -53,47 +52,33 @@ export function usernameVariants(clientId: string): string[] {
 }
 
 export interface OwnerCandidate {
-    mobile: string;
-    clientId?: string | null;
-    status?: string | null;
-    spamStatus?: string | null;
-    inUse?: boolean | null;
-    hasSession?: boolean;
-    lastConnectedAt?: Date | string | null;
-    lastHealthCheckAttemptAt?: Date | string | null;
+    mobile?: string | null;
+    tgId?: string | null;
+    lastActive?: string | null;
 }
 
-const ts = (v: Date | string | null | undefined): number => {
-    if (!v) return 0;
-    const t = new Date(v).getTime();
-    return Number.isFinite(t) ? t : 0;
-};
+/** Non-Indian: the canonical mobile does not start with 91 (same test as users.service getDormantAccounts). */
+export const isForeignMobile = (mobile: string): boolean => !/^91/.test(mobile);
 
 /**
- * Owner rule (owner 2026-12-07): buffer, active, SpamBot harsh (never swap supply), not inUse, has a pool session, not a
- * main, not already an owner, connected within 7 days and no failed health check since that connect.
+ * Owner rule v4 (owner 2026-12-07): the bot-repair dormant picker (users.service getDormantAccounts: healthy users
+ * doc, idle 30+ days, outside the pools and live clients) with foreignOnly + oldestFirst is the source of truth. On top
+ * of it only: non +91, has a tgId, not a main, not already a channel owner. Order is kept (least recently active first).
+ * The lease is checked per candidate by the caller.
  */
-export function isEligibleOwner(doc: OwnerCandidate, ctx: { mains: Set<string>; owners: Set<string>; now: number }): boolean {
-    const mobile = canonMobile(doc.mobile);
-    if (!mobile) return false;
-    if (doc.status !== 'active') return false;
-    if (doc.spamStatus !== 'harsh') return false;
-    if (doc.inUse === true) return false;
-    if (doc.hasSession !== true) return false;
-    if (ctx.mains.has(mobile) || ctx.owners.has(mobile)) return false;
-    const connected = ts(doc.lastConnectedAt);
-    if (!connected || ctx.now - connected > OWNER_CONNECT_MAX_AGE_MS) return false;
-    if (ts(doc.lastHealthCheckAttemptAt) > connected) return false;
-    return true;
-}
-
-/** Same persona's pools first (divya1 / divya2 for divya2), else any; random within the tier. */
-export function pickOwner<T extends OwnerCandidate>(eligible: T[], clientId: string, rng: () => number = Math.random): T | null {
-    const persona = personaOf(clientId);
-    const same = eligible.filter((d) => d.clientId && personaOf(d.clientId) === persona);
-    const tier = same.length ? same : eligible;
-    if (!tier.length) return null;
-    return tier[Math.min(tier.length - 1, Math.floor(rng() * tier.length))];
+export function eligibleOwners<T extends OwnerCandidate>(dormant: T[], ctx: { mains: Set<string>; owners: Set<string> }): Array<T & { mobile: string }> {
+    const out: Array<T & { mobile: string }> = [];
+    const seen = new Set<string>();
+    for (const doc of dormant) {
+        const mobile = canonMobile(doc.mobile);
+        if (!mobile || seen.has(mobile)) continue;
+        if (!isForeignMobile(mobile)) continue;
+        if (!doc.tgId) continue;
+        if (ctx.mains.has(mobile) || ctx.owners.has(mobile)) continue;
+        seen.add(mobile);
+        out.push({ ...doc, mobile });
+    }
+    return out;
 }
 
 /** Lowest clientId among the clients sharing a channel keeps it (reused); every other one gets a new channel. */
@@ -114,14 +99,23 @@ export interface OwnerChannelClient {
     destroy(): Promise<unknown>;
 }
 
+export interface OwnerDoc {
+    mobile?: string | null;
+    session?: string | null;
+    status?: string | null;
+    inUse?: boolean | null;
+    inPool?: boolean;
+}
+
 export interface OwnerChannelDeps {
-    findPoolDoc(mobile: string): Promise<{ mobile?: string | null; session?: string | null; status?: string | null; inUse?: boolean | null } | null>;
+    /** The owner account's doc: users session, status 'active' unless expired, inPool when a buffer/promote doc exists. */
+    findOwnerDoc(mobile: string): Promise<OwnerDoc | null>;
     primaryMobiles(): Promise<Set<string>>;
     poolKeyBusy(mobile: string, doc: { inUse?: boolean | null }): Promise<{ busy: boolean; reason?: string }>;
     acquireLease(mobile: string): Promise<CmsLeaseAcquire>;
     endLease(lease: CmsLeaseAcquire['lease'], teardownOk: boolean, mobile: string): Promise<void>;
-    /** Build (not connect) a client on exactly this pool session with the mobile's tg-config profile, retries off. */
-    createClient(mobile: string, poolSession: string): Promise<OwnerChannelClient>;
+    /** Build (not connect) a client on exactly this session with the mobile's tg-config profile, retries off. */
+    createClient(mobile: string, session: string): Promise<OwnerChannelClient>;
 }
 
 export interface OwnerChannelSpec {
@@ -144,13 +138,14 @@ const errText = (error: unknown): string => (error instanceof Error ? error.mess
  * returned with its stage and exact text (and the channel id when the channel was already created).
  */
 export async function createChannelOnOwner(input: string, spec: OwnerChannelSpec, deps: OwnerChannelDeps): Promise<OwnerChannelResult> {
-    const doc = await deps.findPoolDoc(input);
+    const doc = await deps.findOwnerDoc(input);
     const mobile = typeof doc?.mobile === 'string' && doc.mobile.trim() ? doc.mobile.trim() : input;
-    if (!doc) return { ok: false, stage: 'precheck', refused: 'not_a_pool_doc' };
+    if (!doc) return { ok: false, stage: 'precheck', refused: 'no_user_doc' };
     if (doc.status !== 'active') return { ok: false, stage: 'precheck', refused: `status_${doc.status ?? 'missing'}` };
     if (doc.inUse === true) return { ok: false, stage: 'precheck', refused: 'in_use' };
+    if (doc.inPool === true) return { ok: false, stage: 'precheck', refused: 'in_pool' };
     const poolSession = typeof doc.session === 'string' ? doc.session.trim() : '';
-    if (!poolSession) return { ok: false, stage: 'precheck', refused: 'no_pool_session' };
+    if (!poolSession) return { ok: false, stage: 'precheck', refused: 'no_session' };
     if ((await deps.primaryMobiles()).has(mobile)) return { ok: false, stage: 'precheck', refused: 'is_main' };
     const use = await deps.poolKeyBusy(mobile, doc);
     if (use.busy) return { ok: false, stage: 'lease', refused: `busy_${use.reason ?? 'unknown'}` };

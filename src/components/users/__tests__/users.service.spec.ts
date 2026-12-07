@@ -312,6 +312,21 @@ describe('UsersService (real Mongo)', () => {
             expect(r.map((u: any) => u.mobile)).toEqual(['923000000001', '919999000001']);
             expect((await service.getDormantAccounts(1, 30)).map((u: any) => u.mobile)).toEqual(['923000000001']);
         });
+
+        test('foreignOnly + oldestFirst (client-channel owners): no +91 fill, least recently active first', async () => {
+            telegramService.getOwnAccountMobiles.mockResolvedValue(['923000000009']);
+            clientsService.findAll = jest.fn(async () => []);
+            await seedUser({ mobile: '923000000002', lastActive: '2026-05-01' });
+            await seedUser({ mobile: '923000000001', lastActive: '2026-02-01' });
+            await seedUser({ mobile: '923000000001', lastActive: '2026-02-01' });  // second session doc: once only
+            await seedUser({ mobile: '923000000003', lastActive: '2026-03-01' });
+            await seedUser({ mobile: '919999000001', lastActive: '2026-01-01' });  // Indian: never returned
+            await seedUser({ mobile: '923000000009', lastActive: '2026-01-01' });  // pool account
+
+            const r = await service.getDormantAccounts(5, 30, { foreignOnly: true, oldestFirst: true });
+            expect(r.map((u: any) => u.mobile)).toEqual(['923000000001', '923000000003', '923000000002']);
+            expect((await service.getDormantAccounts(2, 30, { foreignOnly: true, oldestFirst: true })).map((u: any) => u.mobile)).toEqual(['923000000001', '923000000003']);
+        });
     });
 
     describe('leaderboard', () => {

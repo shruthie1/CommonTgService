@@ -65,7 +65,7 @@ import { accountFacetReadCollectionOf, type AccountHealthView } from './account-
 import { ACCOUNT_HEALTH_COLLECTION } from './account-health';
 import { checkPoolSessionInUse } from './pool-session-in-use';
 import { listPoolAuthorizations, type PoolAuthorizationsResult } from './pool-authorizations';
-import { createChannelOnOwner, ownerMobileForms, readChannelOwnerMobiles, type DbLike, type OwnerChannelResult, type OwnerChannelSpec } from '../client-channels/client-channel-create';
+import { canonMobile, createChannelOnOwner, ownerMobileForms, readChannelOwnerMobiles, type DbLike, type OwnerChannelResult, type OwnerChannelSpec } from '../client-channels/client-channel-create';
 import { decidePoolRetire, evidenceFromError, isAccountWideReason, isDuplicateKeyCollision, isSessionScopedReason, retireEvidenceFor, retireGuardLine, sameSessionKey, withFailedSession, type RetireEvidence } from './session-retire-guard';
 import { acquireCmsPoolLease, type CmsLeaseAcquire, type CmsPoolLease, type LeaseDb } from './cms-pool-lease';
 import { createNewSession as createNewSessionFromContext } from '../Telegram/manager/auth-operations';
@@ -2958,7 +2958,20 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
      */
     async createOwnedChannel(mobile: string, spec: OwnerChannelSpec): Promise<OwnerChannelResult> {
         const result = await createChannelOnOwner(mobile, spec, {
-            findPoolDoc: (m) => this.findOne(m, false) as Promise<{ mobile?: string | null; session?: string | null; status?: string | null; inUse?: boolean | null } | null>,
+            // Owner v4: a dormant users account (not a pool account), so the session comes from its users doc.
+            findOwnerDoc: async (m) => {
+                const rows = (await this.usersService.findByMobileAnyStatus(m)) ?? [];
+                const user = rows.find((u) => typeof u?.session === 'string' && u.session.trim()) ?? rows[0];
+                if (!user) return null;
+                const db = (this.model as unknown as { db?: { collection(n: string): { findOne(f: object, o?: object): Promise<unknown> } } })?.db;
+                const forms = ownerMobileForms(new Set([canonMobile(user.mobile) ?? String(user.mobile)]));
+                let inPool = true; // unreadable = treat as a pool account (refuse)
+                if (db) {
+                    const hits = await Promise.all(['bufferClients', 'promoteClients'].map((n) => db.collection(n).findOne({ mobile: { $in: forms } }, { projection: { _id: 1 } })));
+                    inPool = hits.some(Boolean);
+                }
+                return { mobile: user.mobile, session: user.session, status: (user as { expired?: boolean }).expired === true ? 'expired' : 'active', inPool };
+            },
             primaryMobiles: () => this.getPrimaryClientMobiles(),
             poolKeyBusy: (m, doc) => checkPoolSessionInUse((this.model as unknown as { db?: ParkedGuardDb })?.db, m, doc),
             acquireLease: (m) => this.acquirePoolLease(m),

@@ -6,11 +6,13 @@ import { ClientService } from '../clients/client.service';
 import { BotsService } from '../bots/bots.service';
 import { ChannelCategory } from '../bots/channel-category.enum';
 import { maskMobile } from '../monitor/monitor-util';
+import { UsersService } from '../users/users.service';
+import { checkPoolSessionInUse } from '../shared/pool-session-in-use';
+import type { ParkedGuardDb } from '../clients/parked-session-guard';
 import { Logger } from '../../utils/logger';
 import { CLIENT_CHANNEL_MODEL, ClientChannelDocument } from './client-channel.schema';
 import {
-    canonMobile, channelRole, isEligibleOwner, OWNER_CONNECT_MAX_AGE_MS, pickOwner, readChannelOwnerMobiles, usernameVariants,
-    type DbLike, type OwnerCandidate,
+    canonMobile, channelRole, eligibleOwners, readChannelOwnerMobiles, usernameVariants, type DbLike,
 } from './client-channel-create';
 
 export interface BotRef { username: string; token: string }
@@ -33,6 +35,7 @@ export class ClientChannelsService {
         @Inject(forwardRef(() => ClientService)) private readonly clientService: ClientService,
         @Inject(forwardRef(() => BufferClientService)) private readonly bufferClientService: BufferClientService,
         @Inject(forwardRef(() => BotsService)) private readonly botsService: BotsService,
+        @Inject(forwardRef(() => UsersService)) private readonly usersService: UsersService,
     ) {}
 
     async run(clientId: string): Promise<ClientChannelRunResult> {
@@ -73,7 +76,7 @@ export class ClientChannelsService {
             return { ok: true, clientId, source: 'reused', username: channelLink, channelId, owner: null };
         }
 
-        const owner = await this.pickOwnerMobile(clientId);
+        const owner = await this.pickOwnerMobile();
         if (!owner) return { ok: false, clientId, stage: 'pick_owner', refused: 'no_eligible_owner' };
         const masked = maskMobile(owner);
         const created = await this.bufferClientService.createOwnedChannel(owner, {
@@ -104,22 +107,26 @@ export class ClientChannelsService {
         return live[0] ? { username: String(live[0].username).replace(/^@/, ''), token: String(live[0].token) } : null;
     }
 
-    private async pickOwnerMobile(clientId: string): Promise<string | null> {
-        const now = Date.now();
-        const rows = await this.bufferClientService.model.find(
-            {
-                status: 'active', spamStatus: 'harsh', inUse: { $ne: true },
-                session: { $type: 'string', $ne: '' },
-                lastConnectedAt: { $gte: new Date(now - OWNER_CONNECT_MAX_AGE_MS) },
-            },
-            { _id: 0, mobile: 1, clientId: 1, status: 1, spamStatus: 1, inUse: 1, lastConnectedAt: 1, lastHealthCheckAttemptAt: 1 },
-        ).lean().exec() as unknown as OwnerCandidate[];
+    /**
+     * Owner v4 (owner 2026-12-07): the bot-repair dormant picker, non +91, least recently active first, minus mains,
+     * existing channel owners and any mobile with a live lease (or parked / unreadable guard).
+     */
+    private async pickOwnerMobile(): Promise<string | null> {
+        const dormant = await this.usersService.getDormantAccounts(OWNER_CANDIDATES, 30, { foreignOnly: true, oldestFirst: true });
         const mains = new Set((await this.clientService.findAll()).map((c) => canonMobile(c.mobile)).filter((m): m is string => !!m));
-        const owners = await readChannelOwnerMobiles((this.model as unknown as { db?: DbLike }).db);
-        const eligible = rows.map((r) => ({ ...r, hasSession: true })).filter((r) => isEligibleOwner(r, { mains, owners, now }));
-        return pickOwner(eligible, clientId)?.mobile ?? null;
+        const db = (this.model as unknown as { db?: DbLike & ParkedGuardDb }).db;
+        const owners = await readChannelOwnerMobiles(db);
+        for (const cand of eligibleOwners(dormant as unknown as Array<{ mobile?: string; tgId?: string; lastActive?: string }>, { mains, owners })) {
+            const use = await checkPoolSessionInUse(db, cand.mobile, null);
+            if (!use.busy) return cand.mobile;
+            this.logger.log(`client-channel kind=owner_skip mobile=${maskMobile(cand.mobile)} reason=${use.reason}`);
+        }
+        return null;
     }
 }
+
+/** How many dormant candidates to read (least recently active first) before the lease checks. */
+const OWNER_CANDIDATES = 20;
 
 async function botApi(token: string, method: string, params: Record<string, unknown>): Promise<any> {
     const res = await fetch(`https://api.telegram.org/bot${token}/${method}`, {

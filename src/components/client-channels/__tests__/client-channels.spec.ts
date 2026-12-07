@@ -5,7 +5,7 @@
  */
 import { Connection, Model } from 'mongoose';
 import {
-    channelRole, createChannelOnOwner, isEligibleOwner, OWNER_CONNECT_MAX_AGE_MS, pickOwner, usernameVariants,
+    channelRole, createChannelOnOwner, eligibleOwners, usernameVariants,
     type OwnerChannelClient, type OwnerChannelDeps, type OwnerCandidate,
 } from '../client-channel-create';
 import { ClientChannelSchema, CLIENT_CHANNELS_COLLECTION } from '../client-channel.schema';
@@ -30,52 +30,27 @@ jest.mock('../../../utils/bot-notice', () => ({
     sendBotNotice: jest.fn(() => Promise.resolve({ sent: true })),
 }));
 
-const NOW = Date.parse('2026-12-07T10:00:00Z');
 const HOUR = 60 * 60 * 1000;
+const dormant = (mobile: string, over: Partial<OwnerCandidate> = {}): OwnerCandidate => ({ mobile, tgId: `tg${mobile.slice(-4)}`, lastActive: '2026-03-01', ...over });
+const ctx = (over: Partial<{ mains: Set<string>; owners: Set<string> }> = {}) => ({ mains: new Set<string>(), owners: new Set<string>(), ...over });
 
-const base = (over: Partial<OwnerCandidate> = {}): OwnerCandidate => ({
-    mobile: '919000000001', clientId: 'divya1', status: 'active', spamStatus: 'harsh', inUse: false, hasSession: true,
-    lastConnectedAt: new Date(NOW - HOUR), lastHealthCheckAttemptAt: new Date(NOW - HOUR - 1000), ...over,
-});
-const ctx = (over: Partial<{ mains: Set<string>; owners: Set<string> }> = {}) => ({ mains: new Set<string>(), owners: new Set<string>(), now: NOW, ...over });
-
-describe('owner rule (isEligibleOwner)', () => {
-    it('accepts a harsh, active, recently connected, free buffer account', () => {
-        expect(isEligibleOwner(base(), ctx())).toBe(true);
+describe('owner rule v4 (eligibleOwners over the dormant picker)', () => {
+    it('keeps the picker order (least recently active first) and only foreign mobiles', () => {
+        const out = eligibleOwners([dormant('923000000001'), dormant('919000000002'), dormant('+8801700000003'), dormant('+919000000004')], ctx());
+        expect(out.map((d) => d.mobile)).toEqual(['923000000001', '8801700000003']);
     });
-    it.each([
-        ['not active', { status: 'inactive' }],
-        ['not harsh (swap supply)', { spamStatus: 'free' }],
-        ['never probed', { spamStatus: null }],
-        ['inUse', { inUse: true }],
-        ['no pool session', { hasSession: false }],
-        ['connected more than 7 days ago', { lastConnectedAt: new Date(NOW - OWNER_CONNECT_MAX_AGE_MS - 1) }],
-        ['never connected', { lastConnectedAt: null }],
-        ['a health check failed after the last connect', { lastHealthCheckAttemptAt: new Date(NOW - 1000) }],
-    ])('rejects %s', (_label, over) => {
-        expect(isEligibleOwner(base(over as Partial<OwnerCandidate>), ctx())).toBe(false);
+    it('rejects a main and an existing owner, in either mobile form', () => {
+        const rows = [dormant('+923000000001'), dormant('923000000002'), dormant('923000000003')];
+        const out = eligibleOwners(rows, ctx({ mains: new Set(['923000000001']), owners: new Set(['923000000002']) }));
+        expect(out.map((d) => d.mobile)).toEqual(['923000000003']);
     });
-    it('rejects a main, in either mobile form', () => {
-        expect(isEligibleOwner(base(), ctx({ mains: new Set(['919000000001']) }))).toBe(false);
-        expect(isEligibleOwner(base({ mobile: '+919000000001' }), ctx({ mains: new Set(['919000000001']) }))).toBe(false);
-    });
-    it('rejects an account that already owns a channel', () => {
-        expect(isEligibleOwner(base(), ctx({ owners: new Set(['919000000001']) }))).toBe(false);
+    it('rejects a doc with no tgId or no usable mobile, and a repeated mobile', () => {
+        const out = eligibleOwners([dormant('923000000001', { tgId: null }), dormant('x'), dormant('923000000002'), dormant('+923000000002')], ctx());
+        expect(out.map((d) => d.mobile)).toEqual(['923000000002']);
     });
 });
 
-describe('pickOwner / channelRole / usernameVariants', () => {
-    const a = base({ mobile: '919000000001', clientId: 'kavya1' });
-    const b = base({ mobile: '919000000002', clientId: 'divya1' });
-    const c = base({ mobile: '919000000003', clientId: 'divya2' });
-    it('prefers the same persona pools, random within them', () => {
-        expect(pickOwner([a, b, c], 'divya2', () => 0)?.mobile).toBe('919000000002');
-        expect(pickOwner([a, b, c], 'divya2', () => 0.99)?.mobile).toBe('919000000003');
-    });
-    it('falls back to any persona, and null when none', () => {
-        expect(pickOwner([a], 'divya2', () => 0)?.mobile).toBe('919000000001');
-        expect(pickOwner([], 'divya2')).toBeNull();
-    });
+describe('channelRole / usernameVariants', () => {
     it('the lowest clientId of a shared channel keeps it, the other gets a new one', () => {
         const all = [{ clientId: 'divya2', channelLink: 'paid_girrl_divya' }, { clientId: 'divya1', channelLink: 'Paid_Girrl_Divya' }];
         expect(channelRole('divya1', 'paid_girrl_divya', all)).toBe('reused');
@@ -101,7 +76,7 @@ describe('createChannelOnOwner (one try, stop on error)', () => {
             ...over,
         };
         const deps: OwnerChannelDeps = {
-            findPoolDoc: jest.fn(async () => ({ mobile: '919000000001', session: 'S', status: 'active', inUse: false })),
+            findOwnerDoc: jest.fn(async () => ({ mobile: '923000000001', session: 'S', status: 'active', inUse: false, inPool: false })),
             primaryMobiles: jest.fn(async () => new Set<string>()),
             poolKeyBusy: jest.fn(async () => ({ busy: false })),
             acquireLease: jest.fn(async () => ({ ok: true, lease: { lost: false, onLost: () => undefined } as any })),
@@ -117,7 +92,7 @@ describe('createChannelOnOwner (one try, stop on error)', () => {
         const out = await createChannelOnOwner('919000000001', spec, w.deps);
         expect(out).toEqual({ ok: true, channelId: '-1001234', username: 'divya_vc_2' });
         expect(w.calls).toEqual(['connect', 'check:divya_vc_2', 'create:Divya', 'username:divya_vc_2', 'bot:cmsbot', 'destroy']);
-        expect(w.release).toHaveBeenCalledWith(expect.anything(), true, '919000000001');
+        expect(w.release).toHaveBeenCalledWith(expect.anything(), true, '923000000001');
     });
     it('takes the next variant when a username is taken', async () => {
         const w = world({}, ['divya_vc_2']);
@@ -143,9 +118,23 @@ describe('createChannelOnOwner (one try, stop on error)', () => {
         expect(await createChannelOnOwner('919000000001', spec, busy.deps)).toMatchObject({ ok: false, refused: 'busy_live_lease' });
         expect(busy.deps.createClient).not.toHaveBeenCalled();
         const main = world();
-        (main.deps.primaryMobiles as jest.Mock).mockResolvedValue(new Set(['919000000001']));
+        (main.deps.primaryMobiles as jest.Mock).mockResolvedValue(new Set(['923000000001']));
         expect(await createChannelOnOwner('919000000001', spec, main.deps)).toMatchObject({ ok: false, refused: 'is_main' });
         expect(main.deps.createClient).not.toHaveBeenCalled();
+    });
+    it('a pool account, an expired user or a missing session is never connected', async () => {
+        for (const [doc, refused] of [
+            [{ mobile: '923000000001', session: 'S', status: 'active', inPool: true }, 'in_pool'],
+            [{ mobile: '923000000001', session: 'S', status: 'expired', inPool: false }, 'status_expired'],
+            [{ mobile: '923000000001', session: '', status: 'active', inPool: false }, 'no_session'],
+            [null, 'no_user_doc'],
+        ] as const) {
+            const w = world();
+            (w.deps.findOwnerDoc as jest.Mock).mockResolvedValue(doc);
+            expect(await createChannelOnOwner('923000000001', spec, w.deps)).toMatchObject({ ok: false, stage: 'precheck', refused });
+            expect(w.deps.acquireLease).not.toHaveBeenCalled();
+            expect(w.deps.createClient).not.toHaveBeenCalled();
+        }
     });
 });
 
@@ -253,15 +242,14 @@ describe('with MongoDB', () => {
         const clients = [
             { clientId: 'divya1', channelLink: 'paid_girrl_divya', name: 'Divya', mobile: '919100000001' },
             { clientId: 'divya2', channelLink: 'paid_girrl_divya', name: 'Divya', mobile: '919100000002' },
+            { clientId: 'kavya1', channelLink: 'paid_kavya', name: 'Kavya', mobile: '+923000000010' },
         ];
         const bots = [{ username: 'cmsbot', token: '111:abc', lifecycle: 'active_verified', status: 'active', lastValidatedAt: new Date() }];
-        function svc(created: unknown, poolRows: OwnerCandidate[] = [base({ mobile: '919000000005', clientId: 'divya1', lastConnectedAt: new Date(), lastHealthCheckAttemptAt: null })]) {
-            const buffer: any = {
-                model: { find: () => ({ lean: () => ({ exec: async () => poolRows }) }) },
-                createOwnedChannel: jest.fn(async () => created),
-            };
-            const s = new ClientChannelsService(M as any, { findAll: async () => clients } as any, buffer, { getBots: async () => bots } as any);
-            return { s, buffer };
+        function svc(created: unknown, rows: OwnerCandidate[] = [dormant('923000000005')]) {
+            const buffer: any = { createOwnedChannel: jest.fn(async () => created) };
+            const users: any = { getDormantAccounts: jest.fn(async () => rows) };
+            const s = new ClientChannelsService(M as any, { findAll: async () => clients } as any, buffer, { getBots: async () => bots } as any, users);
+            return { s, buffer, users };
         }
         const fetchOk = (results: unknown[]) => {
             const queue = [...results];
@@ -294,12 +282,31 @@ describe('with MongoDB', () => {
             const { s, buffer } = svc({ ok: true, channelId: '-1002', username: 'divya_vc_2' });
             const out = await s.run('divya2');
             expect(out).toMatchObject({ ok: true, source: 'new', username: 'divya_vc_2', verify: { resolves: true, botAdmin: true } });
-            expect(buffer.createOwnedChannel).toHaveBeenCalledWith('919000000005', { title: 'Divya', usernames: usernameVariants('divya2'), botUsername: 'cmsbot' });
+            expect(buffer.createOwnedChannel).toHaveBeenCalledWith('923000000005', { title: 'Divya', usernames: usernameVariants('divya2'), botUsername: 'cmsbot' });
             const doc = await M.findOne({ clientId: 'divya2' }).lean<any>();
-            expect(doc).toMatchObject({ ownerMobile: '919000000005', admins: ['cmsbot'], status: 'active', source: 'new', channelId: '-1002' });
+            expect(doc).toMatchObject({ ownerMobile: '923000000005', admins: ['cmsbot'], status: 'active', source: 'new', channelId: '-1002' });
+        });
+        it('asks the bot-repair dormant picker for foreign accounts, least recently active first', async () => {
+            const { s, users } = svc({ ok: false, stage: 'connect', error: 'x' });
+            await s.run('divya2');
+            expect(users.getDormantAccounts).toHaveBeenCalledWith(expect.any(Number), 30, { foreignOnly: true, oldestFirst: true });
+        });
+        it('skips an Indian mobile, a main and a leased mobile; takes the next one in order', async () => {
+            const leases = connection.db!.collection('accountLeases');
+            await leases.insertOne({ _id: '923000000006' as any, holder: { kind: 'cms' }, until: new Date(Date.now() + HOUR) });
+            try {
+                const { s, buffer } = svc({ ok: false, stage: 'connect', error: 'x' }, [
+                    dormant('919000000009'), dormant('923000000010'), dormant('923000000006'), dormant('923000000007'), dormant('923000000008'),
+                ]);
+                await s.run('divya2');
+                expect(buffer.createOwnedChannel).toHaveBeenCalledTimes(1);
+                expect(buffer.createOwnedChannel.mock.calls[0][0]).toBe('923000000007');
+            } finally {
+                await leases.deleteMany({});
+            }
         });
         it('no eligible owner (all are mains or owners): no Telegram call, no write', async () => {
-            await M.create(ownerDoc('x9', '919000000005'));
+            await M.create(ownerDoc('x9', '923000000005'));
             const { s, buffer } = svc({});
             const out = await s.run('divya2');
             expect(out).toMatchObject({ ok: false, stage: 'pick_owner', refused: 'no_eligible_owner' });
