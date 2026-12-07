@@ -1,4 +1,4 @@
-import { Controller, Get, HttpCode, Inject, NotFoundException, Param, Post, forwardRef } from '@nestjs/common';
+import { Body, ConflictException, Controller, Get, HttpCode, Inject, NotFoundException, Param, Post, forwardRef } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { ApiOperation, ApiParam, ApiTags } from '@nestjs/swagger';
 import { Model } from 'mongoose';
@@ -49,6 +49,21 @@ export class ClientChannelsController {
         const doc = await this.model.findOne({ clientId, status: 'active' }, { username: 1, ownerMobile: 1 }).lean().exec();
         if (!doc?.username || !doc.ownerMobile) throw new NotFoundException(`no active owned channel for ${clientId}`);
         const result = await this.bufferClientService.clearOwnedChannelTtl(doc.ownerMobile, doc.username);
-        return { clientId, username: doc.username, owner: maskMobile(doc.ownerMobile), ...result };
+        const out = { clientId, username: doc.username, owner: maskMobile(doc.ownerMobile), ...result };
+        if (result.ok !== true) throw new ConflictException(out);
+        return out;
+    }
+
+    @Post(':clientId/retire-pending')
+    @HttpCode(200)
+    @ApiOperation({
+        summary: 'Operator exit for a pending channel reservation that cannot be resolved (review 2026-12-07): the pending doc '
+            + 'becomes retired (retiredAt + reason). The owner stays excluded; the next run creates a new channel on a new owner. '
+            + 'Returns owner (last 4), channelId and username. 404 when there is no pending doc.',
+    })
+    @ApiParam({ name: 'clientId' })
+    retirePending(@Param('clientId') clientId: string, @Body() body?: { reason?: string }) {
+        const reason = typeof body?.reason === 'string' && body.reason.trim() ? body.reason.trim().slice(0, 200) : 'operator retire-pending';
+        return this.service.retirePending(clientId, reason);
     }
 }

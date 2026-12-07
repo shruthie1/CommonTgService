@@ -98,10 +98,11 @@ export class ClientChannelsService {
             if (NO_CHANNEL_STAGES.has(created.stage)) {
                 await this.model.deleteOne({ _id: reservation._id, status: 'pending' });
             } else {
-                if (created.channelId) await this.model.updateOne({ _id: reservation._id, status: 'pending' }, { $set: { channelId: created.channelId } });
+                const seen = { ...(created.channelId ? { channelId: created.channelId } : {}), ...(created.username ? { username: created.username } : {}) };
+                if (Object.keys(seen).length) await this.model.updateOne({ _id: reservation._id, status: 'pending' }, { $set: seen });
                 this.logger.warn(`client-channel kind=owner_kept_pending client=${clientId} owner=${masked} stage=${created.stage}`);
             }
-            return { ok: false, clientId, stage: created.stage, refused: created.refused, error: created.error, owner: masked, channelId: created.channelId };
+            return { ok: false, clientId, stage: created.stage, refused: created.refused, error: created.error, owner: masked, channelId: created.channelId, username: created.username };
         }
         const verify = await verifyChannel(bot, created.username);
         if (!verify.resolves || !verify.botAdmin) {
@@ -116,9 +117,11 @@ export class ClientChannelsService {
     }
 
     /**
-     * A pending doc for the client: re-verify the channel it recorded (bot resolves it by username and is admin). Pass:
-     * finalise to active, as a normal success. Fail, or no channel id: `pending_unresolved`, nothing created. An
-     * operator then fixes the channel by hand (public username + CMS bot admin) and runs again, or retires the doc.
+     * A pending doc for the client: re-verify the channel it recorded (bot resolves the username to the same chat id and
+     * is admin) and make sure auto-delete is off (bot reads it; only when it is on, the owner session clears it). Pass:
+     * finalise to active, as a normal success. Fail, or no channel id: `pending_unresolved`, nothing created. The
+     * operator then fixes the channel by hand (public username + CMS bot admin) and runs again, or calls
+     * POST /client-channels/:clientId/retire-pending, after which the next run creates a new channel on a new owner.
      */
     private async resolvePending(clientId: string, pending: Record<string, any>, bot: BotRef): Promise<ClientChannelRunResult> {
         const owner = pending.ownerMobile ? maskMobile(pending.ownerMobile) : undefined;
@@ -126,13 +129,40 @@ export class ClientChannelsService {
             ok: false, clientId, stage: 'pending_unresolved', error, owner, channelId: pending.channelId ?? null, username: pending.username,
         });
         if (!pending.channelId) return unresolved('pending reservation has no channel id; check the owner account by hand');
-        const { chatId, ...verify } = await verifyChannel(bot, pending.username);
+        const { chatId, autoDelete, ...verify } = await verifyChannel(bot, pending.username);
         const sameChannel = chatId === String(pending.channelId);
         if (!verify.resolves || !verify.botAdmin || !sameChannel) {
             return unresolved(`resolves=${verify.resolves} botAdmin=${verify.botAdmin} sameChannel=${sameChannel}${verify.error ? ` ${verify.error}` : ''}`);
         }
-        await this.model.updateOne({ _id: pending._id, status: 'pending' }, { $set: { status: 'active', admins: [bot.username], createdAt: new Date() } });
+        // Never activate a channel with auto-delete on: the same clear as the create flow, on the owner session.
+        if (autoDelete !== 0) {
+            const ttl = await this.bufferClientService.clearOwnedChannelTtl(pending.ownerMobile, pending.username);
+            if (ttl.ok !== true || ttl.after !== 0) {
+                return unresolved(`auto-delete ${autoDelete ?? 'unknown'} not cleared: ${ttl.ok === true ? `after=${ttl.after}` : `${ttl.stage} ${ttl.refused ?? ttl.error ?? ''}`.trim()}`);
+            }
+        }
+        const done = await this.model.updateOne({ _id: pending._id, status: 'pending' }, { $set: { status: 'active', admins: [bot.username], createdAt: new Date() } });
+        if (done.matchedCount === 0) return unresolved('pending doc changed during the run (adopted or retired elsewhere); not adopted');
         return { ok: true, clientId, source: 'new', username: pending.username, channelId: pending.channelId, owner: owner ?? null, adopted: true, verify };
+    }
+
+    /**
+     * Operator exit for an unresolvable reservation (review 2026-12-07): the client's pending doc becomes `retired`
+     * (retiredAt + reason). Its owner stays excluded (readChannelOwnerMobiles counts every status); the next run picks a
+     * new owner. 404 when there is no pending doc; 409 while a run is in progress.
+     */
+    async retirePending(clientId: string, reason: string): Promise<{ clientId: string; owner: string | null; channelId: string | null; username: string; retiredAt: Date; reason: string }> {
+        if (this.running) throw new ConflictException('a client-channel run is in progress');
+        const retiredAt = new Date();
+        const doc = await this.model.findOneAndUpdate(
+            { clientId, status: 'pending' },
+            { $set: { status: 'retired', retiredAt, retiredReason: reason } },
+            { sort: { createdAt: -1 }, returnDocument: 'after' },
+        ).lean().exec();
+        if (!doc) throw new NotFoundException(`no pending channel reservation for ${clientId}`);
+        const owner = doc.ownerMobile ? maskMobile(doc.ownerMobile) : null;
+        this.logger.warn(`client-channel kind=pending_retired client=${clientId} owner=${owner} channelId=${doc.channelId ?? 'none'} reason=${reason}`);
+        return { clientId, owner, channelId: doc.channelId ?? null, username: doc.username, retiredAt, reason };
     }
 
     /**
@@ -190,12 +220,15 @@ async function botApi(token: string, method: string, params: Record<string, unkn
 }
 
 /** Bot API only (no user session): the username resolves to a channel and the bot is an administrator there. */
-export async function verifyChannel(bot: BotRef, username: string): Promise<{ resolves: boolean; botAdmin: boolean; chatId?: string; error?: string }> {
+export async function verifyChannel(bot: BotRef, username: string): Promise<{ resolves: boolean; botAdmin: boolean; chatId?: string; autoDelete?: number; error?: string }> {
     try {
         const chat = await botApi(bot.token, 'getChat', { chat_id: `@${username}` });
         const resolves = chat?.type === 'channel' && String(chat?.username ?? '').toLowerCase() === username.toLowerCase();
         const member = await botApi(bot.token, 'getChatMember', { chat_id: chat.id, user_id: Number(bot.token.split(':')[0]) });
-        return { resolves, botAdmin: member?.status === 'administrator', chatId: chat?.id != null ? String(chat.id) : undefined };
+        return {
+            resolves, botAdmin: member?.status === 'administrator', chatId: chat?.id != null ? String(chat.id) : undefined,
+            autoDelete: Number(chat?.message_auto_delete_time ?? 0),
+        };
     } catch (error) {
         return { resolves: false, botAdmin: false, error: error instanceof Error ? error.message : String(error) };
     }

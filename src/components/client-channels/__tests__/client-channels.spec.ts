@@ -11,6 +11,7 @@ import {
 } from '../client-channel-create';
 import { ClientChannelSchema, CLIENT_CHANNELS_COLLECTION } from '../client-channel.schema';
 import { ClientChannelsService } from '../client-channels.service';
+import { ClientChannelsController } from '../client-channels.controller';
 import { ClientService } from '../../clients/client.service';
 import { BufferClient, BufferClientSchema } from '../../buffer-clients/schemas/buffer-client.schema';
 import { BufferClientService } from '../../buffer-clients/buffer-client.service';
@@ -96,6 +97,12 @@ describe('createChannelOnOwner (one try, stop on error)', () => {
         }
     });
 
+    it('a failure after the username check carries the chosen username and the channel id', async () => {
+        const w = world({ setUsername: jest.fn(async () => { throw new Error('CHANNELS_ADMIN_PUBLIC_TOO_MUCH'); }) }, ['divya_vc_2']);
+        const out = await createChannelOnOwner('919000000001', spec, w.deps);
+        expect(out).toEqual({ ok: false, stage: 'set_username', error: 'CHANNELS_ADMIN_PUBLIC_TOO_MUCH', channelId: '-1001234', username: 'divya_vc_2_1' });
+    });
+
     it('creates, sets the username, adds the bot, then disconnects and releases the lease', async () => {
         const w = world();
         const out = await createChannelOnOwner('919000000001', spec, w.deps);
@@ -106,7 +113,7 @@ describe('createChannelOnOwner (one try, stop on error)', () => {
     it('auto-delete still on after SetHistoryTTL(0): stops at clear_ttl with the values, nothing else done (owner 2026-12-07)', async () => {
         const w = world({ clearHistoryTtl: jest.fn(async () => ({ before: 86400, after: 86400 })) });
         const out = await createChannelOnOwner('919000000001', spec, w.deps);
-        expect(out).toEqual({ ok: false, stage: 'clear_ttl', error: 'ttl_period 86400 after SetHistoryTTL(0) (before 86400)', channelId: '-1001234' });
+        expect(out).toEqual({ ok: false, stage: 'clear_ttl', error: 'ttl_period 86400 after SetHistoryTTL(0) (before 86400)', channelId: '-1001234', username: 'divya_vc_2' });
         expect(w.client.setUsername).not.toHaveBeenCalled();
         expect(w.client.addBotAdmin).not.toHaveBeenCalled();
         expect(w.release).toHaveBeenCalled();
@@ -125,7 +132,7 @@ describe('createChannelOnOwner (one try, stop on error)', () => {
     it('a restriction error stops at its stage with the exact text and the created channel id, no retry', async () => {
         const w = world({ addBotAdmin: jest.fn(async () => { throw new Error('CHAT_ADMIN_REQUIRED'); }) });
         const out = await createChannelOnOwner('919000000001', spec, w.deps);
-        expect(out).toEqual({ ok: false, stage: 'add_bot', error: 'CHAT_ADMIN_REQUIRED', channelId: '-1001234' });
+        expect(out).toEqual({ ok: false, stage: 'add_bot', error: 'CHAT_ADMIN_REQUIRED', channelId: '-1001234', username: 'divya_vc_2' });
         expect(w.client.addBotAdmin).toHaveBeenCalledTimes(1);
         expect(w.release).toHaveBeenCalled();
     });
@@ -306,7 +313,7 @@ describe('with MongoDB', () => {
         ];
         const bots = [{ username: 'cmsbot', token: '111:abc', lifecycle: 'active_verified', status: 'active', lastValidatedAt: new Date() }];
         function svc(created: unknown, rows: OwnerCandidate[] = [dormant('923000000005')]) {
-            const buffer: any = { createOwnedChannel: jest.fn(async () => created) };
+            const buffer: any = { createOwnedChannel: jest.fn(async () => created), clearOwnedChannelTtl: jest.fn(async () => ({ ok: true, before: 86400, after: 0, ownerDefault: 86400 })) };
             const users: any = { getDormantAccounts: jest.fn(async () => rows) };
             const s = new ClientChannelsService(M as any, { findAll: async () => clients } as any, buffer, { getBots: async () => bots } as any, users);
             return { s, buffer, users };
@@ -421,6 +428,59 @@ describe('with MongoDB', () => {
             expect(buffer.createOwnedChannel).not.toHaveBeenCalled();
             expect(users.getDormantAccounts).not.toHaveBeenCalled();
         });
+        // Re-review 2026-12-07.
+        it('a kept failure stores the channel id and the username actually chosen, not the placeholder', async () => {
+            const { s } = svc({ ok: false, stage: 'set_username', error: 'CHANNELS_ADMIN_PUBLIC_TOO_MUCH', channelId: '-1009', username: 'divya_vc_2_1' });
+            const out = await s.run('divya2');
+            expect(out).toMatchObject({ ok: false, username: 'divya_vc_2_1', channelId: '-1009' });
+            expect(await M.findOne({ clientId: 'divya2' }).lean<any>()).toMatchObject({ status: 'pending', channelId: '-1009', username: 'divya_vc_2_1' });
+        });
+        it('adopt with auto-delete on: the owner session clears it first, then the doc becomes active', async () => {
+            await M.collection.insertOne(pendingDoc());
+            fetchOk([{ id: -1002, type: 'channel', username: 'divya_vc_2', message_auto_delete_time: 86400 }, { status: 'administrator' }]);
+            const { s, buffer } = svc(null);
+            expect(await s.run('divya2')).toMatchObject({ ok: true, adopted: true });
+            expect(buffer.clearOwnedChannelTtl).toHaveBeenCalledWith('923000000009', 'divya_vc_2');
+            expect(await M.countDocuments({ status: 'active' })).toBe(1);
+        });
+        it('adopt with auto-delete on that cannot be cleared: pending_unresolved, stays pending', async () => {
+            await M.collection.insertOne(pendingDoc());
+            fetchOk([{ id: -1002, type: 'channel', username: 'divya_vc_2', message_auto_delete_time: 86400 }, { status: 'administrator' }]);
+            const { s, buffer } = svc(null);
+            buffer.clearOwnedChannelTtl.mockResolvedValue({ ok: false, stage: 'lease', refused: 'busy_lease' });
+            expect(await s.run('divya2')).toMatchObject({ ok: false, stage: 'pending_unresolved', error: expect.stringContaining('auto-delete 86400 not cleared: lease busy_lease') });
+            expect(await M.countDocuments({ status: 'pending' })).toBe(1);
+        });
+        it('adopt with auto-delete off never connects the owner', async () => {
+            await M.collection.insertOne(pendingDoc());
+            fetchOk([{ id: -1002, type: 'channel', username: 'divya_vc_2' }, { status: 'administrator' }]);
+            const { s, buffer } = svc(null);
+            expect(await s.run('divya2')).toMatchObject({ ok: true, adopted: true });
+            expect(buffer.clearOwnedChannelTtl).not.toHaveBeenCalled();
+        });
+        it('adopt that matches no pending doc (someone else adopted it) is not reported as adopted', async () => {
+            await M.collection.insertOne(pendingDoc());
+            fetchOk([{ id: -1002, type: 'channel', username: 'divya_vc_2' }, { status: 'administrator' }]);
+            const { s } = svc(null);
+            jest.spyOn(M, 'updateOne').mockResolvedValueOnce({ matchedCount: 0, modifiedCount: 0 } as any);
+            expect(await s.run('divya2')).toMatchObject({ ok: false, stage: 'pending_unresolved', error: expect.stringContaining('not adopted') });
+        });
+        it('retire-pending: the pending doc becomes retired with a reason, the owner stays excluded, the next run picks a new owner', async () => {
+            await M.collection.insertOne(pendingDoc());
+            const { s, buffer } = svc({ ok: false, stage: 'precheck', refused: 'x' });
+            const out = await (s as any).retirePending('divya2', 'channel lost');
+            expect(out).toMatchObject({ clientId: 'divya2', owner: expect.stringContaining('0009'), channelId: '-1002', username: 'divya_vc_2', reason: 'channel lost' });
+            expect(await M.findOne({ clientId: 'divya2' }).lean<any>()).toMatchObject({ status: 'retired', retiredReason: 'channel lost', retiredAt: expect.any(Date) });
+            expect([...await readChannelOwnerMobiles(connection.db as any)]).toEqual(['923000000009']);
+            await s.run('divya2');
+            expect(buffer.createOwnedChannel).toHaveBeenCalledTimes(1);
+        });
+        it('retire-pending with no pending doc: 404, nothing changed', async () => {
+            await M.collection.insertOne(pendingDoc({ status: 'active' }));
+            const { s } = svc(null);
+            await expect((s as any).retirePending('divya2', 'x')).rejects.toMatchObject({ status: 404 });
+            expect(await M.countDocuments({ status: 'active' })).toBe(1);
+        });
         it('createOwnedChannel throws: the reservation is kept (a channel may exist)', async () => {
             const { s, buffer } = svc(null);
             buffer.createOwnedChannel.mockRejectedValue(new Error('socket closed'));
@@ -463,5 +523,21 @@ describe('with MongoDB', () => {
             expect(buffer.createOwnedChannel).not.toHaveBeenCalled();
             expect(await M.countDocuments({ clientId: 'divya2' })).toBe(0);
         });
+    });
+});
+
+describe('ClientChannelsController clear-ttl status (re-review 2026-12-07)', () => {
+    const model: any = { findOne: () => ({ lean: () => ({ exec: async () => ({ username: 'ramya_vc_2', ownerMobile: '923000000001' }) }) }) };
+    it('a stage failure is a 409 with the stage in the body, not a 200', async () => {
+        const buffer: any = { clearOwnedChannelTtl: jest.fn(async () => ({ ok: false, stage: 'lease', refused: 'busy_lease' })) };
+        const c = new ClientChannelsController({} as any, model, buffer);
+        const err = await c.clearTtl('ramya2').catch((e) => e);
+        expect(err?.getStatus?.()).toBe(409);
+        expect(err.getResponse()).toMatchObject({ clientId: 'ramya2', ok: false, stage: 'lease', refused: 'busy_lease' });
+    });
+    it('success stays a 200 body', async () => {
+        const buffer: any = { clearOwnedChannelTtl: jest.fn(async () => ({ ok: true, before: 86400, after: 0, ownerDefault: 86400 })) };
+        const c = new ClientChannelsController({} as any, model, buffer);
+        await expect(c.clearTtl('ramya2')).resolves.toMatchObject({ ok: true, after: 0 });
     });
 });

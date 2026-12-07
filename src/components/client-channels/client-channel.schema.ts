@@ -49,6 +49,10 @@ export class ClientChannel {
     @Prop({ type: Date, default: null })
     retiredAt: Date | null;
 
+    /** Why the doc was retired (e.g. operator retire-pending). The owner stays excluded either way. */
+    @Prop({ type: String, default: null })
+    retiredReason: string | null;
+
     @Prop({ type: Date, default: null })
     nextPostAt: Date | null;
 

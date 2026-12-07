@@ -128,7 +128,7 @@ export type OwnerChannelStage = 'precheck' | 'lease' | 'connect' | 'check_userna
 
 export type OwnerChannelResult =
     | { ok: true; channelId: string; username: string }
-    | { ok: false; stage: OwnerChannelStage; refused?: string; error?: string; channelId?: string };
+    | { ok: false; stage: OwnerChannelStage; refused?: string; error?: string; channelId?: string; username?: string };
 
 export type OwnerTtlResult =
     | { ok: true; before: number; after: number; ownerDefault: number | null }
@@ -212,10 +212,13 @@ async function clearTtlOrThrow(client: OwnerChannelClient, ref: string): Promise
  */
 export async function createChannelOnOwner(input: string, spec: OwnerChannelSpec, deps: OwnerChannelDeps): Promise<OwnerChannelResult> {
     let channelId: string | undefined;
-    const fail = (stage: OwnerChannelStage, error: string): OwnerChannelResult => ({ ok: false, stage, error, ...(channelId ? { channelId } : {}) });
+    let username: string | null = null;
+    // The chosen username travels with every failure after the check, so a kept reservation records the real one.
+    const fail = (stage: OwnerChannelStage, error: string): OwnerChannelResult => ({
+        ok: false, stage, error, ...(channelId ? { channelId } : {}), ...(username ? { username } : {}),
+    });
     return withOwnerSession<OwnerChannelResult>(input, deps, async (client, ctx) => {
         ctx.stage = 'check_username';
-        let username: string | null = null;
         for (const candidate of spec.usernames.slice(0, USERNAME_TRIES)) {
             if (ctx.leaseLost()) return fail(ctx.stage, 'cms lease lost');
             if (await client.checkUsername(candidate)) { username = candidate; break; }
