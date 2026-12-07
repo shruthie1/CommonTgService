@@ -65,7 +65,9 @@ export class ClientChannelsService {
         const bot = await this.cmsBot();
         if (!bot) return { ok: false, clientId, stage: 'bot', refused: 'no_active_client_updates_bot' };
 
-        if (channelRole(clientId, channelLink, clients) === 'reused') {
+        // A retired reused doc means the pair channel is dead (owner 2026-12-07): this client gets a new channel.
+        const reuseRetired = await this.model.exists({ clientId, source: 'reused', status: 'retired' });
+        if (!reuseRetired && channelRole(clientId, channelLink, clients) === 'reused') {
             if (!channelLink) return { ok: false, clientId, stage: 'precheck', refused: 'no_channel_link' };
             const chat = await botApi(bot.token, 'getChat', { chat_id: `@${channelLink}` }).catch(() => null);
             const channelId = chat && chat.id !== undefined ? String(chat.id) : null;

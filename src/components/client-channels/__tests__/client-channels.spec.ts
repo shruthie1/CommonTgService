@@ -264,6 +264,16 @@ describe('with MongoDB', () => {
             expect(buffer.createOwnedChannel).not.toHaveBeenCalled();
             expect(await M.countDocuments({ clientId: 'divya1', ownerMobile: null, source: 'reused' })).toBe(1);
         });
+        it('a retired reused doc: the client gets a new channel with its own usernames, never a second reused doc', async () => {
+            await M.create({ ...ownerDoc('divya1', null, 'retired'), username: 'paid_girrl_divya', retiredAt: new Date() });
+            fetchOk([{ id: -1003, type: 'channel', username: 'divya_vc_1' }, { status: 'administrator' }]);
+            const { s, buffer } = svc({ ok: true, channelId: '-1003', username: 'divya_vc_1' });
+            const out = await s.run('divya1');
+            expect(out).toMatchObject({ ok: true, source: 'new', username: 'divya_vc_1', channelId: '-1003' });
+            expect(buffer.createOwnedChannel).toHaveBeenCalledWith('923000000005', { title: 'Divya', usernames: usernameVariants('divya1'), botUsername: 'cmsbot' });
+            expect(await M.countDocuments({ clientId: 'divya1', status: 'active', source: 'new' })).toBe(1);
+            expect(await M.countDocuments({ clientId: 'divya1', source: 'reused' })).toBe(1);
+        });
         it('a failed Telegram step writes nothing and returns the exact error', async () => {
             const { s } = svc({ ok: false, stage: 'set_username', error: 'CHANNELS_ADMIN_PUBLIC_TOO_MUCH', channelId: '-1009' });
             const out = await s.run('divya2');
