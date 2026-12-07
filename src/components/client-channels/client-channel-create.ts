@@ -89,6 +89,13 @@ export interface OwnerChannelClient {
     createBroadcast(title: string): Promise<{ id: string }>;
     setUsername(channelId: string, username: string): Promise<unknown>;
     addBotAdmin(channelId: string, botUsername: string): Promise<unknown>;
+    /**
+     * Auto-delete off (owner 2026-12-07): read ttl_period (GetFullChannel), SetHistoryTTL(0) when it is not 0, read it
+     * again. `ref` is the channel id when this client created it, else its username (resolved by the owner session).
+     */
+    clearHistoryTtl(ref: string): Promise<{ before: number; after: number }>;
+    /** account.GetDefaultHistoryTTL: the owner's default auto-delete that new chats inherit (read only). */
+    defaultHistoryTtl(): Promise<number>;
     destroy(): Promise<unknown>;
 }
 
@@ -117,20 +124,31 @@ export interface OwnerChannelSpec {
     botUsername: string;
 }
 
-export type OwnerChannelStage = 'precheck' | 'lease' | 'connect' | 'check_username' | 'create' | 'set_username' | 'add_bot';
+export type OwnerChannelStage = 'precheck' | 'lease' | 'connect' | 'check_username' | 'create' | 'clear_ttl' | 'set_username' | 'add_bot';
 
 export type OwnerChannelResult =
     | { ok: true; channelId: string; username: string }
     | { ok: false; stage: OwnerChannelStage; refused?: string; error?: string; channelId?: string };
 
+export type OwnerTtlResult =
+    | { ok: true; before: number; after: number; ownerDefault: number | null }
+    | { ok: false; stage: OwnerChannelStage; refused?: string; error?: string };
+
 const errText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
+type Fail = { ok: false; stage: OwnerChannelStage; refused?: string; error?: string };
+
 /**
- * One try, no retry: precheck -> lease -> connect -> first free username (at most USERNAME_TRIES) -> create broadcast
- * channel -> set username -> add the bot as admin -> disconnect -> release the lease. Any error stops the flow and is
- * returned with its stage and exact text (and the channel id when the channel was already created).
+ * Shared guard for every owner-session action: precheck -> lease -> build client on the users session -> connect ->
+ * `work` -> disconnect -> release the lease. One try, no retry. `work` sets `ctx.stage` as it goes; any error stops
+ * and is returned with that stage and its exact text.
  */
-export async function createChannelOnOwner(input: string, spec: OwnerChannelSpec, deps: OwnerChannelDeps): Promise<OwnerChannelResult> {
+async function withOwnerSession<R extends { ok: boolean }>(
+    input: string,
+    deps: OwnerChannelDeps,
+    work: (client: OwnerChannelClient, ctx: { stage: OwnerChannelStage; leaseLost(): boolean }) => Promise<R>,
+    onError: (stage: OwnerChannelStage, error: string) => R,
+): Promise<R | Fail> {
     const doc = await deps.findOwnerDoc(input);
     const mobile = typeof doc?.mobile === 'string' && doc.mobile.trim() ? doc.mobile.trim() : input;
     if (!doc) return { ok: false, stage: 'precheck', refused: 'no_user_doc' };
@@ -147,44 +165,81 @@ export async function createChannelOnOwner(input: string, spec: OwnerChannelSpec
 
     let client: OwnerChannelClient | null = null;
     let teardownOk = true;
-    let stage: OwnerChannelStage = 'connect';
-    let channelId: string | undefined;
-    const leaseLost = (): boolean => lease.lease?.lost === true;
-    const lost = (): OwnerChannelResult => ({ ok: false, stage, error: 'cms lease lost', ...(channelId ? { channelId } : {}) });
+    const ctx = { stage: 'connect' as OwnerChannelStage, leaseLost: (): boolean => lease.lease?.lost === true };
     try {
         client = await deps.createClient(mobile, poolSession);
         const built = client;
         lease.lease?.onLost?.(() => { void built.destroy().catch(() => undefined); });
-        if (leaseLost()) return lost();
+        if (ctx.leaseLost()) return onError(ctx.stage, 'cms lease lost');
         await client.connect();
-
-        stage = 'check_username';
-        let username: string | null = null;
-        for (const candidate of spec.usernames.slice(0, USERNAME_TRIES)) {
-            if (leaseLost()) return lost();
-            if (await client.checkUsername(candidate)) { username = candidate; break; }
-        }
-        if (!username) return { ok: false, stage, error: `USERNAME_OCCUPIED: ${spec.usernames.slice(0, USERNAME_TRIES).join(', ')}` };
-
-        stage = 'create';
-        if (leaseLost()) return lost();
-        channelId = (await client.createBroadcast(spec.title)).id;
-
-        stage = 'set_username';
-        if (leaseLost()) return lost();
-        await client.setUsername(channelId, username);
-
-        stage = 'add_bot';
-        if (leaseLost()) return lost();
-        await client.addBotAdmin(channelId, spec.botUsername);
-
-        return { ok: true, channelId, username };
+        return await work(client, ctx);
     } catch (error) {
-        return { ok: false, stage, error: errText(error), ...(channelId ? { channelId } : {}) };
+        return onError(ctx.stage, errText(error));
     } finally {
         if (client) {
             try { await client.destroy(); } catch { teardownOk = false; }
         }
         await deps.endLease(lease.lease, teardownOk, mobile);
     }
+}
+
+/** SetHistoryTTL(0) result check: anything but 0 after the call is an error (exact values in the text). */
+async function clearTtlOrThrow(client: OwnerChannelClient, ref: string): Promise<{ before: number; after: number }> {
+    const ttl = await client.clearHistoryTtl(ref);
+    if (ttl.after !== 0) throw new Error(`ttl_period ${ttl.after} after SetHistoryTTL(0) (before ${ttl.before})`);
+    return ttl;
+}
+
+/**
+ * One try, no retry: precheck -> lease -> connect -> first free username (at most USERNAME_TRIES) -> create broadcast
+ * channel -> auto-delete off (a new channel inherits the owner's default TTL; owner 2026-12-07) -> set username ->
+ * add the bot as admin -> disconnect -> release the lease. Any error stops the flow and is returned with its stage
+ * and exact text (and the channel id when the channel was already created).
+ */
+export async function createChannelOnOwner(input: string, spec: OwnerChannelSpec, deps: OwnerChannelDeps): Promise<OwnerChannelResult> {
+    let channelId: string | undefined;
+    const fail = (stage: OwnerChannelStage, error: string): OwnerChannelResult => ({ ok: false, stage, error, ...(channelId ? { channelId } : {}) });
+    return withOwnerSession<OwnerChannelResult>(input, deps, async (client, ctx) => {
+        ctx.stage = 'check_username';
+        let username: string | null = null;
+        for (const candidate of spec.usernames.slice(0, USERNAME_TRIES)) {
+            if (ctx.leaseLost()) return fail(ctx.stage, 'cms lease lost');
+            if (await client.checkUsername(candidate)) { username = candidate; break; }
+        }
+        if (!username) return fail(ctx.stage, `USERNAME_OCCUPIED: ${spec.usernames.slice(0, USERNAME_TRIES).join(', ')}`);
+
+        ctx.stage = 'create';
+        if (ctx.leaseLost()) return fail(ctx.stage, 'cms lease lost');
+        channelId = (await client.createBroadcast(spec.title)).id;
+
+        ctx.stage = 'clear_ttl';
+        if (ctx.leaseLost()) return fail(ctx.stage, 'cms lease lost');
+        await clearTtlOrThrow(client, channelId);
+
+        ctx.stage = 'set_username';
+        if (ctx.leaseLost()) return fail(ctx.stage, 'cms lease lost');
+        await client.setUsername(channelId, username);
+
+        ctx.stage = 'add_bot';
+        if (ctx.leaseLost()) return fail(ctx.stage, 'cms lease lost');
+        await client.addBotAdmin(channelId, spec.botUsername);
+
+        return { ok: true, channelId, username };
+    }, fail);
+}
+
+/**
+ * Auto-delete off on an existing client channel, from its owner session (owner 2026-12-07). Same guards and lease as
+ * creation. Also reads the owner's default TTL (the cause when a new channel came out with auto-delete on).
+ */
+export async function clearChannelTtlOnOwner(input: string, username: string, deps: OwnerChannelDeps): Promise<OwnerTtlResult> {
+    const fail = (stage: OwnerChannelStage, error: string): OwnerTtlResult => ({ ok: false, stage, error });
+    return withOwnerSession<OwnerTtlResult>(input, deps, async (client, ctx) => {
+        ctx.stage = 'clear_ttl';
+        if (ctx.leaseLost()) return fail(ctx.stage, 'cms lease lost');
+        let ownerDefault: number | null = null;
+        try { ownerDefault = await client.defaultHistoryTtl(); } catch { ownerDefault = null; }
+        const ttl = await clearTtlOrThrow(client, username);
+        return { ok: true, before: ttl.before, after: ttl.after, ownerDefault };
+    }, fail);
 }

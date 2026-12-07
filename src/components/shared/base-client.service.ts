@@ -65,7 +65,7 @@ import { accountFacetReadCollectionOf, type AccountHealthView } from './account-
 import { ACCOUNT_HEALTH_COLLECTION } from './account-health';
 import { checkPoolSessionInUse } from './pool-session-in-use';
 import { listPoolAuthorizations, type PoolAuthorizationsResult } from './pool-authorizations';
-import { canonMobile, createChannelOnOwner, ownerMobileForms, readChannelOwnerMobiles, type DbLike, type OwnerChannelResult, type OwnerChannelSpec } from '../client-channels/client-channel-create';
+import { canonMobile, clearChannelTtlOnOwner, createChannelOnOwner, ownerMobileForms, readChannelOwnerMobiles, type DbLike, type OwnerChannelDeps, type OwnerChannelResult, type OwnerChannelSpec, type OwnerTtlResult } from '../client-channels/client-channel-create';
 import { decidePoolRetire, evidenceFromError, isAccountWideReason, isDuplicateKeyCollision, isSessionScopedReason, retireEvidenceFor, retireGuardLine, sameSessionKey, withFailedSession, type RetireEvidence } from './session-retire-guard';
 import { acquireCmsPoolLease, type CmsLeaseAcquire, type CmsPoolLease, type LeaseDb } from './cms-pool-lease';
 import { createNewSession as createNewSessionFromContext } from '../Telegram/manager/auth-operations';
@@ -2957,7 +2957,20 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
      * main, key not busy, CMS lease, pool session with its tg-config profile, retries off. Nothing is posted.
      */
     async createOwnedChannel(mobile: string, spec: OwnerChannelSpec): Promise<OwnerChannelResult> {
-        const result = await createChannelOnOwner(mobile, spec, {
+        const result = await createChannelOnOwner(mobile, spec, this.ownerChannelDeps());
+        this.logger.log(`client-channel kind=create pool=${this.clientType} mobile=${maskMobile(mobile)} ok=${result.ok}${result.ok === true ? ` channel=${result.channelId} username=${result.username}` : ` stage=${result.stage} refused=${result.refused ?? '-'} error=${result.error ?? '-'}${result.channelId ? ` channel=${result.channelId}` : ''}`}`);
+        return result;
+    }
+
+    /** Auto-delete off on an existing client channel from its owner session (owner 2026-12-07); same guards as create. */
+    async clearOwnedChannelTtl(mobile: string, username: string): Promise<OwnerTtlResult> {
+        const result = await clearChannelTtlOnOwner(mobile, username, this.ownerChannelDeps());
+        this.logger.log(`client-channel kind=clear_ttl mobile=${maskMobile(mobile)} channel=@${username} ${JSON.stringify(result)}`);
+        return result;
+    }
+
+    private ownerChannelDeps(): OwnerChannelDeps {
+        return {
             // Owner v4: a dormant users account (not a pool account), so the session comes from its users doc.
             findOwnerDoc: async (m) => {
                 const rows = (await this.usersService.findByMobileAnyStatus(m)) ?? [];
@@ -2999,6 +3012,28 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
                         return { id };
                     },
                     setUsername: (id, username) => client.invoke(new Api.channels.UpdateUsername({ channel: inputChannel(id), username })),
+                    clearHistoryTtl: async (ref) => {
+                        let channel = channels.get(ref);
+                        if (!channel) {
+                            const peer = await client.getInputEntity(ref.replace(/^@/, ''));
+                            if (!(peer instanceof Api.InputPeerChannel)) throw new Error(`${ref} is not a channel`);
+                            channel = new Api.InputChannel({ channelId: peer.channelId, accessHash: peer.accessHash });
+                        }
+                        const target = channel;
+                        const read = async (): Promise<number> => {
+                            const full = await client.invoke(new Api.channels.GetFullChannel({ channel: target }));
+                            return Number((full.fullChat as Api.ChannelFull).ttlPeriod ?? 0);
+                        };
+                        const before = await read();
+                        if (before !== 0) {
+                            await client.invoke(new Api.messages.SetHistoryTTL({
+                                peer: new Api.InputPeerChannel({ channelId: target.channelId, accessHash: target.accessHash }),
+                                period: 0,
+                            }));
+                        }
+                        return { before, after: await read() };
+                    },
+                    defaultHistoryTtl: async () => Number((await client.invoke(new Api.messages.GetDefaultHistoryTTL())).period ?? 0),
                     addBotAdmin: async (id, botUsername) => client.invoke(new Api.channels.EditAdmin({
                         channel: inputChannel(id),
                         userId: await client.getInputEntity(botUsername),
@@ -3011,9 +3046,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
                     destroy: () => client.destroy(),
                 };
             },
-        });
-        this.logger.log(`client-channel kind=create pool=${this.clientType} mobile=${maskMobile(mobile)} ok=${result.ok}${result.ok === true ? ` channel=${result.channelId} username=${result.username}` : ` stage=${result.stage} refused=${result.refused ?? '-'} error=${result.error ?? '-'}${result.channelId ? ` channel=${result.channelId}` : ''}`}`);
-        return result;
+        };
     }
 
     // ---- Warmup Step Execution ----

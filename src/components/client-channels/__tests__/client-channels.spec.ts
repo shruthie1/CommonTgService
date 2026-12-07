@@ -5,7 +5,7 @@
  */
 import { Connection, Model } from 'mongoose';
 import {
-    createChannelOnOwner, eligibleOwners, usernameVariants,
+    clearChannelTtlOnOwner, createChannelOnOwner, eligibleOwners, usernameVariants,
     type OwnerChannelClient, type OwnerChannelDeps, type OwnerCandidate,
 } from '../client-channel-create';
 import { ClientChannelSchema, CLIENT_CHANNELS_COLLECTION } from '../client-channel.schema';
@@ -66,6 +66,9 @@ describe('createChannelOnOwner (one try, stop on error)', () => {
             createBroadcast: jest.fn(async (t: string) => { calls.push(`create:${t}`); return { id: '-1001234' }; }),
             setUsername: jest.fn(async (_id: string, u: string) => { calls.push(`username:${u}`); }),
             addBotAdmin: jest.fn(async (_id: string, bot: string) => { calls.push(`bot:${bot}`); }),
+            // Owner default TTL 1 day: a new channel inherits it until SetHistoryTTL(0).
+            clearHistoryTtl: jest.fn(async (ref: string) => { calls.push(`ttl:${ref}`); return { before: 86400, after: 0 }; }),
+            defaultHistoryTtl: jest.fn(async () => 86400),
             destroy: jest.fn(async () => { calls.push('destroy'); }),
             ...over,
         };
@@ -85,8 +88,16 @@ describe('createChannelOnOwner (one try, stop on error)', () => {
         const w = world();
         const out = await createChannelOnOwner('919000000001', spec, w.deps);
         expect(out).toEqual({ ok: true, channelId: '-1001234', username: 'divya_vc_2' });
-        expect(w.calls).toEqual(['connect', 'check:divya_vc_2', 'create:Divya', 'username:divya_vc_2', 'bot:cmsbot', 'destroy']);
+        expect(w.calls).toEqual(['connect', 'check:divya_vc_2', 'create:Divya', 'ttl:-1001234', 'username:divya_vc_2', 'bot:cmsbot', 'destroy']);
         expect(w.release).toHaveBeenCalledWith(expect.anything(), true, '923000000001');
+    });
+    it('auto-delete still on after SetHistoryTTL(0): stops at clear_ttl with the values, nothing else done (owner 2026-12-07)', async () => {
+        const w = world({ clearHistoryTtl: jest.fn(async () => ({ before: 86400, after: 86400 })) });
+        const out = await createChannelOnOwner('919000000001', spec, w.deps);
+        expect(out).toEqual({ ok: false, stage: 'clear_ttl', error: 'ttl_period 86400 after SetHistoryTTL(0) (before 86400)', channelId: '-1001234' });
+        expect(w.client.setUsername).not.toHaveBeenCalled();
+        expect(w.client.addBotAdmin).not.toHaveBeenCalled();
+        expect(w.release).toHaveBeenCalled();
     });
     it('takes the next variant when a username is taken', async () => {
         const w = world({}, ['divya_vc_2']);
@@ -129,6 +140,49 @@ describe('createChannelOnOwner (one try, stop on error)', () => {
             expect(w.deps.acquireLease).not.toHaveBeenCalled();
             expect(w.deps.createClient).not.toHaveBeenCalled();
         }
+    });
+});
+
+describe('clearChannelTtlOnOwner (existing channel, owner session)', () => {
+    function world(ttl = { before: 86400, after: 0 }) {
+        const calls: string[] = [];
+        const client = {
+            connect: jest.fn(async () => { calls.push('connect'); }),
+            checkUsername: jest.fn(), createBroadcast: jest.fn(), setUsername: jest.fn(), addBotAdmin: jest.fn(),
+            clearHistoryTtl: jest.fn(async (ref: string) => { calls.push(`ttl:${ref}`); return ttl; }),
+            defaultHistoryTtl: jest.fn(async () => 86400),
+            destroy: jest.fn(async () => { calls.push('destroy'); }),
+        } as unknown as OwnerChannelClient;
+        const deps: OwnerChannelDeps = {
+            findOwnerDoc: jest.fn(async () => ({ mobile: '923000000001', session: 'S', status: 'active', inUse: false, inPool: false })),
+            primaryMobiles: jest.fn(async () => new Set<string>()),
+            poolKeyBusy: jest.fn(async () => ({ busy: false })),
+            acquireLease: jest.fn(async () => ({ ok: true, lease: { lost: false, onLost: () => undefined } as any })),
+            endLease: jest.fn(async () => undefined),
+            createClient: jest.fn(async () => client),
+        };
+        return { client, deps, calls };
+    }
+    it('clears by username, reports before/after and the owner default, and only touches that channel', async () => {
+        const w = world();
+        expect(await clearChannelTtlOnOwner('923000000001', 'ramya_vc_2', w.deps)).toEqual({ ok: true, before: 86400, after: 0, ownerDefault: 86400 });
+        expect(w.calls).toEqual(['connect', 'ttl:ramya_vc_2', 'destroy']);
+        expect(w.client.createBroadcast).not.toHaveBeenCalled();
+        expect(w.deps.endLease).toHaveBeenCalledWith(expect.anything(), true, '923000000001');
+    });
+    it('still set after the call: error with the values', async () => {
+        const w = world({ before: 86400, after: 86400 });
+        expect(await clearChannelTtlOnOwner('923000000001', 'ramya_vc_2', w.deps)).toEqual({ ok: false, stage: 'clear_ttl', error: 'ttl_period 86400 after SetHistoryTTL(0) (before 86400)' });
+    });
+    it('same guards as creation: a main or a busy key is never connected', async () => {
+        const main = world();
+        (main.deps.primaryMobiles as jest.Mock).mockResolvedValue(new Set(['923000000001']));
+        expect(await clearChannelTtlOnOwner('923000000001', 'x_vc_1', main.deps)).toMatchObject({ ok: false, refused: 'is_main' });
+        expect(main.deps.createClient).not.toHaveBeenCalled();
+        const busy = world();
+        (busy.deps.poolKeyBusy as jest.Mock).mockResolvedValue({ busy: true, reason: 'live_lease' });
+        expect(await clearChannelTtlOnOwner('923000000001', 'x_vc_1', busy.deps)).toMatchObject({ ok: false, refused: 'busy_live_lease' });
+        expect(busy.deps.createClient).not.toHaveBeenCalled();
     });
 });
 
