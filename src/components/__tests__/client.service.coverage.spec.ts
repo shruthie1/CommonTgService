@@ -229,6 +229,20 @@ describe('ClientService coverage', () => {
             await expect(service.update('ghost', { name: 'x' })).rejects.toThrow();
         });
 
+        it('masked reads (maskedcls) never return the retired channelLink still stored on old docs', async () => {
+            await ClientModel.collection.insertOne({ ...makeClientData({ clientId: 'legacy-cl' }), channelLink: 'old_pair' } as any);
+            await service.onModuleInit();
+            const masked: Record<string, any> = {
+                findAllMasked: (await service.findAllMasked()).find((c) => c.clientId === 'legacy-cl'),
+                findOneMasked: await service.findOneMasked('legacy-cl'),
+                findAllMaskedObject: (await service.findAllMaskedObject())['legacy-cl'],
+            };
+            for (const [name, doc] of Object.entries(masked)) {
+                expect([name, doc?.clientId]).toEqual([name, 'legacy-cl']);
+                expect([name, Object.prototype.hasOwnProperty.call(doc, 'channelLink')]).toEqual([name, false]);
+            }
+        });
+
         it('reads never return the retired mainAccount field; the stored data stays', async () => {
             await ClientModel.collection.insertOne({ ...makeClientData({ clientId: 'legacy-1' }), mainAccount: 'old_handle' } as any);
             await service.onModuleInit();

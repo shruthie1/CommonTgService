@@ -5,7 +5,7 @@
  */
 import { Connection, Model } from 'mongoose';
 import {
-    channelRole, createChannelOnOwner, eligibleOwners, usernameVariants,
+    createChannelOnOwner, eligibleOwners, usernameVariants,
     type OwnerChannelClient, type OwnerChannelDeps, type OwnerCandidate,
 } from '../client-channel-create';
 import { ClientChannelSchema, CLIENT_CHANNELS_COLLECTION } from '../client-channel.schema';
@@ -50,13 +50,7 @@ describe('owner rule v4 (eligibleOwners over the dormant picker)', () => {
     });
 });
 
-describe('channelRole / usernameVariants', () => {
-    it('the lowest clientId of a shared channel keeps it, the other gets a new one', () => {
-        const all = [{ clientId: 'divya2', channelLink: 'paid_girrl_divya' }, { clientId: 'divya1', channelLink: 'Paid_Girrl_Divya' }];
-        expect(channelRole('divya1', 'paid_girrl_divya', all)).toBe('reused');
-        expect(channelRole('divya2', 'paid_girrl_divya', all)).toBe('new');
-        expect(channelRole('solo1', 'solo_ch', [{ clientId: 'solo1', channelLink: 'solo_ch' }])).toBe('reused');
-    });
+describe('usernameVariants', () => {
     it('usernames are persona-based, three tries', () => {
         expect(usernameVariants('divya2')).toEqual(['divya_vc_2', 'divya_vc_2_1', 'divya_vc_2_2']);
     });
@@ -240,9 +234,9 @@ describe('with MongoDB', () => {
             await M.init();
         });
         const clients = [
-            { clientId: 'divya1', channelLink: 'paid_girrl_divya', name: 'Divya', mobile: '919100000001' },
-            { clientId: 'divya2', channelLink: 'paid_girrl_divya', name: 'Divya', mobile: '919100000002' },
-            { clientId: 'kavya1', channelLink: 'paid_kavya', name: 'Kavya', mobile: '+923000000010' },
+            { clientId: 'divya1', name: 'Divya', mobile: '919100000001' },
+            { clientId: 'divya2', name: 'Divya', mobile: '919100000002' },
+            { clientId: 'kavya1', name: 'Kavya', mobile: '+923000000010' },
         ];
         const bots = [{ username: 'cmsbot', token: '111:abc', lifecycle: 'active_verified', status: 'active', lastValidatedAt: new Date() }];
         function svc(created: unknown, rows: OwnerCandidate[] = [dormant('923000000005')]) {
@@ -256,13 +250,21 @@ describe('with MongoDB', () => {
             return jest.spyOn(global, 'fetch' as any).mockImplementation(async () => ({ status: 200, json: async () => ({ ok: true, result: queue.shift() }) }) as any);
         };
 
-        it('reused: records the pair channel with no owner, no Telegram session', async () => {
-            fetchOk([{ id: -1001, type: 'channel' }]);
-            const { s, buffer } = svc({});
+        it('channelLink is gone: the lowest clientId of a former pair with no doc gets a new channel, never a reused doc', async () => {
+            fetchOk([{ id: -1004, type: 'channel', username: 'divya_vc_1' }, { status: 'administrator' }]);
+            const { s, buffer } = svc({ ok: true, channelId: '-1004', username: 'divya_vc_1' });
             const out = await s.run('divya1');
-            expect(out).toMatchObject({ ok: true, source: 'reused', username: 'paid_girrl_divya', channelId: '-1001', owner: null });
-            expect(buffer.createOwnedChannel).not.toHaveBeenCalled();
-            expect(await M.countDocuments({ clientId: 'divya1', ownerMobile: null, source: 'reused' })).toBe(1);
+            expect(out).toMatchObject({ ok: true, source: 'new', username: 'divya_vc_1' });
+            expect(buffer.createOwnedChannel).toHaveBeenCalledTimes(1);
+            expect(await M.countDocuments({ source: 'reused' })).toBe(0);
+        });
+        it('activeFor: the active username and id only, never the owner mobile; nulls when only a retired doc exists', async () => {
+            await M.create({ ...ownerDoc('divya2', '923000000005'), username: 'divya_vc_2', channelId: '-1002' });
+            await M.create({ ...ownerDoc('divya1', null, 'retired'), username: 'old_pair', retiredAt: new Date() });
+            const { s } = svc({});
+            expect(await s.activeFor('divya2')).toEqual({ clientId: 'divya2', username: 'divya_vc_2', channelId: '-1002' });
+            expect(await s.activeFor('divya1')).toEqual({ clientId: 'divya1', username: null, channelId: null });
+            expect(await s.activeFor('ghost')).toEqual({ clientId: 'ghost', username: null, channelId: null });
         });
         it('a retired reused doc: the client gets a new channel with its own usernames, never a second reused doc', async () => {
             await M.create({ ...ownerDoc('divya1', null, 'retired'), username: 'paid_girrl_divya', retiredAt: new Date() });

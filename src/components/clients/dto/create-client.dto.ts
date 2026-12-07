@@ -4,11 +4,6 @@ import { IsArray, IsOptional, IsString, IsUrl, Matches } from 'class-validator';
 import { CANONICAL_MOBILE_REGEX, normalizeMobileInput } from '../../shared/mobile-utils';
 
 export class CreateClientDto {
-    @ApiProperty({ description: 'Channel link' })
-    @Transform(({ value }: TransformFnParams) => value?.trim())
-    @IsString()
-    readonly channelLink: string;
-
     @ApiProperty({ description: 'Database collection name' })
     @Transform(({ value }: TransformFnParams) => value?.trim())
     @IsString()

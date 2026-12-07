@@ -81,13 +81,6 @@ export function eligibleOwners<T extends OwnerCandidate>(dormant: T[], ctx: { ma
     return out;
 }
 
-/** Lowest clientId among the clients sharing a channel keeps it (reused); every other one gets a new channel. */
-export function channelRole(clientId: string, channelLink: string, all: Array<{ clientId: string; channelLink?: string | null }>): 'reused' | 'new' {
-    const key = String(channelLink ?? '').trim().toLowerCase();
-    const sharers = all.filter((c) => String(c.channelLink ?? '').trim().toLowerCase() === key).map((c) => c.clientId).sort();
-    return !sharers.length || sharers[0] === clientId ? 'reused' : 'new';
-}
-
 // ---- Telegram flow on the owner account ----
 
 export interface OwnerChannelClient {

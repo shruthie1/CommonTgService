@@ -12,7 +12,7 @@ import type { ParkedGuardDb } from '../clients/parked-session-guard';
 import { Logger } from '../../utils/logger';
 import { CLIENT_CHANNEL_MODEL, ClientChannelDocument } from './client-channel.schema';
 import {
-    canonMobile, channelRole, eligibleOwners, readChannelOwnerMobiles, usernameVariants, type DbLike,
+    canonMobile, eligibleOwners, readChannelOwnerMobiles, usernameVariants, type DbLike,
 } from './client-channel-create';
 
 export interface BotRef { username: string; token: string }
@@ -22,8 +22,8 @@ export type ClientChannelRunResult =
     | { ok: false; clientId: string; stage: string; refused?: string; error?: string; owner?: string; channelId?: string };
 
 /**
- * Per-client channels (owner 2026-12-07, scope cut): create the channel and record it in clientChannels. Nothing is
- * posted, no reader changes, clients.channelLink stays. One client per call; a second call while one runs gets 409.
+ * Per-client channels (owner 2026-12-07): create the channel and record it in clientChannels, the single source of
+ * truth (clients.channelLink is retired). Nothing is posted. One client per call; a second call while one runs gets 409.
  */
 @Injectable()
 export class ClientChannelsService {
@@ -61,23 +61,11 @@ export class ClientChannelsService {
         const clients = await this.clientService.findAll();
         const client = clients.find((c) => c.clientId === clientId);
         if (!client) throw new NotFoundException(`client ${clientId} not found`);
-        const channelLink = String(client.channelLink ?? '').trim().replace(/^@/, '');
         const bot = await this.cmsBot();
         if (!bot) return { ok: false, clientId, stage: 'bot', refused: 'no_active_client_updates_bot' };
 
-        // A retired reused doc means the pair channel is dead (owner 2026-12-07): this client gets a new channel.
-        const reuseRetired = await this.model.exists({ clientId, source: 'reused', status: 'retired' });
-        if (!reuseRetired && channelRole(clientId, channelLink, clients) === 'reused') {
-            if (!channelLink) return { ok: false, clientId, stage: 'precheck', refused: 'no_channel_link' };
-            const chat = await botApi(bot.token, 'getChat', { chat_id: `@${channelLink}` }).catch(() => null);
-            const channelId = chat && chat.id !== undefined ? String(chat.id) : null;
-            await this.model.create({
-                clientId, channelId, username: channelLink, ownerMobile: null, admins: [], pinnedMsgId: null,
-                status: 'active', source: 'reused', createdAt: new Date(), retiredAt: null,
-            });
-            return { ok: true, clientId, source: 'reused', username: channelLink, channelId, owner: null };
-        }
-
+        // clients.channelLink is retired (owner 2026-12-07): the reused pair docs were recorded once; a client with no
+        // active doc now always gets a new channel.
         const owner = await this.pickOwnerMobile();
         if (!owner) return { ok: false, clientId, stage: 'pick_owner', refused: 'no_eligible_owner' };
         const masked = maskMobile(owner);
@@ -98,6 +86,15 @@ export class ClientChannelsService {
             admins: [bot.username], pinnedMsgId: null, status: 'active', source: 'new', createdAt: new Date(), retiredAt: null,
         });
         return { ok: true, clientId, source: 'new', username: created.username, channelId: created.channelId, owner: masked, verify };
+    }
+
+    /**
+     * The client's active channel for tg-aut / promote boot: username and id only, never the owner mobile.
+     * No active doc: both null.
+     */
+    async activeFor(clientId: string): Promise<{ clientId: string; username: string | null; channelId: string | null }> {
+        const doc = await this.model.findOne({ clientId, status: 'active' }, { _id: 0, username: 1, channelId: 1 }).lean().exec();
+        return { clientId, username: doc?.username ?? null, channelId: doc?.channelId ?? null };
     }
 
     /** The CMS bot: the most recently validated active CLIENT_UPDATES bot. */

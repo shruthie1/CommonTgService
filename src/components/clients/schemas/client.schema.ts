@@ -14,10 +14,6 @@ export type ClientDocument = Client & Document;
             delete ret._id;
         } } })
 export class Client {
-    @ApiProperty({ description: 'Channel link' })
-    @Prop({ required: true })
-    channelLink: string;
-
     @ApiProperty({ description: 'Database collection name' })
     @Prop({ required: true })
     dbcoll: string;

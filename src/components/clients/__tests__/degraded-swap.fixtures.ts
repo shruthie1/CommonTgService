@@ -129,7 +129,7 @@ export async function makeFixture(connection: Connection, mocks: FixtureMocks) {
     ) {
       await clientModel.collection.insertOne({
         clientId, mobile, session: `main-${mobile}`, username: `u_${clientId}`, name: clientId, dbcoll: 'sneha',
-        repl: 'http://repl', promoteRepl: 'http://prepl', channelLink: 'x', link: 'x', password: 'p', product: 'p',
+        repl: 'http://repl', promoteRepl: 'http://prepl', link: 'x', password: 'p', product: 'p',
         qrId: 'q', gpayId: 'g', deployKey: '', ...extra,
       });
       if (opts.mainBuffer !== null) {

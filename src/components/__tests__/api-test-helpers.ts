@@ -141,7 +141,6 @@ export function makePromoteClientData(overrides: Partial<PromoteClient> = {}): a
 export function makeClientData(overrides: Partial<Client> = {}): any {
     counter++;
     return {
-        channelLink: `test-channel-${counter}`,
         dbcoll: `test-db-${counter}`,
         link: `https://example.com/link-${counter}`,
         name: `Test Client ${counter}`,

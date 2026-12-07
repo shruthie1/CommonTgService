@@ -103,7 +103,6 @@ describe('Client API', () => {
             expect(result.mobile).toBe('15550100001');
             expect(result.name).toBe(data.name);
             expect(result.session).toBe(data.session);
-            expect(result.channelLink).toBe(data.channelLink);
             expect(result.dbcoll).toBe(data.dbcoll);
             expect(result.link).toBe(data.link);
             expect(result.password).toBe(data.password);

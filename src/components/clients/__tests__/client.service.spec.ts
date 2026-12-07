@@ -22,7 +22,6 @@ import { Client, ClientSchema, ClientDocument } from '../schemas/client.schema';
 
 function makeClientDoc(overrides: Partial<Client> = {}): any {
   return {
-    channelLink: 'https://t.me/chan',
     dbcoll: 'coll1',
     link: 'https://example.com/x',
     name: 'Alice',

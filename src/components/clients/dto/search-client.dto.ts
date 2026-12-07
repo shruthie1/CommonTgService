@@ -17,12 +17,6 @@ export class SearchClientDto {
     @IsString()
     dbcoll?: string;
 
-    @ApiPropertyOptional({ description: 'Channel link' })
-    @Transform(({ value }: TransformFnParams) => value?.trim())
-    @IsOptional()
-    @IsString()
-    channelLink?: string;
-
     @ApiPropertyOptional({ description: 'Client link' })
     @Transform(({ value }: TransformFnParams) => value?.trim())
     @IsOptional()
