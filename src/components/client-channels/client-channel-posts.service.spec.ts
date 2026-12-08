@@ -35,7 +35,7 @@ describe('channel post interval', () => {
 describe('durable client channel publishing', () => {
     let mongo: MongoTestContext;
     let model: Model<any>;
-    const originalKeys = process.env.GROQ_API_KEYS;
+    const originalKeys = process.env.GEMINI_KEY_1;
     const originalInterval = process.env.CLIENT_CHANNEL_POST_INTERVAL_DAYS;
     let requests: jest.Mock;
     let online: boolean;
@@ -51,7 +51,7 @@ describe('durable client channel publishing', () => {
     afterAll(async () => { await stopMongo(mongo); });
     beforeEach(async () => {
         await model.deleteMany({});
-        process.env.GROQ_API_KEYS = 'test-key';
+        process.env.GEMINI_KEY_1 = 'test-key';
         delete process.env.CLIENT_CHANNEL_POST_INTERVAL_DAYS;
         online = true;
         generation = 'Din kaisa gaya? 😊\nMann ho toh message kar dena.';
@@ -60,7 +60,7 @@ describe('durable client channel publishing', () => {
         bots.getBots.mockResolvedValue([{ username: 'channel_bot', token: '123:fake', lifecycle: 'active_verified', status: 'active' }]);
         requests = jest.fn().mockImplementation(async (url: string, options: any) => {
             if (url.endsWith('/telegram-health')) return { ok: true, json: async () => ({ connected: online, status: online ? 'healthy' : 'unhealthy' }) };
-            if (url.includes('groq.com')) return { ok: true, json: async () => ({ choices: [{ message: { content: generation } }] }) };
+            if (url.includes('generativelanguage.googleapis.com')) return { ok: true, json: async () => ({ candidates: [{ content: { parts: [{ text: JSON.stringify({ message: generation }) }] } }] }) };
             if (url.endsWith('/getChatMember')) return { ok: true, json: async () => ({ ok: true, result: { status: 'administrator', can_post_messages: true } }) };
             if (url.endsWith('/sendMessage')) {
                 if (sendFails) throw new Error('ambiguous network timeout');
@@ -72,7 +72,7 @@ describe('durable client channel publishing', () => {
     });
     afterEach(() => {
         jest.restoreAllMocks();
-        if (originalKeys === undefined) delete process.env.GROQ_API_KEYS; else process.env.GROQ_API_KEYS = originalKeys;
+        if (originalKeys === undefined) delete process.env.GEMINI_KEY_1; else process.env.GEMINI_KEY_1 = originalKeys;
         if (originalInterval === undefined) delete process.env.CLIENT_CHANNEL_POST_INTERVAL_DAYS; else process.env.CLIENT_CHANNEL_POST_INTERVAL_DAYS = originalInterval;
     });
     const service = () => new ClientChannelPostsService(model, clients as any, bots as any);
@@ -137,7 +137,7 @@ describe('durable client channel publishing', () => {
         const implementation = requests.getMockImplementation();
         requests.mockImplementation(async (url, options) => {
             const result = await implementation(url, options);
-            if (url.includes('groq.com')) online = false;
+            if (url.includes('generativelanguage.googleapis.com')) online = false;
             return result;
         });
         await service().runDuePosts();
@@ -153,7 +153,7 @@ describe('durable client channel publishing', () => {
         await seed();
         const implementation = requests.getMockImplementation();
         requests.mockImplementation(async (url, options) => {
-            if (url.includes('groq.com')) await model.updateOne({ clientId: 'persona1' }, { $set: { status: 'retired' } });
+            if (url.includes('generativelanguage.googleapis.com')) await model.updateOne({ clientId: 'persona1' }, { $set: { status: 'retired' } });
             return implementation(url, options);
         });
         await service().runDuePosts();
@@ -168,7 +168,7 @@ describe('durable client channel publishing', () => {
             : implementation(url, options));
         await service().runDuePosts();
         expect(sends()).toHaveLength(0);
-        expect(requests.mock.calls.some(([url]) => url.includes('groq.com'))).toBe(false);
+        expect(requests.mock.calls.some(([url]) => url.includes('generativelanguage.googleapis.com'))).toBe(false);
     });
 
     it('honors a Telegram rate-limit wait beyond the posting interval without sending again', async () => {
@@ -186,7 +186,7 @@ describe('durable client channel publishing', () => {
 
     it.each(['missing key', 'no admin', 'invalid content', 'retired', 'future'])('skips %s and releases the publisher guard', async (reason) => {
         await seed({ ...(reason === 'retired' ? { status: 'retired' } : {}), ...(reason === 'future' ? { nextPostAt: new Date(Date.now() + DAY) } : {}) });
-        if (reason === 'missing key') delete process.env.GROQ_API_KEYS;
+        if (reason === 'missing key') delete process.env.GEMINI_KEY_1;
         if (reason === 'no admin') bots.getBots.mockResolvedValue([]);
         if (reason === 'invalid content') generation = 'https://unapproved.test';
         const publisher = service();
@@ -200,6 +200,40 @@ describe('durable client channel publishing', () => {
         generation = body;
         await service().runDuePosts();
         expect(sends()).toHaveLength(0);
+    });
+
+    it('generates the post with Gemma on the Gemini API, the promotion-text provider', async () => {
+        await seed();
+        await service().runDuePosts();
+        const calls = requests.mock.calls.filter(([url]) => url.includes('generativelanguage.googleapis.com'));
+        expect(calls).toHaveLength(1);
+        const [url, options] = calls[0];
+        expect(url).toBe('https://generativelanguage.googleapis.com/v1beta/models/gemma-4-26b-a4b-it:generateContent');
+        expect(options.headers['x-goog-api-key']).toBe('test-key');
+        const body = JSON.parse(options.body);
+        expect(body.generationConfig).toMatchObject({ responseMimeType: 'application/json', temperature: 1, maxOutputTokens: 200 });
+        expect(body.contents[0].parts[0].text).toContain('Write one very short friendly Telegram channel post body');
+        expect(body.contents[0].parts[0].text).toContain('"persona":"Persona"');
+        expect(sends()).toHaveLength(1);
+        expect(JSON.parse(sends()[0][1].body).text).toContain('Din kaisa gaya? 😊\nMann ho toh message kar dena.');
+    });
+
+    it('tries the second Gemma model when the first is overloaded, then backs off when both fail', async () => {
+        await seed();
+        const implementation = requests.getMockImplementation();
+        let failing = 1;
+        requests.mockImplementation(async (url, options) => url.includes('gemma-4-26b-a4b-it') || (failing > 1 && url.includes('generativelanguage'))
+            ? { ok: false, status: 503, headers: { get: () => null }, json: async () => ({}) }
+            : implementation(url, options));
+        await service().runDuePosts();
+        expect(requests.mock.calls.some(([url]) => url.includes('gemma-4-31b-it:generateContent'))).toBe(true);
+        expect(sends()).toHaveLength(1);
+
+        await model.updateOne({ clientId: 'persona1' }, { $set: { nextPostAt: new Date(Date.now() - 1000) } });
+        failing = 2;
+        await service().runDuePosts();
+        expect(sends()).toHaveLength(1);
+        expect((await model.findOne({ clientId: 'persona1' })).nextPostAt.getTime()).toBeGreaterThanOrEqual(Date.now() + 3_600_000 - 5000);
     });
 
     it('a bad channel does not stop the next channel from posting', async () => {
