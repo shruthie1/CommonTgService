@@ -26,9 +26,13 @@ describe('channel post interval', () => {
     });
 
     it('formats short posts as Telegram HTML and escapes generated text', () => {
-        expect(formatClientChannelPost('Chill & relaxed <today>?', 'engagement', '@persona_chat'))
-            .toBe('<b>✨ Aaj ka mood?</b>\n\nChill &amp; relaxed &lt;today&gt;?\n\n💌 <a href="https://t.me/persona_chat">Message karo</a>');
-        expect(formatClientChannelPost('Say hi!', 'availability', 'persona_chat')).toContain('<b>💚 Thodi gupshup?</b>');
+        expect(formatClientChannelPost('Chill & relaxed <today>?')).toBe('Chill &amp; relaxed &lt;today&gt;?');
+    });
+
+    it('turns the model Markdown emphasis into Telegram HTML after escaping', () => {
+        const html = formatClientChannelPost('**Back in my room** now <script>\n\nShall we _start_? *wink*');
+        expect(html).toBe('<b>Back in my room</b> now &lt;script&gt;\n\nShall we <i>start</i>? <i>wink</i>');
+        expect(html).not.toContain('<script>');
     });
 });
 
@@ -101,7 +105,7 @@ describe('durable client channel publishing', () => {
         expect(row.nextPostAt.getTime() - row.lastPostAttemptAt.getTime()).toBeGreaterThanOrEqual(3 * DAY);
         expect(row.lastPostKind).toBe('availability');
         expect(JSON.parse(sends()[0][1].body)).toMatchObject({ parse_mode: 'HTML' });
-        expect(JSON.parse(sends()[0][1].body).text).toContain('href="https://t.me/persona_chat"');
+        expect(JSON.parse(sends()[0][1].body).text).not.toContain('t.me/');
     });
 
     it('uses the configured interval with no required env default', async () => {
@@ -212,13 +216,13 @@ describe('durable client channel publishing', () => {
         expect(options.headers['x-goog-api-key']).toBe('test-key');
         const body = JSON.parse(options.body);
         expect(body.generationConfig).toMatchObject({ responseMimeType: 'application/json', temperature: 1, maxOutputTokens: 200 });
-        expect(body.contents[0].parts[0].text).toContain('Write one very short seductive Telegram channel post body');
+        expect(body.contents[0].parts[0].text).toContain('Write one very short Telegram channel post body');
         expect(body.contents[0].parts[0].text).toContain('"persona":"Persona"');
         expect(sends()).toHaveLength(1);
-        expect(JSON.parse(sends()[0][1].body).text).toContain('Din kaisa gaya? 😊\nMann ho toh message kar dena.');
+        expect(JSON.parse(sends()[0][1].body).text).toContain('Din kaisa gaya? 😊\n\nMann ho toh message kar dena.');
     });
 
-    it('tries the second Gemma model when the first is overloaded, then backs off when both fail', async () => {
+    it('tries the second Gemma model when the first is overloaded, then backs off when every model fails', async () => {
         await seed();
         const implementation = requests.getMockImplementation();
         let failing = 1;
@@ -234,6 +238,51 @@ describe('durable client channel publishing', () => {
         await service().runDuePosts();
         expect(sends()).toHaveLength(1);
         expect((await model.findOne({ clientId: 'persona1' })).nextPostAt.getTime()).toBeGreaterThanOrEqual(Date.now() + 3_600_000 - 5000);
+    });
+
+    it('accepts two lines with one blank line and Markdown, and stores them as "line1\\n\\nline2"', async () => {
+        await seed();
+        generation = 'Back in my room now, **missing you** 😉\n\nShall we start? 💋';
+        await service().runDuePosts();
+        expect(sends()).toHaveLength(1);
+        expect(JSON.parse(sends()[0][1].body).text).toBe('Back in my room now, <b>missing you</b> 😉\n\nShall we start? 💋');
+        expect((await model.findOne({ clientId: 'persona1' })).lastPostText).toBe('Back in my room now, **missing you** 😉\n\nShall we start? 💋');
+    });
+
+    it('sends only the generated body: no heading and no t.me link', async () => {
+        await seed();
+        await service().runDuePosts();
+        const text = JSON.parse(sends()[0][1].body).text;
+        expect(text).toBe('Din kaisa gaya? 😊\n\nMann ho toh message kar dena.');
+        expect(text).not.toMatch(/Thodi gupshup|Aaj ka mood|Message karo|t\.me\//);
+    });
+
+    it.each(['One\nTwo\nThree', 'One\n\nTwo\n\nThree', 'One\n\n\nTwo'])('still rejects three content lines or two blank lines: %p', async (body) => {
+        await seed();
+        generation = body;
+        await service().runDuePosts();
+        expect(sends()).toHaveLength(0);
+    });
+
+    it('measures the 60-character line limit on visible text, not on the ** markers', async () => {
+        await seed();
+        generation = `**${'x'.repeat(56)}**yyyy\n\nShort?`;
+        await service().runDuePosts();
+        expect(sends()).toHaveLength(1);
+    });
+
+    it('falls through to Gemini 3.1 Flash Lite when both Gemma models are overloaded, and uses its reply', async () => {
+        await seed();
+        const implementation = requests.getMockImplementation();
+        requests.mockImplementation(async (url, options) => /gemma-4-(26b-a4b|31b)-it:generateContent/.test(url)
+            ? { ok: false, status: 503, headers: { get: () => null }, json: async () => ({}) }
+            : implementation(url, options));
+        await service().runDuePosts();
+        const models = requests.mock.calls.map(([url]) => url).filter((url) => url.includes('generativelanguage'))
+            .map((url) => url.replace(/^.*\/models\/([^:]+):generateContent$/, '$1'));
+        expect(models).toEqual(['gemma-4-26b-a4b-it', 'gemma-4-31b-it', 'gemini-3.1-flash-lite']);
+        expect(sends()).toHaveLength(1);
+        expect(JSON.parse(sends()[0][1].body).text).toBe('Din kaisa gaya? 😊\n\nMann ho toh message kar dena.');
     });
 
     it('a bad channel does not stop the next channel from posting', async () => {
