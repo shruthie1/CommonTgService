@@ -13,8 +13,20 @@ type PostingChannel = Pick<ClientChannelDocument,
 class PostRequestError extends Error {
     constructor(readonly retryAfterMs = 0) { super('Channel post request failed'); }
 }
-// Gemma first (the promotion-text models), then Gemini 3.1 Flash Lite as the fallback (owner 2026-12-08).
-const POST_MODELS = ['gemma-4-26b-a4b-it', 'gemma-4-31b-it', 'gemini-3.1-flash-lite'] as const;
+type Provider = 'gemini' | 'groq';
+// Tried in order until one returns a valid post (owner 2026-12-08). Gemma first (the promotion-text models), then
+// Gemini Flash Lite, then Groq. Groq settings follow tg-platform packages/tg-llm/src/groq.ts: gpt-oss reasons, so it
+// gets reasoning_effort 'low' and 600 extra tokens; qwen's reasoning is hidden so only the post comes back.
+const POST_MODELS: ReadonlyArray<{ provider: Provider; model: string; options?: Record<string, unknown> }> = [
+    { provider: 'gemini', model: 'gemma-4-26b-a4b-it' },
+    { provider: 'gemini', model: 'gemma-4-31b-it' },
+    { provider: 'gemini', model: 'gemini-3.1-flash-lite' },
+    { provider: 'gemini', model: 'gemini-3.5-flash-lite' },
+    { provider: 'groq', model: 'openai/gpt-oss-120b', options: { reasoning_effort: 'low' } },
+    { provider: 'groq', model: 'qwen/qwen3.8-27b', options: { reasoning_format: 'hidden' } },
+];
+const REPLY_TOKENS = 200;
+const GROQ_REASONING_ALLOWANCE = 600;
 const POST_PROMPT = 'Write one very short Telegram channel post body for a late-night update by girlfriend to her secret lover, consisting of two short lines separated by a double line break (one blank line between them), max 60 characters per line and 120 characters total, in natural casual simple Indian English. Use a warm, seductive, teasing private-chat tone like a daily room check-in ("back in my room now," "I\'m available now," "shall we start?") with soft invitations and gentle flirting, never crude. Avoid forced slang, regional stereotypes, and repetitive catchphrases; use at most two emojis. Use light Telegram formatting (such as bold or italics) to highlight key teasing phrases, and include no headings, links, or handles (these are added by the publisher). End with a light teasing or preference question inviting an emoji reaction.';
 // The model marks emphasis as Markdown (**bold**, *italic*, _italic_); the post is sent as HTML.
 const MARKUP = /\*\*(.+?)\*\*|\*(.+?)\*|_(.+?)_/g;
@@ -24,9 +36,25 @@ function visibleText(text: string): string {
 function markdownToHtml(escaped: string): string {
     return escaped.replace(MARKUP, (_m, b, i, u) => (b !== undefined ? `<b>${b}</b>` : `<i>${i ?? u}</i>`));
 }
-let geminiKeyIndex = 0;
-function geminiKeys(env: NodeJS.ProcessEnv = process.env): string[] {
-    return Object.entries(env).filter(([name, value]) => name.startsWith('GEMINI_KEY_') && value).map(([, value]) => value as string);
+const keyIndex: Record<Provider, number> = { gemini: 0, groq: 0 };
+function postKeys(env: NodeJS.ProcessEnv = process.env): Record<Provider, string[]> {
+    return {
+        gemini: Object.entries(env).filter(([name, value]) => name.startsWith('GEMINI_KEY_') && value).map(([, value]) => value as string),
+        groq: String(env.GROQ_API_KEYS ?? '').split(/[,\s]+/).filter(Boolean),
+    };
+}
+
+/** Two non-empty lines with at most one blank line between; returns "line1\n\nline2", or null when invalid. */
+function parsePost(raw: string, previous: string): string | null {
+    let text: unknown = raw.replace(/<think>[\s\S]*?<\/think>/g, '').trim();
+    try { text = JSON.parse(text as string)?.message; } catch { /* plain text reply; the checks below decide */ }
+    const rawLines = typeof text === 'string' ? text.trim().split(/\r?\n/) : [];
+    const lines = rawLines.map((line) => line.trim()).filter(Boolean);
+    const post = lines.join('\n\n');
+    if (lines.length !== 2 || rawLines.length > 3 || visibleText(lines.join('\n')).length > 120 || lines.some((line) => visibleText(line).length > 60) || post === previous || /https?:|www\.|t\.me\/|@[a-zA-Z0-9_]/i.test(post)) {
+        return null;
+    }
+    return post;
 }
 export function clientChannelPostIntervalMs(env: NodeJS.ProcessEnv = process.env): number {
     const raw = env.CLIENT_CHANNEL_POST_INTERVAL_DAYS;
@@ -92,8 +120,8 @@ export class ClientChannelPostsService {
     }
 
     private async publish(channel: PostingChannel, now: Date, interval: number): Promise<void> {
-        const keys = geminiKeys();
-        if (!keys.length) return;
+        const keys = postKeys();
+        if (!keys.gemini.length && !keys.groq.length) return;
         const client = await this.clients.findOne(channel.clientId, true);
         if (!client?.username || !/^[a-zA-Z0-9_]{4,64}$/.test(client.username.replace(/^@/, ''))) return;
         const bots = await this.bots.getBots(ChannelCategory.CLIENT_UPDATES);
@@ -141,50 +169,55 @@ export class ClientChannelPostsService {
         } catch { return false; }
     }
 
-    private async generate(keys: string[], name: string, kind: string, previous: string): Promise<string> {
-        // Gemini API, GEMINI_KEY_* keys rotated per call, next model on failure. Gemma takes no system instruction,
-        // so every model gets the same single user prompt.
+    private async generate(keys: Record<Provider, string[]>, name: string, kind: string, previous: string): Promise<string> {
+        // One key per call, rotated per provider; next model on an error, timeout or invalid post. Gemma takes no
+        // system instruction, so every model gets the same single user prompt.
         const prompt = `${POST_PROMPT}\n\n${JSON.stringify({ persona: name, kind, previous: previous ?? '' })}`;
         let retryAfterMs = 0;
-        let raw: string | undefined;
-        for (const model of POST_MODELS) {
-            const key = keys[geminiKeyIndex++ % keys.length];
+        let invalid = false;
+        for (const { provider, model, options } of POST_MODELS) {
+            const pool = keys[provider];
+            if (!pool.length) continue;
+            const key = pool[keyIndex[provider]++ % pool.length];
             try {
-                const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
-                    method: 'POST', signal: AbortSignal.timeout(10_000),
-                    headers: { 'x-goog-api-key': key, 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                        contents: [{ role: 'user', parts: [{ text: prompt }] }],
-                        generationConfig: {
-                            responseMimeType: 'application/json', temperature: 1, maxOutputTokens: 200,
-                            responseSchema: { type: 'OBJECT', properties: { message: { type: 'STRING' } }, required: ['message'] },
-                        },
-                    }),
-                });
+                const response = provider === 'gemini'
+                    ? await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+                        method: 'POST', signal: AbortSignal.timeout(10_000),
+                        headers: { 'x-goog-api-key': key, 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            contents: [{ role: 'user', parts: [{ text: prompt }] }],
+                            generationConfig: {
+                                responseMimeType: 'application/json', temperature: 1, maxOutputTokens: REPLY_TOKENS,
+                                responseSchema: { type: 'OBJECT', properties: { message: { type: 'STRING' } }, required: ['message'] },
+                            },
+                        }),
+                    })
+                    : await fetch('https://api.groq.com/openai/v1/chat/completions', {
+                        method: 'POST', signal: AbortSignal.timeout(10_000),
+                        headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            model, temperature: 1, max_tokens: REPLY_TOKENS + GROQ_REASONING_ALLOWANCE,
+                            messages: [{ role: 'user', content: prompt }], ...options,
+                        }),
+                    });
                 if (!response.ok) {
                     const seconds = Number(response.headers?.get('retry-after'));
                     retryAfterMs = Math.max(retryAfterMs, Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : 0);
                     continue;
                 }
                 const data = await response.json();
-                raw = (data.candidates?.[0]?.content?.parts ?? [])
-                    .filter((part: any) => !part.thought).map((part: any) => part.text ?? '').join('').trim();
-                break;
+                const raw = provider === 'gemini'
+                    ? (data.candidates?.[0]?.content?.parts ?? []).filter((part: any) => !part.thought).map((part: any) => part.text ?? '').join('')
+                    : String(data.choices?.[0]?.message?.content ?? '');
+                const post = parsePost(raw, previous);
+                if (post) return post;
+                invalid = true;
             } catch {
                 // Timeout or network failure: try the next model.
             }
         }
-        if (raw === undefined) throw new PostRequestError(retryAfterMs);
-        let text: unknown = raw;
-        try { text = JSON.parse(raw)?.message; } catch { /* plain text reply; the checks below decide */ }
-        // Two lines, with at most one blank line between them; stored as "line1\n\nline2".
-        const rawLines = typeof text === 'string' ? text.trim().split(/\r?\n/) : [];
-        const lines = rawLines.map((line) => line.trim()).filter(Boolean);
-        const post = lines.join('\n\n');
-        if (lines.length !== 2 || rawLines.length > 3 || visibleText(lines.join('\n')).length > 120 || lines.some((line) => visibleText(line).length > 60) || post === previous || /https?:|www\.|t\.me\/|@[a-zA-Z0-9_]/i.test(post)) {
-            throw new Error('Invalid generated post');
-        }
-        return post;
+        if (invalid) throw new Error('Invalid generated post');
+        throw new PostRequestError(retryAfterMs);
     }
 
     private async botApi(token: string, method: string, body: object): Promise<any> {

@@ -40,6 +40,7 @@ describe('durable client channel publishing', () => {
     let mongo: MongoTestContext;
     let model: Model<any>;
     const originalKeys = process.env.GEMINI_KEY_1;
+    const originalGroqKeys = process.env.GROQ_API_KEYS;
     const originalInterval = process.env.CLIENT_CHANNEL_POST_INTERVAL_DAYS;
     let requests: jest.Mock;
     let online: boolean;
@@ -56,6 +57,7 @@ describe('durable client channel publishing', () => {
     beforeEach(async () => {
         await model.deleteMany({});
         process.env.GEMINI_KEY_1 = 'test-key';
+        process.env.GROQ_API_KEYS = 'groq-key-1,groq-key-2';
         delete process.env.CLIENT_CHANNEL_POST_INTERVAL_DAYS;
         online = true;
         generation = 'Din kaisa gaya? 😊\nMann ho toh message kar dena.';
@@ -65,6 +67,7 @@ describe('durable client channel publishing', () => {
         requests = jest.fn().mockImplementation(async (url: string, options: any) => {
             if (url.endsWith('/telegram-health')) return { ok: true, json: async () => ({ connected: online, status: online ? 'healthy' : 'unhealthy' }) };
             if (url.includes('generativelanguage.googleapis.com')) return { ok: true, json: async () => ({ candidates: [{ content: { parts: [{ text: JSON.stringify({ message: generation }) }] } }] }) };
+            if (url.includes('api.groq.com')) return { ok: true, json: async () => ({ choices: [{ message: { content: generation } }] }) };
             if (url.endsWith('/getChatMember')) return { ok: true, json: async () => ({ ok: true, result: { status: 'administrator', can_post_messages: true } }) };
             if (url.endsWith('/sendMessage')) {
                 if (sendFails) throw new Error('ambiguous network timeout');
@@ -77,6 +80,7 @@ describe('durable client channel publishing', () => {
     afterEach(() => {
         jest.restoreAllMocks();
         if (originalKeys === undefined) delete process.env.GEMINI_KEY_1; else process.env.GEMINI_KEY_1 = originalKeys;
+        if (originalGroqKeys === undefined) delete process.env.GROQ_API_KEYS; else process.env.GROQ_API_KEYS = originalGroqKeys;
         if (originalInterval === undefined) delete process.env.CLIENT_CHANNEL_POST_INTERVAL_DAYS; else process.env.CLIENT_CHANNEL_POST_INTERVAL_DAYS = originalInterval;
     });
     const service = () => new ClientChannelPostsService(model, clients as any, bots as any);
@@ -190,7 +194,7 @@ describe('durable client channel publishing', () => {
 
     it.each(['missing key', 'no admin', 'invalid content', 'retired', 'future'])('skips %s and releases the publisher guard', async (reason) => {
         await seed({ ...(reason === 'retired' ? { status: 'retired' } : {}), ...(reason === 'future' ? { nextPostAt: new Date(Date.now() + DAY) } : {}) });
-        if (reason === 'missing key') delete process.env.GEMINI_KEY_1;
+        if (reason === 'missing key') { delete process.env.GEMINI_KEY_1; delete process.env.GROQ_API_KEYS; }
         if (reason === 'no admin') bots.getBots.mockResolvedValue([]);
         if (reason === 'invalid content') generation = 'https://unapproved.test';
         const publisher = service();
@@ -226,7 +230,7 @@ describe('durable client channel publishing', () => {
         await seed();
         const implementation = requests.getMockImplementation();
         let failing = 1;
-        requests.mockImplementation(async (url, options) => url.includes('gemma-4-26b-a4b-it') || (failing > 1 && url.includes('generativelanguage'))
+        requests.mockImplementation(async (url, options) => url.includes('gemma-4-26b-a4b-it') || (failing > 1 && (url.includes('generativelanguage') || url.includes('api.groq.com')))
             ? { ok: false, status: 503, headers: { get: () => null }, json: async () => ({}) }
             : implementation(url, options));
         await service().runDuePosts();
@@ -284,6 +288,39 @@ describe('durable client channel publishing', () => {
         expect(sends()).toHaveLength(1);
         expect(JSON.parse(sends()[0][1].body).text).toBe('Din kaisa gaya? 😊\n\nMann ho toh message kar dena.');
     });
+
+    const overloaded = { ok: false, status: 503, headers: { get: () => null }, json: async () => ({}) };
+    const groqCalls = () => requests.mock.calls.filter(([url]) => url.includes('api.groq.com')).map(([, options]) => JSON.parse(options.body));
+
+    it('uses Groq gpt-oss when every Google model is overloaded', async () => {
+        await seed();
+        const implementation = requests.getMockImplementation();
+        requests.mockImplementation(async (url, options) => url.includes('generativelanguage') ? overloaded : implementation(url, options));
+        await service().runDuePosts();
+        expect(requests.mock.calls.filter(([url]) => url.includes('generativelanguage')).map(([url]) => url.replace(/^.*\/models\/([^:]+):.*$/, '$1')))
+            .toEqual(['gemma-4-26b-a4b-it', 'gemma-4-31b-it', 'gemini-3.1-flash-lite', 'gemini-3.5-flash-lite']);
+        expect(groqCalls()).toEqual([expect.objectContaining({ model: 'openai/gpt-oss-120b', reasoning_effort: 'low', max_tokens: 800 })]);
+        expect(requests.mock.calls.find(([url]) => url.includes('api.groq.com'))[1].headers.Authorization).toBe('Bearer groq-key-1');
+        expect(sends()).toHaveLength(1);
+        expect((await model.findOne({ clientId: 'persona1' })).lastPostText).toBe('Din kaisa gaya? 😊\n\nMann ho toh message kar dena.');
+    });
+
+    it.each([['overloaded', overloaded], ['an invalid post', { ok: true, json: async () => ({ choices: [{ message: { content: 'One\nTwo\nThree' } }] }) }]])(
+        'uses Groq qwen with hidden reasoning when gpt-oss returns %s', async (_label, gptOss) => {
+            await seed();
+            const implementation = requests.getMockImplementation();
+            requests.mockImplementation(async (url, options) => {
+                if (url.includes('generativelanguage')) return overloaded;
+                if (url.includes('api.groq.com') && JSON.parse(options.body).model === 'openai/gpt-oss-120b') return gptOss;
+                if (url.includes('api.groq.com')) return { ok: true, json: async () => ({ choices: [{ message: { content: '<think>plan</think>Back in my room now 🌙\n\nShall we start? 😉' } }] }) };
+                return implementation(url, options);
+            });
+            await service().runDuePosts();
+            expect(groqCalls().map((body) => body.model)).toEqual(['openai/gpt-oss-120b', 'qwen/qwen3.8-27b']);
+            expect(groqCalls()[1]).toMatchObject({ reasoning_format: 'hidden', max_tokens: 800 });
+            expect(sends()).toHaveLength(1);
+            expect(JSON.parse(sends()[0][1].body).text).toBe('Back in my room now 🌙\n\nShall we start? 😉');
+        });
 
     it('a bad channel does not stop the next channel from posting', async () => {
         await seed({ clientId: 'broken' });
