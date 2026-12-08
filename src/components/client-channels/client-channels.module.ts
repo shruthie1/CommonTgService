@@ -7,6 +7,7 @@ import { UsersModule } from '../users/users.module';
 import { CLIENT_CHANNEL_MODEL, CLIENT_CHANNELS_COLLECTION, ClientChannelSchema } from './client-channel.schema';
 import { ClientChannelsController } from './client-channels.controller';
 import { ClientChannelsService } from './client-channels.service';
+import { ClientChannelPostsService } from './client-channel-posts.service';
 
 @Module({
     imports: [
@@ -17,6 +18,7 @@ import { ClientChannelsService } from './client-channels.service';
         forwardRef(() => UsersModule),
     ],
     controllers: [ClientChannelsController],
-    providers: [ClientChannelsService],
+    providers: [ClientChannelsService, ClientChannelPostsService],
+    exports: [ClientChannelsService, ClientChannelPostsService],
 })
 export class ClientChannelsModule {}

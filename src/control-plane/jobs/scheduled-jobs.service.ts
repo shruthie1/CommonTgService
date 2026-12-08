@@ -21,6 +21,7 @@ import { AccountMaintenanceService } from '../maintenance/account-maintenance.se
 import { AnalyticsHealthCheck } from '../../components/daily-analytics/analytics-health.check';
 import { PoolSnapshotWriter } from '../../components/monitor/pool-snapshot.writer';
 import { PaymentHealthService } from '../../components/payment-health/payment-health.service';
+import { ClientChannelPostsService } from '../../components/client-channels/client-channel-posts.service';
 
 const IST = 'Asia/Kolkata';
 /**
@@ -62,6 +63,7 @@ export class ScheduledJobsService implements OnModuleInit, OnModuleDestroy {
     private readonly analyticsHealth: AnalyticsHealthCheck,
     private readonly poolSnapshot: PoolSnapshotWriter,
     @Optional() private readonly paymentHealth?: PaymentHealthService,
+    @Optional() private readonly channelPosts?: ClientChannelPostsService,
   ) {}
 
   onModuleInit(): void {
@@ -106,6 +108,10 @@ export class ScheduledJobsService implements OnModuleInit, OnModuleDestroy {
 
   private registerCmsJobs(): void {
     if (!this.config.enabled('CMS_SCHEDULER')) return;
+
+    this.register('cms-client-channel-posts', '*/10 * * * *', async () => {
+      await this.channelPosts?.runDuePosts();
+    });
 
     // Run buffer warmup advancement 4× daily (was once) at spread, non-round IST times so no
     // fixed-interval fingerprint and each run stays a SMALL batch. Throughput comes from
