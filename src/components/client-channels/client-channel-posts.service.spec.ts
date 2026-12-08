@@ -212,7 +212,7 @@ describe('durable client channel publishing', () => {
         expect(options.headers['x-goog-api-key']).toBe('test-key');
         const body = JSON.parse(options.body);
         expect(body.generationConfig).toMatchObject({ responseMimeType: 'application/json', temperature: 1, maxOutputTokens: 200 });
-        expect(body.contents[0].parts[0].text).toContain('Write one very short friendly Telegram channel post body');
+        expect(body.contents[0].parts[0].text).toContain('Write one very short seductive Telegram channel post body');
         expect(body.contents[0].parts[0].text).toContain('"persona":"Persona"');
         expect(sends()).toHaveLength(1);
         expect(JSON.parse(sends()[0][1].body).text).toContain('Din kaisa gaya? 😊\nMann ho toh message kar dena.');
