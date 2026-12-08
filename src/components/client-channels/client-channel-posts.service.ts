@@ -27,23 +27,22 @@ const POST_MODELS: ReadonlyArray<{ provider: Provider; model: string; options?: 
 ];
 const REPLY_TOKENS = 200;
 const GROQ_REASONING_ALLOWANCE = 600;
-const POST_PROMPT = 'Write one very short Telegram channel post body for a late-night update by girlfriend to her secret lover, consisting of two short lines separated by a double line break (one blank line between them), max 60 characters per line and 120 characters total, in natural casual simple Indian English. Use a warm, seductive, teasing private-chat tone like a daily room check-in ("back in my room now," "I\'m available now," "shall we start?") with soft invitations and gentle flirting, never crude. Avoid forced slang, regional stereotypes, and repetitive catchphrases; use at most two emojis. Use light Telegram formatting (such as bold or italics) to highlight key teasing phrases, and include no headings, links, or handles (these are added by the publisher). End with a light teasing or preference question inviting an emoji reaction.';
+const POST_PROMPT = 'Write one Telegram channel post body from a flirty Indian girl to her secret lovers. Two short lines separated by one blank line, max 60 characters per line, casual Indian English with a light Hindi touch (na, yaar, baby). Pick ONE fresh scenario each time, for example: alone in my room, parents went out, just woke up, changing my dress, bored and lonely tonight, missing you, just online now, door locked and in the mood. Tone: hot, naughty, confident; mild sexual words are fine (sexy, hot, naughty, kiss, tease, nothing on), no graphic body or sex-act words. End with a short assertive call to engage that varies each time, for example: are you free now?, message me na, come fast, who is awake?, react if you want me, wanna join me? At most two emojis. Use **bold** on 1-2 key words. No headings, links or handles. Do not repeat the previous post.';
 // The model marks emphasis as Markdown (**bold**, *italic*, _italic_); the post is sent as HTML.
-const BOLD_ITALIC = /(\*\*\*|___)(.+?)\1/g;
-const BOLD = /(\*\*|__)(.+?)\1/g;
-const ITALIC = /([*_])(.+?)\1/g;
+// Underscore markers count only at word edges, so @user_name and snake_case stay intact.
+const BOLD_ITALIC = /\*\*\*(.+?)\*\*\*|(?<!\w)___(.+?)___(?!\w)/g;
+const BOLD = /\*\*(.+?)\*\*|(?<!\w)__(.+?)__(?!\w)/g;
+const ITALIC = /\*(.+?)\*|(?<!\w)_(.+?)_(?!\w)/g;
+const LEFTOVER = /\*|(?<!\w)_|_(?!\w)/g;
 function italics(text: string): string {
-    return text.replace(ITALIC, '<i>$2</i>');
+    return text.replace(ITALIC, (_m, star?: string, under?: string) => `<i>${star ?? under}</i>`);
 }
-/** ***x*** -> <b><i>x</i></b>, **x** -> <b>x</b> (italics inside kept), *x* / _x_ -> <i>x</i>; leftover * and _ dropped. */
+/** ***x*** -> <b><i>x</i></b>, **x** -> <b>x</b> (italics inside kept), *x* / _x_ -> <i>x</i>; leftover markers dropped. */
 function markdownToHtml(escaped: string): string {
     const html = escaped
-        .replace(BOLD_ITALIC, (_m, _d, inner: string) => `<b><i>${inner.replace(/[*_]/g, '')}</i></b>`)
-        .replace(BOLD, (_m, _d, inner: string) => `<b>${italics(inner)}</b>`);
-    return italics(html).replace(/[*_]/g, '');
-}
-function visibleText(text: string): string {
-    return markdownToHtml(text).replace(/<\/?[bi]>/g, '');
+        .replace(BOLD_ITALIC, (_m, star?: string, under?: string) => `<b><i>${(star ?? under ?? '').replace(LEFTOVER, '')}</i></b>`)
+        .replace(BOLD, (_m, star?: string, under?: string) => `<b>${italics(star ?? under ?? '')}</b>`);
+    return italics(html).replace(LEFTOVER, '');
 }
 const keyIndex: Record<Provider, number> = { gemini: 0, groq: 0 };
 function postKeys(env: NodeJS.ProcessEnv = process.env): Record<Provider, string[]> {
@@ -53,18 +52,17 @@ function postKeys(env: NodeJS.ProcessEnv = process.env): Record<Provider, string
     };
 }
 
-/** Two non-empty lines with at most one blank line between; returns "line1\n\nline2", or null when invalid. */
-function parsePost(raw: string, previous: string): string | null {
-    let text: unknown = raw.replace(/<think>[\s\S]*?<\/think>/g, '').trim();
-    try { text = JSON.parse(text as string)?.message; } catch { /* plain text reply; the checks below decide */ }
-    const rawLines = typeof text === 'string' ? text.trim().split(/\r?\n/) : [];
-    const lines = rawLines.map((line) => line.trim()).filter(Boolean);
-    const post = lines.join('\n\n');
-    if (lines.length !== 2 || rawLines.length > 3 || visibleText(lines.join('\n')).length > 120 || lines.some((line) => visibleText(line).length > 60) || post === previous || /https?:|www\.|t\.me\/|@[a-zA-Z0-9_]/i.test(post)) {
-        return null;
-    }
-    return post;
+/** Owner 2026-12-08: no content checks. Drops <think> blocks and code fences, unwraps a JSON {"message"} reply, trims line ends; null when empty. */
+function parsePost(raw: string): string | null {
+    const text = raw.replace(/<think>[\s\S]*?<\/think>/g, '').replace(/```[a-z]*/gi, '').trim();
+    let post: unknown = text;
+    try {
+        const message = JSON.parse(text)?.message;
+        if (typeof message === 'string') post = message;
+    } catch { /* plain text reply */ }
+    return typeof post === 'string' && post.trim() ? post.replace(/[ \t]+$/gm, '').trim() : null;
 }
+
 export function clientChannelPostIntervalMs(env: NodeJS.ProcessEnv = process.env): number {
     const raw = env.CLIENT_CHANNEL_POST_INTERVAL_DAYS;
     const days = raw?.trim() ? Number(raw) : 3;
@@ -179,7 +177,7 @@ export class ClientChannelPostsService {
     }
 
     private async generate(keys: Record<Provider, string[]>, name: string, kind: string, previous: string): Promise<string> {
-        // One key per call, rotated per provider; next model on an error, timeout or invalid post. Gemma takes no
+        // One key per call, rotated per provider; next model on an error, timeout or empty post. Gemma takes no
         // system instruction, so every model gets the same single user prompt.
         const prompt = `${POST_PROMPT}\n\n${JSON.stringify({ persona: name, kind, previous: previous ?? '' })}`;
         let retryAfterMs = 0;
@@ -218,7 +216,7 @@ export class ClientChannelPostsService {
                 const raw = provider === 'gemini'
                     ? (data.candidates?.[0]?.content?.parts ?? []).filter((part: any) => !part.thought).map((part: any) => part.text ?? '').join('')
                     : String(data.choices?.[0]?.message?.content ?? '');
-                const post = parsePost(raw, previous);
+                const post = parsePost(raw);
                 if (post) return post;
                 invalid = true;
             } catch {

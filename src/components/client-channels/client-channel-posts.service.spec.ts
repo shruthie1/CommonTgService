@@ -32,7 +32,8 @@ describe('channel post interval', () => {
     it.each([
         ['**a _b_ c**', '<b>a <i>b</i> c</b>'],
         ['___tease___ me', '<b><i>tease</i></b> me'],
-        ['Only 5* stars, you_know', 'Only 5 stars, youknow'],
+        ['Only 5* stars, you_know', 'Only 5 stars, you_know'],
+        ['ping @persona_chat _now_', 'ping @persona_chat <i>now</i>'],
         ['*<script>* **x**', '<i>&lt;script&gt;</i> <b>x</b>'],
     ])('converts nested or stray Markdown %p cleanly', (input, html) => {
         expect(formatClientChannelPost(input)).toBe(html);
@@ -69,7 +70,7 @@ describe('durable client channel publishing', () => {
         process.env.GROQ_API_KEYS = 'groq-key-1,groq-key-2';
         delete process.env.CLIENT_CHANNEL_POST_INTERVAL_DAYS;
         online = true;
-        generation = 'Din kaisa gaya? 😊\nMann ho toh message kar dena.';
+        generation = 'Din kaisa gaya? 😊\n\nMann ho toh message kar dena.';
         sendFails = false;
         clients.findOne.mockResolvedValue({ name: 'Persona', username: 'persona_chat', repl: 'https://persona.test' });
         bots.getBots.mockResolvedValue([{ username: 'channel_bot', token: '123:fake', lifecycle: 'active_verified', status: 'active' }]);
@@ -201,22 +202,44 @@ describe('durable client channel publishing', () => {
             .toBeGreaterThanOrEqual(Date.now() + 7 * DAY - 1000);
     });
 
-    it.each(['missing key', 'no admin', 'invalid content', 'retired', 'future'])('skips %s and releases the publisher guard', async (reason) => {
+    it.each(['missing key', 'no admin', 'empty content', 'retired', 'future'])('skips %s and releases the publisher guard', async (reason) => {
         await seed({ ...(reason === 'retired' ? { status: 'retired' } : {}), ...(reason === 'future' ? { nextPostAt: new Date(Date.now() + DAY) } : {}) });
         if (reason === 'missing key') { delete process.env.GEMINI_KEY_1; delete process.env.GROQ_API_KEYS; }
         if (reason === 'no admin') bots.getBots.mockResolvedValue([]);
-        if (reason === 'invalid content') generation = 'https://unapproved.test';
+        if (reason === 'empty content') generation = '  ';
         const publisher = service();
         await publisher.runDuePosts();
         expect(sends()).toHaveLength(0);
         expect((publisher as any).running).toBe(false);
     });
 
-    it.each(['x'.repeat(121), 'First\nSecond\nThird', 'Only one line', `${'x'.repeat(61)}\nShort`])('rejects oversized bodies or the wrong line count', async (body) => {
+    it.each(['One\nTwo\nThree', 'One\n\nTwo\n\nThree', `${'x'.repeat(130)}\nShort`, 'Call me @persona_chat 😉\n\nhttps://t.me/x?'])(
+        'posts any non-empty reply as-is, with no line, length, link or handle checks: %p', async (body) => {
+            await seed();
+            generation = body;
+            await service().runDuePosts();
+            expect(JSON.parse(sends()[0][1].body).text).toBe(body.replace(/&/g, '&amp;'));
+        });
+
+    it('unwraps a JSON {"message"} reply sent as text with code fences, then posts it', async () => {
         await seed();
-        generation = body;
+        const implementation = requests.getMockImplementation();
+        requests.mockImplementation(async (url, options) => url.includes('gemma-4-26b-a4b-it')
+            ? { ok: true, json: async () => ({ candidates: [{ content: { parts: [{ text: '```json\n{"message": "Hi *love*\\n\\nReady?"}\n```' }] } }] }) }
+            : implementation(url, options));
         await service().runDuePosts();
-        expect(sends()).toHaveLength(0);
+        expect(JSON.parse(sends()[0][1].body).text).toBe('Hi <i>love</i>\n\nReady?');
+    });
+
+    it('treats an empty reply as a failure and uses the next model', async () => {
+        await seed();
+        const implementation = requests.getMockImplementation();
+        requests.mockImplementation(async (url, options) => url.includes('gemma-4-26b-a4b-it')
+            ? { ok: true, json: async () => ({ candidates: [{ content: { parts: [{ text: '<think>x</think>```json\n{"message": " "}\n```' }] } }] }) }
+            : implementation(url, options));
+        await service().runDuePosts();
+        expect(requests.mock.calls.some(([url]) => url.includes('gemma-4-31b-it:generateContent'))).toBe(true);
+        expect(JSON.parse(sends()[0][1].body).text).toBe('Din kaisa gaya? 😊\n\nMann ho toh message kar dena.');
     });
 
     it('generates the post with Gemma on the Gemini API, the promotion-text provider', async () => {
@@ -229,7 +252,7 @@ describe('durable client channel publishing', () => {
         expect(options.headers['x-goog-api-key']).toBe('test-key');
         const body = JSON.parse(options.body);
         expect(body.generationConfig).toMatchObject({ responseMimeType: 'application/json', temperature: 1, maxOutputTokens: 200 });
-        expect(body.contents[0].parts[0].text).toContain('Write one very short Telegram channel post body');
+        expect(body.contents[0].parts[0].text).toContain('Write one Telegram channel post body from a flirty Indian girl');
         expect(body.contents[0].parts[0].text).toContain('"persona":"Persona"');
         expect(sends()).toHaveLength(1);
         expect(JSON.parse(sends()[0][1].body).text).toContain('Din kaisa gaya? 😊\n\nMann ho toh message kar dena.');
@@ -270,20 +293,6 @@ describe('durable client channel publishing', () => {
         expect(text).not.toMatch(/Thodi gupshup|Aaj ka mood|Message karo|t\.me\//);
     });
 
-    it.each(['One\nTwo\nThree', 'One\n\nTwo\n\nThree', 'One\n\n\nTwo'])('still rejects three content lines or two blank lines: %p', async (body) => {
-        await seed();
-        generation = body;
-        await service().runDuePosts();
-        expect(sends()).toHaveLength(0);
-    });
-
-    it('measures the 60-character line limit on visible text, not on the ** markers', async () => {
-        await seed();
-        generation = `**${'x'.repeat(56)}**yyyy\n\nShort?`;
-        await service().runDuePosts();
-        expect(sends()).toHaveLength(1);
-    });
-
     it('falls through to Gemini 3.1 Flash Lite when both Gemma models are overloaded, and uses its reply', async () => {
         await seed();
         const implementation = requests.getMockImplementation();
@@ -314,7 +323,7 @@ describe('durable client channel publishing', () => {
         expect((await model.findOne({ clientId: 'persona1' })).lastPostText).toBe('Din kaisa gaya? 😊\n\nMann ho toh message kar dena.');
     });
 
-    it.each([['overloaded', overloaded], ['an invalid post', { ok: true, json: async () => ({ choices: [{ message: { content: 'One\nTwo\nThree' } }] }) }]])(
+    it.each([['overloaded', overloaded], ['an empty post', { ok: true, json: async () => ({ choices: [{ message: { content: '<think>plan</think>' } }] }) }]])(
         'uses Groq qwen with hidden reasoning when gpt-oss returns %s', async (_label, gptOss) => {
             await seed();
             const implementation = requests.getMockImplementation();
@@ -336,13 +345,6 @@ describe('durable client channel publishing', () => {
         generation = 'Back in my room, *now*. \n\nShall we ***_boldly_*** play? 😉✨';
         await service().runDuePosts();
         expect(JSON.parse(sends()[0][1].body).text).toBe('Back in my room, <i>now</i>.\n\nShall we <b><i>boldly</i></b> play? 😉✨');
-    });
-
-    it('measures line length after the same marker stripping', async () => {
-        await seed();
-        generation = `***_${'x'.repeat(56)}_***yyyy\n\nShort?`;
-        await service().runDuePosts();
-        expect(sends()).toHaveLength(1);
     });
 
     it('a bad channel does not stop the next channel from posting', async () => {
