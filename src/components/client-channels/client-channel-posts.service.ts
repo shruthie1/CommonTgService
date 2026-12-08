@@ -29,12 +29,21 @@ const REPLY_TOKENS = 200;
 const GROQ_REASONING_ALLOWANCE = 600;
 const POST_PROMPT = 'Write one very short Telegram channel post body for a late-night update by girlfriend to her secret lover, consisting of two short lines separated by a double line break (one blank line between them), max 60 characters per line and 120 characters total, in natural casual simple Indian English. Use a warm, seductive, teasing private-chat tone like a daily room check-in ("back in my room now," "I\'m available now," "shall we start?") with soft invitations and gentle flirting, never crude. Avoid forced slang, regional stereotypes, and repetitive catchphrases; use at most two emojis. Use light Telegram formatting (such as bold or italics) to highlight key teasing phrases, and include no headings, links, or handles (these are added by the publisher). End with a light teasing or preference question inviting an emoji reaction.';
 // The model marks emphasis as Markdown (**bold**, *italic*, _italic_); the post is sent as HTML.
-const MARKUP = /\*\*(.+?)\*\*|\*(.+?)\*|_(.+?)_/g;
-function visibleText(text: string): string {
-    return text.replace(MARKUP, (_m, b, i, u) => b ?? i ?? u);
+const BOLD_ITALIC = /(\*\*\*|___)(.+?)\1/g;
+const BOLD = /(\*\*|__)(.+?)\1/g;
+const ITALIC = /([*_])(.+?)\1/g;
+function italics(text: string): string {
+    return text.replace(ITALIC, '<i>$2</i>');
 }
+/** ***x*** -> <b><i>x</i></b>, **x** -> <b>x</b> (italics inside kept), *x* / _x_ -> <i>x</i>; leftover * and _ dropped. */
 function markdownToHtml(escaped: string): string {
-    return escaped.replace(MARKUP, (_m, b, i, u) => (b !== undefined ? `<b>${b}</b>` : `<i>${i ?? u}</i>`));
+    const html = escaped
+        .replace(BOLD_ITALIC, (_m, _d, inner: string) => `<b><i>${inner.replace(/[*_]/g, '')}</i></b>`)
+        .replace(BOLD, (_m, _d, inner: string) => `<b>${italics(inner)}</b>`);
+    return italics(html).replace(/[*_]/g, '');
+}
+function visibleText(text: string): string {
+    return markdownToHtml(text).replace(/<\/?[bi]>/g, '');
 }
 const keyIndex: Record<Provider, number> = { gemini: 0, groq: 0 };
 function postKeys(env: NodeJS.ProcessEnv = process.env): Record<Provider, string[]> {

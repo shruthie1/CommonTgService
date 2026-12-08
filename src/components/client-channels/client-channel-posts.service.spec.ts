@@ -29,6 +29,15 @@ describe('channel post interval', () => {
         expect(formatClientChannelPost('Chill & relaxed <today>?')).toBe('Chill &amp; relaxed &lt;today&gt;?');
     });
 
+    it.each([
+        ['**a _b_ c**', '<b>a <i>b</i> c</b>'],
+        ['___tease___ me', '<b><i>tease</i></b> me'],
+        ['Only 5* stars, you_know', 'Only 5 stars, youknow'],
+        ['*<script>* **x**', '<i>&lt;script&gt;</i> <b>x</b>'],
+    ])('converts nested or stray Markdown %p cleanly', (input, html) => {
+        expect(formatClientChannelPost(input)).toBe(html);
+    });
+
     it('turns the model Markdown emphasis into Telegram HTML after escaping', () => {
         const html = formatClientChannelPost('**Back in my room** now <script>\n\nShall we _start_? *wink*');
         expect(html).toBe('<b>Back in my room</b> now &lt;script&gt;\n\nShall we <i>start</i>? <i>wink</i>');
@@ -321,6 +330,20 @@ describe('durable client channel publishing', () => {
             expect(sends()).toHaveLength(1);
             expect(JSON.parse(sends()[0][1].body).text).toBe('Back in my room now 🌙\n\nShall we start? 😉');
         });
+
+    it('formats the live probe reply with ***_x_*** as bold italic and no leftover markers', async () => {
+        await seed();
+        generation = 'Back in my room, *now*. \n\nShall we ***_boldly_*** play? 😉✨';
+        await service().runDuePosts();
+        expect(JSON.parse(sends()[0][1].body).text).toBe('Back in my room, <i>now</i>.\n\nShall we <b><i>boldly</i></b> play? 😉✨');
+    });
+
+    it('measures line length after the same marker stripping', async () => {
+        await seed();
+        generation = `***_${'x'.repeat(56)}_***yyyy\n\nShort?`;
+        await service().runDuePosts();
+        expect(sends()).toHaveLength(1);
+    });
 
     it('a bad channel does not stop the next channel from posting', async () => {
         await seed({ clientId: 'broken' });
