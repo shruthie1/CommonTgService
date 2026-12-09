@@ -85,6 +85,35 @@ describe('raw-user client-channel engagement', () => {
         expect(client.invoke).toHaveBeenCalledTimes(2);
     });
 
+    describe('outcome (one log line per pick)', () => {
+        it('reacted: emoji, post, joined, and confirmed from the returned Updates', async () => {
+            jest.spyOn(Math, 'random').mockReturnValue(0);
+            const { client, run } = setup();
+            client.invoke.mockImplementation(async (request) => {
+                if (request instanceof Api.channels.GetFullChannel) return { fullChat: instance(Api.ChannelFull, { availableReactions: new Api.ChatReactionsAll({}) }) };
+                if (request instanceof Api.messages.SendReaction) return instance(Api.Updates, { updates: [instance(Api.UpdateMessageReactions, {
+                    msgId: 42, reactions: { results: [{ chosenOrder: 0, count: 1, reaction: new Api.ReactionEmoji({ emoticon: '👍' }) }] },
+                })] });
+                return {};
+            });
+            expect(await run()).toEqual({ channel: 'client_channel', joined: true, reaction: '👍', reason: 'reacted', post: 42, confirmed: true, comment: 'off' });
+        });
+        it('reacted but not echoed in the Updates: confirmed false', async () => {
+            const { run } = setup({ left: false });
+            expect(await run()).toMatchObject({ joined: false, reason: 'reacted', post: 42, confirmed: false });
+        });
+        it.each([
+            [{ messages: [] }, 'no_post'],
+            [{ messages: [instance(Api.MessageService, { id: 1 })] }, 'no_post'],
+            [{ messages: [instance(Api.Message, { id: 2, post: true, reactions: { results: [{ chosenOrder: 0 }] } })] }, 'already_reacted'],
+            [{ allowed: new Api.ChatReactionsNone() }, 'reactions_off'],
+            [{ id: '456' }, 'id_mismatch'],
+        ])('skip %j -> %s', async (options, reason) => {
+            const { run } = setup(options as any);
+            expect(await run()).toMatchObject({ reason, reaction: null, post: null, confirmed: null });
+        });
+    });
+
     it('stops after a join rejection without trying another channel or post', async () => {
         const { client, run } = setup();
         client.invoke.mockRejectedValue(new Error('FLOOD_WAIT_300'));

@@ -17,6 +17,20 @@ import { isEligibleDiscoveredChannel } from './channel-eligibility';
 import { containsToken } from '../../components/shared/session-retire-guard';
 import { ClientChannelsService } from '../../components/client-channels/client-channels.service';
 import { canonMobile } from '../../components/client-channels/client-channel-create';
+import { newEngageOutcome, type EngageOutcome } from '../../components/client-channels/client-channel-engage-outcome';
+
+/** One line per client-channel pick (owner 2026-12-09), so a run's reactions and skips can be counted. */
+export function engageLine(o: EngageOutcome, mobile: string, reason: string = o.reason): string {
+  const confirmed = o.confirmed === null ? '-' : o.confirmed ? 'yes' : 'no';
+  return `client-channel engage channel=${o.channel ?? '-'} acct=${String(mobile ?? '').slice(-4)} joined=${o.joined}`
+    + ` reaction=${o.reaction ?? 'none'} reason=${reason} post=${o.post ?? '-'} confirmed=${confirmed} comment=${o.comment}`;
+}
+
+/** Telegram error code (FLOOD_WAIT_30, CHANNELS_TOO_MUCH, ...) or the first word of a plain error. */
+function engageErrorCode(raw: { errorMessage?: string; message?: string } | undefined): string {
+  const code = raw?.errorMessage ?? /\b[A-Z][A-Z0-9_]{3,}\b/.exec(raw?.message ?? '')?.[0] ?? String(raw?.message ?? 'unknown').split(/\s+/)[0];
+  return code.replace(/\s+/g, '_').slice(0, 60) || 'unknown';
+}
 
 type MaintenanceUser = { mobile: string; tgId: string } & Record<string, any>;
 
@@ -294,14 +308,24 @@ export class AccountMaintenanceService {
         );
       }
       await this.persistDiscoveredChannels(dialogs);
+      const outcome = newEngageOutcome();
       try {
-        await this.clientChannelsService.engageRandomChannel(manager.client, me.id.toString());
+        await this.clientChannelsService.engageRandomChannel(manager.client, me.id.toString(), outcome);
+        this.logger.log(engageLine(outcome, user.mobile));
       } catch (engagementError) {
         const raw = engagementError as { errorMessage?: string; message?: string };
         const text = `${raw?.errorMessage ?? ''} ${raw?.message ?? ''}`;
+        // GramJS turns ResolveUsername's USERNAME_NOT_OCCUPIED into this text: the account cannot see the
+        // public username (the channel resolves for others). A skip, not a warning.
+        const hidden = containsToken(text, 'USERNAME_NOT_OCCUPIED') || /No user has ".*" as username/.test(text);
+        const code = engageErrorCode(raw);
         // Session/account failures still belong to the existing retirement path below.
-        if (MAINTENANCE_DEAD_CODES.some((code) => containsToken(text, code))) throw engagementError;
-        this.logger.warn(`Client-channel engagement skipped: ${parseError(engagementError, 'ClientChannelEngagement', false).message}`);
+        if (!hidden && MAINTENANCE_DEAD_CODES.some((token) => containsToken(text, token))) {
+          this.logger.warn(engageLine(outcome, user.mobile, `error:${code}`));
+          throw engagementError;
+        }
+        if (hidden) this.logger.log(engageLine(outcome, user.mobile, 'username_hidden'));
+        else this.logger.warn(`${engageLine(outcome, user.mobile, `error:${code}`)} detail=${parseError(engagementError, 'ClientChannelEngagement', false).message}`);
       }
     } catch (error) {
       const details = parseError(

@@ -198,7 +198,7 @@ describe('AccountMaintenanceService lifecycle ownership', () => {
       const { service, persist } = setup(manager);
       const engage = (service as any).clientChannelsService.engageRandomChannel;
       await (service as any).updateUser({ mobile: '10000000009', tgId: '99' });
-      expect(engage).toHaveBeenCalledWith(manager.client, '99');
+      expect(engage).toHaveBeenCalledWith(manager.client, '99', expect.objectContaining({ reason: 'pending' }));
       expect(persist.mock.invocationCallOrder[0]).toBeLessThan(engage.mock.invocationCallOrder[0]);
       expect(connectionManager.unregisterClient).toHaveBeenCalledWith('10000000009');
     });
@@ -214,6 +214,36 @@ describe('AccountMaintenanceService lifecycle ownership', () => {
       expect(usersService.delete).not.toHaveBeenCalled();
       expect(connectionManager.unregisterClient).toHaveBeenNthCalledWith(1, '10000000009');
       expect(connectionManager.unregisterClient).toHaveBeenNthCalledWith(2, '10000000010');
+    });
+
+    it('logs one engage line per pick; a hidden username is a skip, not a warning', async () => {
+      const { service } = setup(makeManager());
+      const log = jest.spyOn((service as any).logger, 'log').mockImplementation(() => undefined);
+      const warn = jest.spyOn((service as any).logger, 'warn').mockImplementation(() => undefined);
+      const engage = (service as any).clientChannelsService.engageRandomChannel;
+      engage.mockImplementationOnce(async (_c: unknown, _id: string, o: any) => Object.assign(o, {
+        channel: 'divya_vc_1', joined: true, reaction: '🔥', reason: 'reacted', post: 3, confirmed: true,
+      }));
+      await (service as any).updateUser({ mobile: '10000000009', tgId: '99' });
+      engage.mockImplementationOnce(async (_c: unknown, _id: string, o: any) => {
+        o.channel = 'keerthi_vc_1';
+        throw new Error('No user has "keerthi_vc_1" as username');
+      });
+      await (service as any).updateUser({ mobile: '10000000010', tgId: '100' });
+      const lines = log.mock.calls.map(([m]) => String(m)).filter((m) => m.startsWith('client-channel engage'));
+      expect(lines).toEqual([
+        'client-channel engage channel=divya_vc_1 acct=0009 joined=true reaction=🔥 reason=reacted post=3 confirmed=yes comment=off',
+        'client-channel engage channel=keerthi_vc_1 acct=0010 joined=false reaction=none reason=username_hidden post=- confirmed=- comment=off',
+      ]);
+      expect(warn.mock.calls.some(([m]) => /engage/i.test(String(m)))).toBe(false);
+    });
+
+    it('an engagement error logs its code on the engage line', async () => {
+      const { service } = setup(makeManager());
+      const warn = jest.spyOn((service as any).logger, 'warn').mockImplementation(() => undefined);
+      (service as any).clientChannelsService.engageRandomChannel.mockRejectedValueOnce(Object.assign(new Error('x'), { errorMessage: 'CHANNELS_TOO_MUCH' }));
+      await (service as any).updateUser({ mobile: '10000000009', tgId: '99' });
+      expect(warn.mock.calls.map(([m]) => String(m)).find((m) => m.startsWith('client-channel engage'))).toMatch(/reason=error:CHANNELS_TOO_MUCH /);
     });
 
     it('a session failure during engagement still follows session retirement', async () => {
