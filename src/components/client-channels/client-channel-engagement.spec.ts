@@ -1,5 +1,6 @@
 import { Api } from 'telegram';
 import { joinAndEngageWithClientChannel } from './client-channel-engagement';
+import { POSITIVE_REACTIONS } from './client-channel-reaction';
 import { ClientChannelsService } from './client-channels.service';
 
 const instance = <T extends object>(type: { prototype: T }, fields: object): T => Object.assign(Object.create(type.prototype), fields);
@@ -18,13 +19,31 @@ describe('raw-user client-channel engagement', () => {
         return { client, run };
     }
 
+    afterEach(() => jest.restoreAllMocks());
+
     it('joins one channel and then reacts to a post using the same connection', async () => {
+        jest.spyOn(Math, 'random').mockReturnValue(0);
         const { client, run } = setup();
         await run();
         expect(client.invoke.mock.calls.map(([request]) => request.className)).toEqual([
             'channels.JoinChannel', 'channels.GetFullChannel', 'messages.SendReaction',
         ]);
         expect(client.invoke.mock.calls[2][0]).toMatchObject({ msgId: 42, reaction: [{ emoticon: '👍' }] });
+    });
+
+    it.each([[0, '👍'], [0.5, POSITIVE_REACTIONS[6]]])('picks a random positive reaction when all are allowed (random %p -> %s)', async (random, emoji) => {
+        jest.spyOn(Math, 'random').mockReturnValue(random);
+        const { client, run } = setup();
+        await run();
+        expect(client.invoke.mock.calls[2][0]).toMatchObject({ msgId: 42, reaction: [{ emoticon: emoji }] });
+    });
+
+    it('sends no reaction when a restricted list has no positive emoji', async () => {
+        const { client, run } = setup({ allowed: new Api.ChatReactionsSome({
+            reactions: ['👎', '😢', '🤔'].map((emoticon) => new Api.ReactionEmoji({ emoticon })),
+        }) });
+        await run();
+        expect(client.invoke.mock.calls.some(([request]) => request instanceof Api.messages.SendReaction)).toBe(false);
     });
 
     it('still checks posts when already joined', async () => {

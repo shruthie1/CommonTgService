@@ -1,5 +1,6 @@
 import { Api, TelegramClient } from 'telegram';
 import { generateRandomLong } from 'telegram/Helpers';
+import { pickReaction } from './client-channel-reaction';
 
 export interface ChannelCommentPolicy {
     lastAttemptedPostId?: number;
@@ -20,17 +21,8 @@ export async function joinAndEngageWithClientChannel(
 
     const full = await client.invoke(new Api.channels.GetFullChannel({ channel: entity }));
     if (!(full.fullChat instanceof Api.ChannelFull)) return;
-    const allowed = full.fullChat.availableReactions;
-    const positive = ['👍', '❤', '🔥', '👏'];
-    const allowedPositive = allowed instanceof Api.ChatReactionsSome
-        ? allowed.reactions.find((reaction) => reaction instanceof Api.ReactionEmoji
-            && positive.includes(reaction.emoticon.replace(/\uFE0F/g, '')))
-        : undefined;
-    const emoji = allowed instanceof Api.ChatReactionsAll
-        ? positive[0]
-        : allowedPositive instanceof Api.ReactionEmoji
-            ? allowedPositive.emoticon
-            : undefined;
+    // A random positive reaction the channel allows; none allowed means no reaction (never a negative one).
+    const emoji = pickReaction(full.fullChat.availableReactions);
     if (!emoji && !comments) return;
 
     const messages = await client.getMessages(entity, { limit: 10 });
