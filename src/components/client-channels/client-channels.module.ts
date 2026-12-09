@@ -8,10 +8,14 @@ import { CLIENT_CHANNEL_MODEL, CLIENT_CHANNELS_COLLECTION, ClientChannelSchema }
 import { ClientChannelsController } from './client-channels.controller';
 import { ClientChannelsService } from './client-channels.service';
 import { ClientChannelPostsService } from './client-channel-posts.service';
+import { CLIENT_CHANNEL_COMMENT_MODEL, ClientChannelCommentSchema } from './client-channel-comment-state.schema';
 
 @Module({
     imports: [
-        MongooseModule.forFeature([{ name: CLIENT_CHANNEL_MODEL, schema: ClientChannelSchema, collection: CLIENT_CHANNELS_COLLECTION }]),
+        MongooseModule.forFeature([
+            { name: CLIENT_CHANNEL_MODEL, schema: ClientChannelSchema, collection: CLIENT_CHANNELS_COLLECTION },
+            { name: CLIENT_CHANNEL_COMMENT_MODEL, schema: ClientChannelCommentSchema },
+        ]),
         forwardRef(() => BufferClientModule),
         forwardRef(() => ClientModule),
         forwardRef(() => BotsModule),

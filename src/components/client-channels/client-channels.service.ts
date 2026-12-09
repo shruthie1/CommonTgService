@@ -12,7 +12,10 @@ import type { ParkedGuardDb } from '../clients/parked-session-guard';
 import { Logger } from '../../utils/logger';
 import { CLIENT_CHANNEL_MODEL, ClientChannelDocument } from './client-channel.schema';
 import type { TelegramClient } from 'telegram';
-import { joinAndReactToClientChannel } from './client-channel-engagement';
+import { joinAndEngageWithClientChannel } from './client-channel-engagement';
+import { CLIENT_CHANNEL_COMMENT_MODEL, ClientChannelCommentDocument } from './client-channel-comment-state.schema';
+import { ClientChannelPostsService } from './client-channel-posts.service';
+import { normalizeTelegramChannelId } from '../../utils/telegram-utils/channel-live-facts';
 import {
     canonMobile, eligibleOwners, readChannelOwnerMobiles, usernameVariants, type DbLike,
 } from './client-channel-create';
@@ -25,7 +28,8 @@ export type ClientChannelRunResult =
 
 /**
  * Per-client channels (owner 2026-12-07): create the channel and record it in clientChannels, the single source of
- * truth (clients.channelLink is retired). Nothing is posted. One client per call; a second call while one runs gets 409.
+ * truth (clients.channelLink is retired). Creation never posts. Refresh engagement reuses the user's connection.
+ * One creation per call; a second creation call while one runs gets 409.
  */
 @Injectable()
 export class ClientChannelsService {
@@ -38,15 +42,47 @@ export class ClientChannelsService {
         @Inject(forwardRef(() => BufferClientService)) private readonly bufferClientService: BufferClientService,
         @Inject(forwardRef(() => BotsService)) private readonly botsService: BotsService,
         @Inject(forwardRef(() => UsersService)) private readonly usersService: UsersService,
+        @InjectModel(CLIENT_CHANNEL_COMMENT_MODEL) private readonly commentState: Model<ClientChannelCommentDocument>,
+        private readonly postText: ClientChannelPostsService,
     ) {}
 
-    async engageRandomChannel(client: TelegramClient): Promise<void> {
-        const [channel] = await this.model.aggregate<{ channelId: string; username: string }>([
+    async engageRandomChannel(client: TelegramClient, userTgId: string): Promise<void> {
+        const [channel] = await this.model.aggregate<Pick<ClientChannelDocument, '_id' | 'channelId' | 'username'>>([
             { $match: { status: 'active', channelId: { $type: 'string', $ne: '' }, username: { $type: 'string', $ne: '' } } },
             { $sample: { size: 1 } },
-            { $project: { _id: 0, channelId: 1, username: 1 } },
+            { $project: { _id: 1, channelId: 1, username: 1 } },
         ]);
-        if (channel) await joinAndReactToClientChannel(client, channel);
+        if (!channel) return;
+        const stateId = `${userTgId}:${normalizeTelegramChannelId(channel.channelId)}`;
+        const active = () => this.model.exists({ _id: channel._id, channelId: channel.channelId, status: 'active' });
+        await joinAndEngageWithClientChannel(client, channel, {
+            attempt: async (postId, postText, send) => {
+                if (!/^\d+$/.test(userTgId) || !await active()) return;
+                // One claim per user/channel pair, not per client record. Other users
+                // can comment on the same post, while this user's retries cannot duplicate it.
+                try {
+                    const claim = await this.commentState.findOneAndUpdate({
+                        _id: stateId,
+                        $or: [{ lastAttemptedPostId: { $lt: postId } }, { lastAttemptedPostId: null }],
+                    }, { $set: { lastAttemptedPostId: postId, lastAttemptAt: new Date() } }, {
+                        upsert: true, new: true, setDefaultsOnInsert: true,
+                    }).lean();
+                    if (!claim) return;
+                } catch (error) {
+                    const duplicate = error as { code?: number; keyPattern?: { _id?: number }; keyValue?: { _id?: string } };
+                    if (duplicate.code === 11000 && duplicate.keyPattern?._id === 1 && duplicate.keyValue?._id === stateId) return;
+                    throw error;
+                }
+                // Reserve before AI too, so competing refreshes cannot multiply model calls.
+                const body = await this.postText.generateTeamReply(postText);
+                if (!body || !await active()) return;
+                await send(body);
+                await this.commentState.updateOne({
+                    _id: stateId,
+                    $or: [{ lastPublishedPostId: { $lt: postId } }, { lastPublishedPostId: null }],
+                }, { $set: { lastPublishedPostId: postId, lastPublishedAt: new Date() } });
+            },
+        });
     }
 
     async run(clientId: string): Promise<ClientChannelRunResult> {

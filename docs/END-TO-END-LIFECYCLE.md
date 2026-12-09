@@ -30,9 +30,12 @@ This document is intentionally concise and operational. It is meant to replace s
   stored channel ID and username after a successful account refresh and channel discovery.
   It reuses the user's connection, verifies the resolved channel ID, joins if needed,
   and adds one allowed positive reaction to an unreacted post among the latest ten messages.
-  Empty inventory, unavailable channels, disabled reactions, and missing eligible posts
-  are skipped; no feedback comments are posted. Session/account failures retain the normal
-  retirement path, and disconnect cleanup still runs. Pool accounts remain excluded from
+  Where a linked discussion allows the account to write, the same refresh can add one
+  AI-generated reply labelled `Team:` to the latest post. Different users can comment and
+  react on the same post; there is no channel-wide cap. Each user's comment attempts are
+  deduplicated separately. Empty inventory, unavailable channels, and missing eligible posts
+  are skipped. Disabled reactions do not prevent a permitted team reply. Session/account failures retain the normal
+  retirement path, and disconnect cleanup still runs. Pool and channel-owner accounts remain excluded from
   raw-user maintenance; buffer/promote reconnect loops do not run this step.
 
 ### Scheduled client-channel posts
@@ -45,14 +48,14 @@ that interval apart plus up to six hours of jitter (10% of the interval for shor
 The persisted `nextPostAt` survives restarts; an interval change applies when the next slot
 is assigned. Retired channels and records without a channel ID are excluded.
 
-The publisher uses existing `GROQ_API_KEYS` and a verified `CLIENT_UPDATES` bot recorded
+The publisher uses the configured Gemini/Groq model chain and a verified `CLIENT_UPDATES` bot recorded
 as an admin on the channel, confirming its current posting permission through Bot API.
 No owner-account Telegram connection is opened. Missing keys or bot permissions skip publishing.
 Posts alternate between a chat-service availability invitation and an engagement question;
 availability requires a healthy connected `/telegram-health` response before and after AI
-generation. Offline/unknown health uses engagement copy instead. Posts use a bold heading,
-two short AI-generated lines in casual Hinglish (at most 60 characters each, 120 total), and a message link to the client's current username.
-The publisher escapes generated text and sends Telegram HTML; AI cannot inject markup or links.
+generation. Offline/unknown health uses engagement copy instead. Channel posts retain their
+existing persona prompt and body-only formatting. The publisher escapes text and converts
+model Markdown emphasis to Telegram HTML.
 Previous text is supplied to the generator to reduce repetition.
 
 An atomic Mongo claim reserves the next slot before one Bot API send. A timeout can mean
@@ -60,8 +63,37 @@ Telegram accepted the post: sends are never retried or failed over within that s
 after a process crash. This favors avoiding duplicates; a failed/ambiguous send may skip a slot.
 Successful sends record message ID, time, kind, and text. Failed requests/content validation
 back off at least an hour; server rate-limit waits can extend the cooldown. Missing prerequisites
-and offline availability checks are reconsidered on the next poll. The publisher never schedules automated comments or reactions; reactions
-remain exclusively part of the existing raw-user refresh flow described above.
+and offline availability checks are reconsidered on the next poll. The publisher never schedules automated comments or reactions;
+both remain exclusively part of the existing raw-user refresh flow described above.
+
+### Per-user AI team-reply skeleton
+
+`ClientChannelsService` receives the connected account's Telegram ID from `getMe()`.
+`clientChannelCommentState` stores one watermark per user/channel pair, keyed by that ID
+and the normalized Telegram channel ID. Legacy client records sharing one channel therefore
+share that user's duplicate protection. Other users have independent watermarks and can
+reply to the same post; different channels' message IDs never compete.
+
+Before generation or sending, an atomic claim reserves the post for that user. Repeated
+refreshes, concurrent workers and restarts cannot repeat it or start a new attempt on an
+older post. AI failures and ambiguous Telegram delivery keep the claim; a newer post remains
+eligible. Success metadata is monotonic so an older slow send cannot overwrite newer results.
+These records have no TTL and are not cleared when a channel record is retired or adopted.
+
+The helper resolves the latest post's actual discussion root and checks its linked group,
+membership requirements and write restrictions. It never creates or joins discussion groups.
+No discussion, disabled comments, join-required nonmembership, or restricted writing skips
+the comment. Existing reactions still run first; a Telegram failure stops further engagement
+for that refresh rather than retrying or switching users.
+
+Team bodies use the existing AI model transport with a separate official-team prompt and a
+10-second total generation budget. They use the post as context, one short Hinglish line
+(at most 140 characters), and no links or Markdown. The sender adds `Team:` and explicitly
+sends as the user account. There are no fixed-text fallback comments. The team prompt asks
+for questions/helpful invitations and explicitly excludes customer testimonials and invented
+experiences. Missing keys, empty source text or invalid AI output skips the reply.
+Active channel status is rechecked after generation before sending. The existing maintenance
+retirement, disconnect and next-user behavior remains in place.
 
 Daily-reset startup recovery runs from 00:25 IST through the rest of that IST day, for
 both UMS promotion counters and UMS-test user reporting windows. Before 00:25 it waits

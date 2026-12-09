@@ -198,7 +198,7 @@ describe('AccountMaintenanceService lifecycle ownership', () => {
       const { service, persist } = setup(manager);
       const engage = (service as any).clientChannelsService.engageRandomChannel;
       await (service as any).updateUser({ mobile: '10000000009', tgId: '99' });
-      expect(engage).toHaveBeenCalledWith(manager.client);
+      expect(engage).toHaveBeenCalledWith(manager.client, '99');
       expect(persist.mock.invocationCallOrder[0]).toBeLessThan(engage.mock.invocationCallOrder[0]);
       expect(connectionManager.unregisterClient).toHaveBeenCalledWith('10000000009');
     });

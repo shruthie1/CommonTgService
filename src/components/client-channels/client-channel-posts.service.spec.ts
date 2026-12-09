@@ -354,4 +354,38 @@ describe('durable client channel publishing', () => {
         await service().runDuePosts();
         expect(sends()).toHaveLength(1);
     });
+
+    it('strips a model-supplied Team prefix so the sender can label the message exactly once', async () => {
+        generation = 'Team: Koi sawaal hai?';
+        expect(await service().generateTeamReply('Post')).toBe('Koi sawaal hai?');
+    });
+
+    it.each(['x'.repeat(141), 'First\nSecond', 'https://unapproved.test', '@someone', '**bold**', '<i>text</i>'])(
+        'skips malformed or unsuitable team formatting: %s', async (body) => {
+            generation = body;
+            expect(await service().generateTeamReply('Post')).toBeNull();
+            expect(sends()).toHaveLength(0);
+        },
+    );
+
+    it('skips without AI keys or post text, with no fixed-text fallback', async () => {
+        expect(await service().generateTeamReply(' ')).toBeNull();
+        const keys = Object.fromEntries(Object.entries(process.env).filter(([name]) => name.startsWith('GEMINI_KEY_') || name === 'GROQ_API_KEYS'));
+        try {
+            for (const name of Object.keys(keys)) delete process.env[name];
+            expect(await service().generateTeamReply('Post')).toBeNull();
+            expect(requests).not.toHaveBeenCalled();
+        } finally { Object.assign(process.env, keys); }
+    });
+
+    it('stops team generation at its total budget instead of starting another slow model', async () => {
+        const now = jest.spyOn(Date, 'now').mockReturnValue(0);
+        requests.mockImplementation(async () => {
+            now.mockReturnValue(10_001);
+            return { ok: false, headers: { get: () => null } };
+        });
+        await expect(service().generateTeamReply('Post')).rejects.toThrow('Channel post request failed');
+        expect(requests).toHaveBeenCalledTimes(1);
+        expect(sends()).toHaveLength(0);
+    });
 });

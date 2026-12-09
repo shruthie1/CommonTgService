@@ -315,7 +315,7 @@ describe('with MongoDB', () => {
         function svc(created: unknown, rows: OwnerCandidate[] = [dormant('923000000005')]) {
             const buffer: any = { createOwnedChannel: jest.fn(async () => created), clearOwnedChannelTtl: jest.fn(async () => ({ ok: true, before: 86400, after: 0, ownerDefault: 86400 })) };
             const users: any = { getDormantAccounts: jest.fn(async () => rows) };
-            const s = new ClientChannelsService(M as any, { findAll: async () => clients } as any, buffer, { getBots: async () => bots } as any, users);
+            const s = new ClientChannelsService(M as any, { findAll: async () => clients } as any, buffer, { getBots: async () => bots } as any, users, null, null);
             return { s, buffer, users };
         }
         const fetchOk = (results: unknown[]) => {

@@ -295,7 +295,7 @@ export class AccountMaintenanceService {
       }
       await this.persistDiscoveredChannels(dialogs);
       try {
-        await this.clientChannelsService.engageRandomChannel(manager.client);
+        await this.clientChannelsService.engageRandomChannel(manager.client, me.id.toString());
       } catch (engagementError) {
         const raw = engagementError as { errorMessage?: string; message?: string };
         const text = `${raw?.errorMessage ?? ''} ${raw?.message ?? ''}`;
