@@ -11,12 +11,12 @@ export interface ChannelCommentPolicy {
     attempt(postId: number, postText: string, send: (body: string) => Promise<void>): Promise<void>;
 }
 
-/** True when SendReaction's Updates show this post with the emoji chosen by this account. */
+/** True when SendReaction's Updates show this post with the emoji chosen by this account (GramJS sets an absent chosenOrder to null). */
 function reactionConfirmed(result: unknown, msgId: number, emoji: string): boolean {
     const updates = result instanceof Api.Updates || result instanceof Api.UpdatesCombined ? result.updates
         : result instanceof Api.UpdateShort ? [result.update] : [];
     return updates.some((update) => update instanceof Api.UpdateMessageReactions && update.msgId === msgId
-        && update.reactions.results.some((r) => r.chosenOrder !== undefined
+        && update.reactions.results.some((r) => r.chosenOrder != null
             && r.reaction instanceof Api.ReactionEmoji && r.reaction.emoticon === emoji));
 }
 
@@ -47,7 +47,7 @@ export async function joinAndEngageWithClientChannel(
     const messages = await client.getMessages(entity, { limit: 10 });
     // Do not replace a reaction already chosen by this account, or react to service messages.
     const post = messages.find((message) => message instanceof Api.Message
-        && message.post && !message.reactions?.results.some((reaction) => reaction.chosenOrder !== undefined));
+        && message.post && !message.reactions?.results.some((reaction) => reaction.chosenOrder != null));
     if (emoji) {
         outcome.reason = post ? outcome.reason
             : messages.some((message) => message instanceof Api.Message && message.post) ? 'already_reacted' : 'no_post';

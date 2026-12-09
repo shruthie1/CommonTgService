@@ -1,4 +1,5 @@
 import { Api } from 'telegram';
+import { BinaryReader } from 'telegram/extensions';
 import { joinAndEngageWithClientChannel } from './client-channel-engagement';
 import { POSITIVE_REACTIONS } from './client-channel-reaction';
 import { ClientChannelsService } from './client-channels.service';
@@ -97,6 +98,35 @@ describe('raw-user client-channel engagement', () => {
                 return {};
             });
             expect(await run()).toEqual({ channel: 'client_channel', joined: true, reaction: '👍', reason: 'reacted', post: 42, confirmed: true, comment: 'off' });
+        });
+        // GramJS sets an absent optional flag to null (not undefined): build ReactionCount by round-tripping its bytes.
+        const wireCount = (emoticon: string, count: number, chosenOrder?: number): Api.ReactionCount =>
+            new BinaryReader(new Api.ReactionCount({ reaction: new Api.ReactionEmoji({ emoticon }), count, chosenOrder }).getBytes()).tgReadObject();
+        it('another user\'s reaction (wire chosenOrder null) is not ours: the account reacts', async () => {
+            jest.spyOn(Math, 'random').mockReturnValue(0);
+            const other = wireCount('🔥', 3);
+            expect(other.chosenOrder).toBeNull();
+            const { client, run } = setup({ messages: [instance(Api.Message, { id: 7, post: true, reactions: { results: [other] } })] });
+            expect(await run()).toMatchObject({ reason: 'reacted', reaction: '👍', post: 7 });
+            expect(client.invoke.mock.calls.some(([request]) => request instanceof Api.messages.SendReaction)).toBe(true);
+        });
+        it.each([0, 2])('our own reaction (wire chosenOrder %p) still counts as already reacted', async (order) => {
+            const mine = wireCount('👍', 1, order);
+            const { client, run } = setup({ messages: [instance(Api.Message, { id: 7, post: true, reactions: { results: [mine] } })] });
+            expect(await run()).toMatchObject({ reason: 'already_reacted', post: null });
+            expect(client.invoke.mock.calls.some(([request]) => request instanceof Api.messages.SendReaction)).toBe(false);
+        });
+        it('Updates echo with only other users on the emoji (wire chosenOrder null): confirmed false', async () => {
+            jest.spyOn(Math, 'random').mockReturnValue(0);
+            const { client, run } = setup({ left: false });
+            client.invoke.mockImplementation(async (request) => {
+                if (request instanceof Api.channels.GetFullChannel) return { fullChat: instance(Api.ChannelFull, { availableReactions: new Api.ChatReactionsAll({}) }) };
+                if (request instanceof Api.messages.SendReaction) return instance(Api.Updates, { updates: [instance(Api.UpdateMessageReactions, {
+                    msgId: 42, reactions: { results: [wireCount('👍', 4)] },
+                })] });
+                return {};
+            });
+            expect(await run()).toMatchObject({ reason: 'reacted', reaction: '👍', confirmed: false });
         });
         it('reacted but not echoed in the Updates: confirmed false', async () => {
             const { run } = setup({ left: false });
