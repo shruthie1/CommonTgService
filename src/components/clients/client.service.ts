@@ -480,7 +480,7 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
     const clients = await this.findAll();
     // `degraded` holds a mobile (fromMobile) and is internal; keep the masked shape unchanged.
     return clients.map((client) => {
-      const { session, mobile, password, degraded, swapRetry, deadMain, swapLease, swappedAt, sessionChangedAt, channelLink, ...maskedClient } = client as Client & { channelLink?: unknown };
+      const { session, mobile, password, degraded, swapRetry, deadMain, swapLease, swappedAt, sessionChangedAt, ...maskedClient } = client as Client;
       return maskedClient;
     });
   }
@@ -520,8 +520,7 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
 
   async findOneMasked(clientId: string): Promise<Partial<Client>> {
     const client = await this.findOne(clientId, true);
-    // channelLink: retired 2026-12-07 (clientChannels is the source); still on docs until the $unset (PENDING-WORK PC2).
-    const { session, mobile, password, degraded, swapRetry, deadMain, swapLease, swappedAt, sessionChangedAt, channelLink, ...maskedClient } = client as Client & { channelLink?: unknown };
+    const { session, mobile, password, degraded, swapRetry, deadMain, swapLease, swappedAt, sessionChangedAt, ...maskedClient } = client as Client;
     return maskedClient;
   }
 
@@ -536,8 +535,7 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
   async findAllMaskedObject(query?: SearchClientDto): Promise<Record<string, Partial<Client>>> {
     const filteredClients = query ? await this.search(query) : await this.findAll();
     return filteredClients.reduce((acc, client) => {
-      // channelLink: retired 2026-12-07 (clientChannels is the source); still on docs until the $unset (PENDING-WORK PC2).
-      const { session, mobile, password, degraded, swapRetry, deadMain, swapLease, swappedAt, sessionChangedAt, channelLink, ...maskedClient } = client as Client & { channelLink?: unknown };
+      const { session, mobile, password, degraded, swapRetry, deadMain, swapLease, swappedAt, sessionChangedAt, ...maskedClient } = client as Client;
       acc[client.clientId] = { clientId: client.clientId, ...maskedClient };
       return acc;
     }, {} as Record<string, Partial<Client>>);
