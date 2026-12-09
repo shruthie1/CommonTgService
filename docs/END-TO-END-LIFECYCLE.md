@@ -66,42 +66,7 @@ back off at least an hour; server rate-limit waits can extend the cooldown. Miss
 and offline availability checks are reconsidered on the next poll. The publisher never schedules automated comments or reactions;
 both remain exclusively part of the existing raw-user refresh flow described above.
 
-### Per-user AI team-reply skeleton
-
-`ClientChannelsService` receives the connected account's Telegram ID from `getMe()`.
-`clientChannelCommentState` stores one watermark per user/channel pair, keyed by that ID
-and the normalized Telegram channel ID. Legacy client records sharing one channel therefore
-share that user's duplicate protection. Other users have independent watermarks and can
-reply to the same post; different channels' message IDs never compete.
-
-Before generation or sending, an atomic claim reserves the post for that user. Repeated
-refreshes, concurrent workers and restarts cannot repeat it or start a new attempt on an
-older post. AI failures and ambiguous Telegram delivery keep the claim; a newer post remains
-eligible. Success metadata is monotonic so an older slow send cannot overwrite newer results.
-These records have no TTL and are not cleared when a channel record is retired or adopted.
-
-The helper resolves the latest post's actual discussion root and checks its linked group,
-membership requirements and write restrictions. It never creates or joins discussion groups.
-No discussion, disabled comments, join-required nonmembership, or restricted writing skips
-the comment. Existing reactions still run first; a Telegram failure stops further engagement
-for that refresh rather than retrying or switching users.
-
-Team bodies use the existing AI model transport with a separate official-team prompt and a
-10-second total generation budget. They use the post as context, one short Hinglish line
-(at most 140 characters), and no links or Markdown. The sender adds `Team:` and explicitly
-sends as the user account. There are no fixed-text fallback comments. The team prompt asks
-for questions/helpful invitations and explicitly excludes customer testimonials and invented
-experiences. Missing keys, empty source text or invalid AI output skips the reply.
-Active channel status is rechecked after generation before sending. The existing maintenance
-retirement, disconnect and next-user behavior remains in place.
-
-Daily-reset startup recovery runs from 00:25 IST through the rest of that IST day, for
-both UMS promotion counters and UMS-test user reporting windows. Before 00:25 it waits
-for the regular rollover. Completed IST-day claims skip repeats; promotion row stamps
-preserve sends recorded after a successful reset even when its completion write failed.
-User reporting cleanup continues to preserve rows created after the current IST midnight.
-
-## Conversation-State Contract (`userData`)
+### Conversation-State Contract (`userData`)
 
 `userData` is owned by `tg-aut-local`; it stores one conversation-state document per
 `(chatId, profile)`. `promote-clients-local` may read it to recognize a downstream
