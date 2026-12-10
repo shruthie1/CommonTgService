@@ -13,6 +13,7 @@ import { Logger } from '../../utils/logger';
 import { CLIENT_CHANNEL_MODEL, ClientChannelDocument } from './client-channel.schema';
 import type { TelegramClient } from 'telegram';
 import { joinAndEngageWithClientChannel } from './client-channel-engagement';
+import { clientChannelCommentsEnabled } from './client-channel-comments.config';
 import { newEngageOutcome, type EngageOutcome } from './client-channel-engage-outcome';
 import { CLIENT_CHANNEL_COMMENT_MODEL, ClientChannelCommentDocument } from './client-channel-comment-state.schema';
 import { ClientChannelPostsService } from './client-channel-posts.service';
@@ -57,9 +58,9 @@ export class ClientChannelsService {
         if (!channel) { outcome.reason = 'no_channel'; return outcome; }
         const stateId = `${userTgId}:${normalizeTelegramChannelId(channel.channelId)}`;
         const active = () => this.model.exists({ _id: channel._id, channelId: channel.channelId, status: 'active' });
-        return joinAndEngageWithClientChannel(client, channel, {
+        return joinAndEngageWithClientChannel(client, channel, clientChannelCommentsEnabled() ? {
             attempt: async (postId, postText, send) => {
-                if (!/^\d+$/.test(userTgId) || !await active()) return;
+                if (!clientChannelCommentsEnabled() || !/^\d+$/.test(userTgId) || !await active()) return;
                 // One claim per user/channel pair, not per client record. Other users
                 // can comment on the same post, while this user's retries cannot duplicate it.
                 try {
@@ -77,14 +78,14 @@ export class ClientChannelsService {
                 }
                 // Reserve before AI too, so competing refreshes cannot multiply model calls.
                 const body = await this.postText.generateTeamReply(postText);
-                if (!body || !await active()) return;
+                if (!body || !clientChannelCommentsEnabled() || !await active()) return;
                 await send(body);
                 await this.commentState.updateOne({
                     _id: stateId,
                     $or: [{ lastPublishedPostId: { $lt: postId } }, { lastPublishedPostId: null }],
                 }, { $set: { lastPublishedPostId: postId, lastPublishedAt: new Date() } });
             },
-        }, outcome);
+        } : undefined, outcome);
     }
 
     async run(clientId: string): Promise<ClientChannelRunResult> {
@@ -203,10 +204,40 @@ export class ClientChannelsService {
         return { clientId, owner, channelId: doc.channelId ?? null, username: doc.username, retiredAt, reason };
     }
 
-    /**
-     * The client's active channel for tg-aut / promote boot: username and id only, never the owner mobile.
-     * No active doc: both null.
-     */
+    /** Explicit operator action; never runs on a refresh/reconnect or scheduled post. */
+    async ensureDiscussion(clientId: string) {
+        if (clientChannelCommentsEnabled()) throw new ConflictException('Disable CLIENT_CHANNEL_COMMENTS_ENABLED before linking discussions');
+        if (this.running) throw new ConflictException('a client-channel operation is in progress');
+        this.running = true;
+        try {
+            const doc = await this.model.findOne({ clientId, status: 'active' }).lean();
+            if (!doc?.ownerMobile || !doc.channelId || !doc.username) throw new NotFoundException('No active owned channel');
+            if (Boolean(doc.discussionGroupId) !== Boolean(doc.discussionGroupAccessHash)) {
+                throw new ConflictException('Incomplete saved discussion identity; reconcile before retrying');
+            }
+            const persona = (await this.clientService.findAll()).find((c) => c.clientId === clientId);
+            const result = await this.bufferClientService.ensureOwnedDiscussion(doc.ownerMobile, {
+                username: doc.username, channelId: doc.channelId, title: `${persona?.name || clientId} Discussion`.slice(0, 128),
+                group: doc.discussionGroupId ? { id: doc.discussionGroupId, accessHash: doc.discussionGroupAccessHash! } : null,
+                active: async () => !!await this.model.exists({ _id: doc._id, status: 'active', ownerMobile: doc.ownerMobile, channelId: doc.channelId }),
+                claim: async () => !!await this.model.findOneAndUpdate({
+                    _id: doc._id, status: 'active', discussionCreationAttemptedAt: null,
+                }, { $set: { discussionCreationAttemptedAt: new Date() } }, { new: true }).lean(),
+                save: async (group) => {
+                    const saved = await this.model.updateOne({ _id: doc._id }, { $set: {
+                        discussionGroupId: group.id, discussionGroupAccessHash: group.accessHash,
+                    } });
+                    if (saved.matchedCount !== 1) throw new Error('Could not save discussion identity');
+                },
+            });
+            if (!result.ok) throw new ConflictException({ clientId, ...result });
+            return { clientId, ...result };
+        } finally {
+            this.running = false;
+        }
+    }
+
+    /** Active channel for tg-aut / promote boot: username and ID only, never the owner mobile. */
     async activeFor(clientId: string): Promise<{ clientId: string; username: string | null; channelId: string | null }> {
         const doc = await this.model.findOne({ clientId, status: 'active' }, { _id: 0, username: 1, channelId: 1 }).lean().exec();
         return { clientId, username: doc?.username ?? null, channelId: doc?.channelId ?? null };

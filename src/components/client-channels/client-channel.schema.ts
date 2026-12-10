@@ -70,6 +70,17 @@ export class ClientChannel {
 
     @Prop({ type: String, enum: ['availability', 'engagement'], default: null })
     lastPostKind: 'availability' | 'engagement' | null;
+
+    /** Private supergroup identity, saved before linking so retries reuse the same group. */
+    @Prop({ type: String, default: null })
+    discussionGroupId: string | null;
+
+    @Prop({ type: String, default: null })
+    discussionGroupAccessHash: string | null;
+
+    /** A lost CreateChannel response needs reconciliation, never another blind creation. */
+    @Prop({ type: Date, default: null })
+    discussionCreationAttemptedAt: Date | null;
 }
 
 export const ClientChannelSchema = SchemaFactory.createForClass(ClientChannel);

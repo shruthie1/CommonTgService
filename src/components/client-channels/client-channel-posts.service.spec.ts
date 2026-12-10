@@ -355,15 +355,15 @@ describe('durable client channel publishing', () => {
         expect(sends()).toHaveLength(1);
     });
 
-    it('strips a model-supplied Team prefix so the sender can label the message exactly once', async () => {
+    it('strips an optional model-supplied Team prefix without adding a sender label', async () => {
         generation = 'Team: Koi sawaal hai?';
         expect(await service().generateTeamReply('Post')).toBe('Koi sawaal hai?');
     });
 
     it.each(['x'.repeat(141), 'First\nSecond', 'https://unapproved.test', '@someone', '**bold**', '<i>text</i>'])(
-        'skips malformed or unsuitable team formatting: %s', async (body) => {
+        'preserves custom generated comment text without imposing formatting restrictions: %s', async (body) => {
             generation = body;
-            expect(await service().generateTeamReply('Post')).toBeNull();
+            expect(await service().generateTeamReply('Post')).toBe(body);
             expect(sends()).toHaveLength(0);
         },
     );

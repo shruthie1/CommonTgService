@@ -54,6 +54,11 @@ export class ClientChannelsController {
         return out;
     }
 
+    @Post(':clientId/discussion')
+    @HttpCode(200)
+    @ApiOperation({ summary: 'Create/reuse and link a subscriber discussion group; managed comments must be disabled.' })
+    discussion(@Param('clientId') clientId: string) { return this.service.ensureDiscussion(clientId); }
+
     @Post(':clientId/retire-pending')
     @HttpCode(200)
     @ApiOperation({

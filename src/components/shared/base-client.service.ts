@@ -67,6 +67,7 @@ import { checkPoolSessionInUse } from './pool-session-in-use';
 import { listPoolAuthorizations, type PoolAuthorizationsResult } from './pool-authorizations';
 import { canonMobile, clearChannelTtlOnOwner, createChannelOnOwner, ownerMobileForms, type DbLike, type OwnerChannelDeps, type OwnerChannelResult, type OwnerChannelSpec, type OwnerTtlResult } from '../client-channels/client-channel-create';
 import { channelOwnerExclusion } from '../client-channels/channel-owner-guard';
+import { discussionClient, ensureDiscussionOnOwner, type DiscussionSpec, type DiscussionResult } from '../client-channels/client-channel-discussion';
 import { decidePoolRetire, evidenceFromError, isAccountWideReason, isDuplicateKeyCollision, isSessionScopedReason, retireEvidenceFor, retireGuardLine, sameSessionKey, withFailedSession, type RetireEvidence } from './session-retire-guard';
 import { acquireCmsPoolLease, type CmsLeaseAcquire, type CmsPoolLease, type LeaseDb } from './cms-pool-lease';
 import { createNewSession as createNewSessionFromContext } from '../Telegram/manager/auth-operations';
@@ -2970,6 +2971,10 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
         return result;
     }
 
+    async ensureOwnedDiscussion(mobile: string, spec: DiscussionSpec): Promise<DiscussionResult> {
+        return ensureDiscussionOnOwner(mobile, spec, this.ownerChannelDeps());
+    }
+
     private ownerChannelDeps(): OwnerChannelDeps {
         return {
             // Owner v4: a dormant users account (not a pool account), so the session comes from its users doc.
@@ -3002,6 +3007,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
                     return c;
                 };
                 return {
+                    discussion: discussionClient(client),
                     connect: () => client.connect(),
                     checkUsername: async (username) => Boolean(await client.invoke(new Api.channels.CheckUsername({ channel: new Api.InputChannelEmpty(), username }))),
                     createBroadcast: async (title) => {

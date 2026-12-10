@@ -1,6 +1,7 @@
 import type { CmsLeaseAcquire } from '../shared/cms-pool-lease';
 import { canonicalizeMobile } from '../shared/mobile-utils';
 import { CLIENT_CHANNELS_COLLECTION } from './client-channel.schema';
+import type { DiscussionClient } from './client-channel-discussion';
 
 /**
  * Per-client channels (owner 2026-12-07). Pure rules + the one Telegram flow on the owner account:
@@ -84,6 +85,7 @@ export function eligibleOwners<T extends OwnerCandidate>(dormant: T[], ctx: { ma
 // ---- Telegram flow on the owner account ----
 
 export interface OwnerChannelClient {
+    discussion: DiscussionClient;
     connect(): Promise<unknown>;
     checkUsername(username: string): Promise<boolean>;
     createBroadcast(title: string): Promise<{ id: string }>;
@@ -124,7 +126,7 @@ export interface OwnerChannelSpec {
     botUsername: string;
 }
 
-export type OwnerChannelStage = 'precheck' | 'lease' | 'connect' | 'check_username' | 'create' | 'clear_ttl' | 'set_username' | 'add_bot';
+export type OwnerChannelStage = 'precheck' | 'lease' | 'connect' | 'check_username' | 'create' | 'clear_ttl' | 'set_username' | 'add_bot' | 'discussion_read' | 'discussion_create' | 'discussion_prepare' | 'discussion_link' | 'discussion_verify';
 
 export type OwnerChannelResult =
     | { ok: true; channelId: string; username: string }
@@ -143,7 +145,7 @@ type Fail = { ok: false; stage: OwnerChannelStage; refused?: string; error?: str
  * `work` -> disconnect -> release the lease. One try, no retry. `work` sets `ctx.stage` as it goes; any error stops
  * and is returned with that stage and its exact text.
  */
-async function withOwnerSession<R extends { ok: boolean }>(
+export async function withOwnerSession<R extends { ok: boolean }>(
     input: string,
     deps: OwnerChannelDeps,
     work: (client: OwnerChannelClient, ctx: { stage: OwnerChannelStage; leaseLost(): boolean }) => Promise<R>,

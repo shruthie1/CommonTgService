@@ -63,6 +63,7 @@ describe('createChannelOnOwner (one try, stop on error)', () => {
         const calls: string[] = [];
         const release = jest.fn(async () => undefined);
         const client: OwnerChannelClient = {
+            discussion: { read: jest.fn(), create: jest.fn(), prepare: jest.fn(), link: jest.fn() },
             connect: jest.fn(async () => { calls.push('connect'); }),
             checkUsername: jest.fn(async (u: string) => { calls.push(`check:${u}`); return !taken.includes(u); }),
             createBroadcast: jest.fn(async (t: string) => { calls.push(`create:${t}`); return { id: '-1001234' }; }),

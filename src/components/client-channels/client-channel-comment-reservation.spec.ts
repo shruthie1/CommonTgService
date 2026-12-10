@@ -8,6 +8,7 @@ import { joinAndEngageWithClientChannel } from './client-channel-engagement';
 import { MongoTestContext, startMongo, stopMongo } from '../__tests__/api-test-helpers';
 
 describe('durable per-user comment reservation', () => {
+    const previousFlag = process.env.CLIENT_CHANNEL_COMMENTS_ENABLED;
     let mongo: MongoTestContext;
     let channels: Model<any>;
     let state: Model<any>;
@@ -22,8 +23,13 @@ describe('durable per-user comment reservation', () => {
         state = mongo.connection.model('CommentStateTest', ClientChannelCommentSchema);
         await Promise.all([channels.init(), state.init()]);
     });
-    afterAll(async () => { await stopMongo(mongo); });
+    afterAll(async () => {
+        if (previousFlag === undefined) delete process.env.CLIENT_CHANNEL_COMMENTS_ENABLED;
+        else process.env.CLIENT_CHANNEL_COMMENTS_ENABLED = previousFlag;
+        await stopMongo(mongo);
+    });
     beforeEach(async () => {
+        process.env.CLIENT_CHANNEL_COMMENTS_ENABLED = 'true';
         await Promise.all([channels.deleteMany({}), state.deleteMany({})]);
         await channels.collection.insertOne({ clientId: 'client', channelId: '-100123', username: 'client_channel',
             status: 'active', source: 'reused', createdAt: new Date() });
@@ -36,6 +42,33 @@ describe('durable per-user comment reservation', () => {
         });
     });
     afterEach(() => { jest.restoreAllMocks(); });
+
+    it.each([undefined, '', 'false', '0', 'invalid'])('comments are off for %s; channel engagement still runs and the next refresh works', async (flag) => {
+        if (flag === undefined) delete process.env.CLIENT_CHANNEL_COMMENTS_ENABLED;
+        else process.env.CLIENT_CHANNEL_COMMENTS_ENABLED = flag;
+        (joinAndEngageWithClientChannel as jest.Mock).mockImplementation(async (_client, _channel, policy, outcome) => {
+            outcome.reaction = '👍';
+            if (policy) await policy.attempt(42, 'Post', send);
+            return outcome;
+        });
+        expect((await run()).reaction).toBe('👍');
+        expect(send).not.toHaveBeenCalled();
+        expect(ai.generateTeamReply).not.toHaveBeenCalled();
+        expect(await state.countDocuments()).toBe(0);
+        process.env.CLIENT_CHANNEL_COMMENTS_ENABLED = 'true';
+        await run();
+        expect(send).toHaveBeenCalledTimes(1);
+    });
+
+    it('disabling comments during AI generation prevents the send', async () => {
+        ai.generateTeamReply.mockImplementationOnce(async () => {
+            process.env.CLIENT_CHANNEL_COMMENTS_ENABLED = 'false';
+            return 'Reply';
+        });
+        await run();
+        expect(send).not.toHaveBeenCalled();
+        expect((await state.findById('1001:123').lean()).lastPublishedPostId).toBe(0);
+    });
 
     it('one user shares an atomic claim across workers and restarted service instances', async () => {
         await Promise.all([run(), run()]);

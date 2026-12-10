@@ -30,11 +30,13 @@ This document is intentionally concise and operational. It is meant to replace s
   stored channel ID and username after a successful account refresh and channel discovery.
   It reuses the user's connection, verifies the resolved channel ID, joins if needed,
   and adds one allowed positive reaction to an unreacted post among the latest ten messages.
-  Where a linked discussion allows the account to write, the same refresh can add one
-  AI-generated reply labelled `Team:` to the latest post. Different users can comment and
+  When explicitly enabled and a linked discussion allows the account to write, the same
+  refresh can add one AI-generated comment to the latest post using the existing custom
+  prompt and formatting. The generator strips an optional `Team:` prefix and otherwise
+  returns the generated text without imposing formatting restrictions. Different users can comment and
   react on the same post; there is no channel-wide cap. Each user's comment attempts are
   deduplicated separately. Empty inventory, unavailable channels, and missing eligible posts
-  are skipped. Disabled reactions do not prevent a permitted team reply. Session/account failures retain the normal
+  are skipped. Disabled reactions do not prevent an enabled comment. Session/account failures retain the normal
   retirement path, and disconnect cleanup still runs. Pool and channel-owner accounts remain excluded from
   raw-user maintenance; buffer/promote reconnect loops do not run this step.
 
@@ -65,6 +67,27 @@ Successful sends record message ID, time, kind, and text. Failed requests/conten
 back off at least an hour; server rate-limit waits can extend the cooldown. Missing prerequisites
 and offline availability checks are reconsidered on the next poll. The publisher never schedules automated comments or reactions;
 both remain exclusively part of the existing raw-user refresh flow described above.
+
+Managed-account comments are disabled by default. `CLIENT_CHANNEL_COMMENTS_ENABLED`
+must be exactly `true` (case-insensitive, surrounding whitespace ignored) to enter
+the automated-comment path. Missing, empty, false, and invalid values disable it.
+The switch is checked again before generation and sending. It does not disable
+subscriber feedback, channel posts, joins, or reactions. The disabled path makes
+no comment-state claims, model requests, or comment sends.
+
+`POST /client-channels/:clientId/discussion` explicitly creates/reuses one private
+supergroup and links it to the client's active channel. Telegram uses the linked
+group for subscriber discussions and comment threads on subsequent channel posts;
+linking does not retroactively create threads for every old post. This operation
+refuses while managed comments are enabled. It uses the protected owner's existing
+session profile and CMS lease, checks channel identity/ownership, preserves existing
+links, permits subscriber messages, makes history visible, and clears inherited
+auto-delete. The group ID/access hash are saved internally before linking. They
+are not added to the public active-channel response. A durable creation-attempt
+claim prevents blind creation retries after an ambiguous Telegram response. If an
+attempt has no saved identity, reconcile it on that owner account before retrying.
+Configuration/link failures with a saved identity resume that same group. These
+actions run only through the explicit endpoint, never from refresh or a scheduler.
 
 ### Conversation-State Contract (`userData`)
 
