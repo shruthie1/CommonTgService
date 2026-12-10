@@ -8,14 +8,12 @@ describe('discussion persistence and operator actions', () => {
     let mongo: Awaited<ReturnType<typeof startMongo>>;
     let model: Model<ClientChannelDocument>;
     let service: ClientChannelsService;
-    const previousFlag = process.env.CLIENT_CHANNEL_COMMENTS_ENABLED;
     const buffer = { ensureOwnedDiscussion: jest.fn() };
     beforeAll(async () => {
         mongo = await startMongo('discussion-service');
         model = mongo.connection.model<ClientChannelDocument>('DiscussionChannel', ClientChannelSchema);
     });
     beforeEach(async () => {
-        delete process.env.CLIENT_CHANNEL_COMMENTS_ENABLED;
         await model.deleteMany({});
         // Raw old-format documents have none of the new fields.
         await model.collection.insertOne({ clientId: 'test', channelId: '-100123', username: 'test_channel', ownerMobile: '1000', status: 'active' } as any);
@@ -29,8 +27,6 @@ describe('discussion persistence and operator actions', () => {
         service = new ClientChannelsService(model, { findAll: async () => [{ clientId: 'test', name: 'Persona' }] } as any, buffer as any, undefined as any, undefined as any, undefined as any, undefined as any);
     });
     afterAll(async () => {
-        if (previousFlag === undefined) delete process.env.CLIENT_CHANNEL_COMMENTS_ENABLED;
-        else process.env.CLIENT_CHANNEL_COMMENTS_ENABLED = previousFlag;
         await stopMongo(mongo);
     });
     it('claims once on old documents, saves identity before linking, and reuses it on the next run', async () => {
@@ -42,13 +38,6 @@ describe('discussion persistence and operator actions', () => {
             expect(spec.title).toBe('Persona Discussion');
             return { ok: true, groupId: '555' };
         });
-        expect(await service.ensureDiscussion('test')).toMatchObject({ ok: true });
-    });
-    it('refuses when comments are enabled, then accepts after disabling', async () => {
-        process.env.CLIENT_CHANNEL_COMMENTS_ENABLED = 'true';
-        await expect(service.ensureDiscussion('test')).rejects.toThrow('Disable');
-        expect(buffer.ensureOwnedDiscussion).not.toHaveBeenCalled();
-        process.env.CLIENT_CHANNEL_COMMENTS_ENABLED = 'false';
         expect(await service.ensureDiscussion('test')).toMatchObject({ ok: true });
     });
     it('releases the operation lock after an error so the next call runs', async () => {

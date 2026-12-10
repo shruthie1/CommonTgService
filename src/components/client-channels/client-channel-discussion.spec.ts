@@ -4,14 +4,12 @@ import { discussionClient, ensureDiscussionOnOwner, DiscussionSpec } from './cli
 import { OwnerChannelClient, OwnerChannelDeps } from './client-channel-create';
 
 describe('owner discussion setup', () => {
-    const previousFlag = process.env.CLIENT_CHANNEL_COMMENTS_ENABLED;
     const group = { id: '555', accessHash: '666' };
     let client: OwnerChannelClient;
     let deps: OwnerChannelDeps;
     let spec: DiscussionSpec;
     let ended: jest.Mock;
     beforeEach(() => {
-        delete process.env.CLIENT_CHANNEL_COMMENTS_ENABLED;
         ended = jest.fn().mockResolvedValue(undefined);
         client = {
             discussion: {
@@ -31,10 +29,6 @@ describe('owner discussion setup', () => {
             username: 'channel', channelId: '123', title: 'Channel Discussion', group: null,
             active: jest.fn().mockResolvedValue(true), claim: jest.fn().mockResolvedValue(true), save: jest.fn().mockResolvedValue(undefined),
         };
-    });
-    afterAll(() => {
-        if (previousFlag === undefined) delete process.env.CLIENT_CHANNEL_COMMENTS_ENABLED;
-        else process.env.CLIENT_CHANNEL_COMMENTS_ENABLED = previousFlag;
     });
     const run = () => ensureDiscussionOnOwner('1000', spec, deps);
     it('saves a single group before linking, verifies, then releases the session', async () => {
@@ -66,8 +60,10 @@ describe('owner discussion setup', () => {
         expect(client.discussion.link).not.toHaveBeenCalled();
         expect(ended).toHaveBeenCalledWith({ lost: false }, true, '1000');
     });
-    it('stops before linking if comments become enabled during preparation', async () => {
-        (client.discussion.prepare as jest.Mock).mockImplementation(async () => { process.env.CLIENT_CHANNEL_COMMENTS_ENABLED = 'true'; });
+    it('stops before linking if the channel is retired during preparation', async () => {
+        (client.discussion.prepare as jest.Mock).mockImplementation(async () => {
+            (spec.active as jest.Mock).mockResolvedValue(false);
+        });
         expect(await run()).toMatchObject({ ok: false, stage: 'discussion_link' });
         expect(client.discussion.link).not.toHaveBeenCalled();
         expect(ended).toHaveBeenCalledTimes(1);

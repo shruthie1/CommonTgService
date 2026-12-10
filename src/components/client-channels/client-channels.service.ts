@@ -13,7 +13,6 @@ import { Logger } from '../../utils/logger';
 import { CLIENT_CHANNEL_MODEL, ClientChannelDocument } from './client-channel.schema';
 import type { TelegramClient } from 'telegram';
 import { joinAndEngageWithClientChannel } from './client-channel-engagement';
-import { clientChannelCommentsEnabled } from './client-channel-comments.config';
 import { newEngageOutcome, type EngageOutcome } from './client-channel-engage-outcome';
 import { CLIENT_CHANNEL_COMMENT_MODEL, ClientChannelCommentDocument } from './client-channel-comment-state.schema';
 import { ClientChannelPostsService } from './client-channel-posts.service';
@@ -58,9 +57,9 @@ export class ClientChannelsService {
         if (!channel) { outcome.reason = 'no_channel'; return outcome; }
         const stateId = `${userTgId}:${normalizeTelegramChannelId(channel.channelId)}`;
         const active = () => this.model.exists({ _id: channel._id, channelId: channel.channelId, status: 'active' });
-        return joinAndEngageWithClientChannel(client, channel, clientChannelCommentsEnabled() ? {
+        return joinAndEngageWithClientChannel(client, channel, {
             attempt: async (postId, postText, send) => {
-                if (!clientChannelCommentsEnabled() || !/^\d+$/.test(userTgId) || !await active()) return;
+                if (!/^\d+$/.test(userTgId) || !await active()) return;
                 // One claim per user/channel pair, not per client record. Other users
                 // can comment on the same post, while this user's retries cannot duplicate it.
                 try {
@@ -78,14 +77,14 @@ export class ClientChannelsService {
                 }
                 // Reserve before AI too, so competing refreshes cannot multiply model calls.
                 const body = await this.postText.generateTeamReply(postText);
-                if (!body || !clientChannelCommentsEnabled() || !await active()) return;
+                if (!body || !await active()) return;
                 await send(body);
                 await this.commentState.updateOne({
                     _id: stateId,
                     $or: [{ lastPublishedPostId: { $lt: postId } }, { lastPublishedPostId: null }],
                 }, { $set: { lastPublishedPostId: postId, lastPublishedAt: new Date() } });
             },
-        } : undefined, outcome);
+        }, outcome);
     }
 
     async run(clientId: string): Promise<ClientChannelRunResult> {
@@ -206,7 +205,6 @@ export class ClientChannelsService {
 
     /** Explicit operator action; never runs on a refresh/reconnect or scheduled post. */
     async ensureDiscussion(clientId: string) {
-        if (clientChannelCommentsEnabled()) throw new ConflictException('Disable CLIENT_CHANNEL_COMMENTS_ENABLED before linking discussions');
         if (this.running) throw new ConflictException('a client-channel operation is in progress');
         this.running = true;
         try {

@@ -68,18 +68,15 @@ back off at least an hour; server rate-limit waits can extend the cooldown. Miss
 and offline availability checks are reconsidered on the next poll. The publisher never schedules automated comments or reactions;
 both remain exclusively part of the existing raw-user refresh flow described above.
 
-Managed-account comments are disabled by default. `CLIENT_CHANNEL_COMMENTS_ENABLED`
-must be exactly `true` (case-insensitive, surrounding whitespace ignored) to enter
-the automated-comment path. Missing, empty, false, and invalid values disable it.
-The switch is checked again before generation and sending. It does not disable
-subscriber feedback, channel posts, joins, or reactions. The disabled path makes
-no comment-state claims, model requests, or comment sends.
+Managed-account comments always use the existing automated-comment path during
+raw-user refresh, including its per-user/channel reservation and active-channel checks.
+Subscriber feedback, channel posts, joins, and reactions remain available.
 
 `POST /client-channels/:clientId/discussion` explicitly creates/reuses one private
 supergroup and links it to the client's active channel. Telegram uses the linked
 group for subscriber discussions and comment threads on subsequent channel posts;
 linking does not retroactively create threads for every old post. This operation
-refuses while managed comments are enabled. It uses the protected owner's existing
+uses the protected owner's existing
 session profile and CMS lease, checks channel identity/ownership, preserves existing
 links, permits subscriber messages, makes history visible, and clears inherited
 auto-delete. The group ID/access hash are saved internally before linking. They

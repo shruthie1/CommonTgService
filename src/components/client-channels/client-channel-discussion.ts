@@ -1,7 +1,6 @@
 import { Api, TelegramClient } from 'telegram';
 import bigInt from 'big-integer';
 import { withOwnerSession, type OwnerChannelDeps, type OwnerChannelStage } from './client-channel-create';
-import { clientChannelCommentsEnabled } from './client-channel-comments.config';
 
 export interface DiscussionGroup { id: string; accessHash: string }
 export interface DiscussionClient {
@@ -29,7 +28,6 @@ export async function ensureDiscussionOnOwner(mobile: string, spec: DiscussionSp
     return withOwnerSession<DiscussionResult>(mobile, deps, async (client, ctx) => {
         const check = async () => {
             if (ctx.leaseLost()) throw new Error('cms lease lost');
-            if (clientChannelCommentsEnabled()) throw new Error('disable automated comments before linking discussions');
             if (!await spec.active()) throw new Error('client channel is no longer active');
         };
         ctx.stage = 'discussion_read';
