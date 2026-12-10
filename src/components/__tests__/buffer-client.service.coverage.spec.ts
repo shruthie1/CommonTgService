@@ -1266,14 +1266,21 @@ describe('BufferClientService coverage', () => {
             expect(calledMobiles(spy)).toEqual(['15559620003']);
         });
 
-        it('the live (inUse) account is never selected', async () => {
+        it('excludes the live account from reconnects, then considers its missing backup separately', async () => {
             await mk('15559640001');
             await mk('15559640002');
             await setFields('15559640001', { warmupPhase: WarmupPhase.SESSION_ROTATED, inUse: true });
+            // updateInfo also retries missing main backups after reconnect selection. Keep that
+            // real branch and its CMS lease, but never fetch tg-config/connect from this DB test.
+            const verifyBackup = jest.spyOn(service as any, 'createVerifiedSessionClient').mockResolvedValue(null);
+            const repairBackup = jest.spyOn(service, 'repairBackupForMobile');
             const spy = spyHealth();
             pinQuota(20);
             await service.updateInfo();
             expect(calledMobiles(spy)).toEqual(['15559640002']);
+            expect(repairBackup).toHaveBeenCalledWith('15559640001', { allowInUse: true });
+            expect(verifyBackup).toHaveBeenCalledTimes(1);
+            expect(verifyBackup).toHaveBeenCalledWith('15559640001', expect.any(String), { lease: expect.anything() });
         });
 
         it('skips an entry whose check was attempted within 24 h (a failing key does not hold the head)', async () => {
