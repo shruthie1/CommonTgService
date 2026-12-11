@@ -60,6 +60,18 @@ existing persona prompt and body-only formatting. The publisher escapes text and
 model Markdown emphasis to Telegram HTML.
 Previous text is supplied to the generator to reduce repetition.
 
+Scheduled post generation logs one `client-channel-post-ai-attempt` event per model
+request with client, post kind, provider/model, attempt number, HTTP status, result,
+timeout, duration, and remaining generation budget. Failed attempts distinguish HTTP
+errors, timeouts, network errors, response decoding errors, and empty/unusable output.
+An exhausted chain emits `client-channel-post-ai-failed` with the attempt count,
+elapsed time, budget exhaustion, and accumulated retry delay. These are metadata-only
+diagnostics: request/response bodies, prompts, generated text, credentials, and raw
+exceptions are omitted. Diagnostics are limited to scheduled channel publishing;
+other shared-transport callers do not opt in. Logging failures do not interrupt
+provider fallback or publishing. Model order, timeouts, prompts, formatting, sending
+and reservation/backoff behavior are unchanged.
+
 An atomic Mongo claim reserves the next slot before one Bot API send. A timeout can mean
 Telegram accepted the post: sends are never retried or failed over within that slot, including
 after a process crash. This favors avoiding duplicates; a failed/ambiguous send may skip a slot.

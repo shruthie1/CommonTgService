@@ -76,8 +76,8 @@ describe('durable client channel publishing', () => {
         bots.getBots.mockResolvedValue([{ username: 'channel_bot', token: '123:fake', lifecycle: 'active_verified', status: 'active' }]);
         requests = jest.fn().mockImplementation(async (url: string, options: any) => {
             if (url.endsWith('/telegram-health')) return { ok: true, json: async () => ({ connected: online, status: online ? 'healthy' : 'unhealthy' }) };
-            if (url.includes('generativelanguage.googleapis.com')) return { ok: true, json: async () => ({ candidates: [{ content: { parts: [{ text: JSON.stringify({ message: generation }) }] } }] }) };
-            if (url.includes('api.groq.com')) return { ok: true, json: async () => ({ choices: [{ message: { content: generation } }] }) };
+            if (url.includes('generativelanguage.googleapis.com')) return { ok: true, status: 200, json: async () => ({ candidates: [{ content: { parts: [{ text: JSON.stringify({ message: generation }) }] } }] }) };
+            if (url.includes('api.groq.com')) return { ok: true, status: 200, json: async () => ({ choices: [{ message: { content: generation } }] }) };
             if (url.endsWith('/getChatMember')) return { ok: true, json: async () => ({ ok: true, result: { status: 'administrator', can_post_messages: true } }) };
             if (url.endsWith('/sendMessage')) {
                 if (sendFails) throw new Error('ambiguous network timeout');
@@ -97,6 +97,103 @@ describe('durable client channel publishing', () => {
     const sends = () => requests.mock.calls.filter(([url]) => url.endsWith('/sendMessage'));
     const seed = (extra = {}) => model.create({ clientId: 'persona1', channelId: '-100123', username: 'channel_persona',
         status: 'active', source: 'new', createdAt: new Date(), admins: ['channel_bot'], nextPostAt: new Date(Date.now() - 1000), ...extra });
+    const observePostDiagnostics = (publisher: ClientChannelPostsService) => {
+        const entries: Array<Record<string, any>> = [];
+        for (const method of ['log', 'warn'] as const) jest.spyOn((publisher as any).logger, method).mockImplementation((message: unknown) => {
+            if (typeof message === 'string' && message.startsWith('{"event":"client-channel-post-ai-')) entries.push(JSON.parse(message));
+        });
+        return entries;
+    };
+
+    it.each(['http_error', 'timeout', 'network_error', 'decode_error', 'invalid_output'])(
+        'logs scheduled-post %s metadata and still publishes through the next model', async (failure) => {
+            await seed();
+            const publisher = service();
+            const entries = observePostDiagnostics(publisher);
+            const implementation = requests.getMockImplementation();
+            const errorBody = jest.fn(async () => ({ error: { message: 'SENSITIVE_PROVIDER_BODY' } }));
+            requests.mockImplementation(async (url, options) => {
+                if (!url.includes('gemma-4-26b-a4b-it')) return implementation(url, options);
+                if (failure === 'http_error') return { ok: false, status: 429, headers: { get: () => '120' }, json: errorBody };
+                if (failure === 'timeout') throw Object.assign(new Error('test-key SENSITIVE_PROVIDER_BODY'), { name: 'TimeoutError' });
+                if (failure === 'network_error') throw new Error('test-key SENSITIVE_PROVIDER_BODY');
+                if (failure === 'decode_error') return { ok: true, status: 200, json: async () => { throw new SyntaxError('SENSITIVE_PROVIDER_BODY'); } };
+                return { ok: true, status: 200, json: async () => ({ candidates: [] }) };
+            });
+            await publisher.runDuePosts();
+            expect(entries[0]).toMatchObject({ event: 'client-channel-post-ai-attempt', clientId: 'persona1', kind: 'availability',
+                provider: 'gemini', model: 'gemma-4-26b-a4b-it', attempt: 1, result: failure,
+                status: failure === 'http_error' ? 429 : ['decode_error', 'invalid_output'].includes(failure) ? 200 : null,
+                timeoutMs: 10_000, durationMs: expect.any(Number), budgetRemainingMs: expect.any(Number) });
+            expect(entries[1]).toMatchObject({ model: 'gemma-4-31b-it', attempt: 2, status: 200, result: 'success' });
+            expect(entries).toHaveLength(2);
+            expect(errorBody).not.toHaveBeenCalled();
+            expect(JSON.stringify(entries)).not.toMatch(/test-key|groq-key|SENSITIVE_PROVIDER_BODY/);
+            expect(JSON.stringify(entries)).not.toContain(generation);
+            expect(sends()).toHaveLength(1);
+            expect((await model.findOne({ clientId: 'persona1' })).lastPublishedMessageId).toBe(1234);
+        });
+
+    it('logs exhausted generation time without starting another request, then preserves the posting backoff', async () => {
+        await seed();
+        const publisher = service();
+        const entries = observePostDiagnostics(publisher);
+        const implementation = requests.getMockImplementation();
+        const now = Date.now();
+        const clock = jest.spyOn(Date, 'now').mockReturnValue(now);
+        requests.mockImplementation(async (url, options) => {
+            if (!url.includes('generativelanguage')) return implementation(url, options);
+            clock.mockReturnValue(now + 60_001);
+            throw Object.assign(new Error('timeout'), { name: 'TimeoutError' });
+        });
+        await publisher.runDuePosts();
+        expect(entries[0]).toMatchObject({ result: 'timeout', budgetRemainingMs: 0 });
+        expect(entries[1]).toMatchObject({ event: 'client-channel-post-ai-failed', attempts: 1, result: 'request_failed', budgetExhausted: true });
+        expect(requests.mock.calls.filter(([url]) => url.includes('generativelanguage'))).toHaveLength(1);
+        expect(sends()).toHaveLength(0);
+        expect((await model.findOne({ clientId: 'persona1' })).nextPostAt.getTime()).toBeGreaterThan(Date.now());
+        await publisher.runDuePosts();
+        expect(entries).toHaveLength(2);
+    });
+
+    it('logs the failed model chain once and does not make another attempt during cooldown', async () => {
+        await seed();
+        const publisher = service();
+        const entries = observePostDiagnostics(publisher);
+        const implementation = requests.getMockImplementation();
+        requests.mockImplementation(async (url, options) => url.includes('generativelanguage') || url.includes('api.groq.com')
+            ? { ok: false, status: 503, headers: { get: () => '120' } } : implementation(url, options));
+        await publisher.runDuePosts();
+        expect(entries.filter((e) => e.event === 'client-channel-post-ai-attempt')).toHaveLength(6);
+        expect(entries[6]).toMatchObject({ event: 'client-channel-post-ai-failed', attempts: 6, retryAfterMs: 120_000, budgetExhausted: false });
+        expect(sends()).toHaveLength(0);
+        await publisher.runDuePosts();
+        expect(entries).toHaveLength(7);
+    });
+
+    it('does not emit scheduled-post diagnostics for transport callers without publishing context', async () => {
+        const publisher = service();
+        const entries = observePostDiagnostics(publisher);
+        expect(await (publisher as any).generateText({ gemini: ['test-key'], groq: [] }, 'Neutral test prompt', 10_000)).toBe(generation);
+        expect(entries).toHaveLength(0);
+        expect(sends()).toHaveLength(0);
+    });
+
+    it('a logging failure does not interrupt model fallback or successful publishing', async () => {
+        await seed();
+        const publisher = service();
+        jest.spyOn((publisher as any).logger, 'warn').mockImplementation(() => { throw new Error('logging unavailable'); });
+        jest.spyOn((publisher as any).logger, 'log').mockImplementation((message: unknown) => {
+            if (typeof message === 'string' && message.startsWith('{')) throw new Error('logging unavailable');
+        });
+        const implementation = requests.getMockImplementation();
+        requests.mockImplementation(async (url, options) => url.includes('gemma-4-26b-a4b-it')
+            ? { ok: false, status: 503, headers: { get: () => null } } : implementation(url, options));
+        await publisher.runDuePosts();
+        expect(requests.mock.calls.filter(([url]) => url.includes('generativelanguage'))).toHaveLength(2);
+        expect(sends()).toHaveLength(1);
+        expect((await model.findOne({ clientId: 'persona1' })).lastPublishedMessageId).toBe(1234);
+    });
 
     it('initializes an old document without posting immediately, and proceeds to the next due channel', async () => {
         await seed({ clientId: 'legacy', nextPostAt: null });
