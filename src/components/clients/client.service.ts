@@ -9,6 +9,7 @@ import {
   OnModuleDestroy,
   OnModuleInit,
 } from '@nestjs/common';
+import { bufferPickLogLine, orderBySeasoning } from './buffer-seasoning';
 import { BUFFER_PROFILE } from '../shared/onboarding/pool-profile';
 import { InjectModel } from '@nestjs/mongoose';
 import { ClientSession, Model } from 'mongoose';
@@ -1141,7 +1142,7 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
       `[${clientId}] Setup candidate scan completed`,
       { existingMobile: maskMobile(existingClientMobile), candidateCount: candidateBufferClients.length, query: dueCandidateQuery },
     );
-    let newBufferClient = await this.findSafeSetupBufferCandidate(candidateBufferClients, existingClient.session, probeBudget, tier1Accept);
+    let newBufferClient = await this.pickMainCandidate('own', candidateBufferClients, existingClient.session, probeBudget, tier1Accept);
     let usedFutureAvailableFallback = false;
     this.logger.log(swapCandidateLogLine('tier', clientId, {
       tier: 'own', result: newBufferClient ? 'found' : 'none', scanned: dueScanned.length, limit: SETUP_SCAN_LIMIT,
@@ -1166,7 +1167,7 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
       const futureCandidateBufferClients = r3Mode === 'off' ? futureScanned : await this.recheckSpamEligible(r3Mode, futureScanned);
       fallbackBudget = newProbeBudget();
       // Rescue tier: an open parked episode does not exclude (P4 verification fix 2).
-      newBufferClient = await this.findSafeSetupBufferCandidate(futureCandidateBufferClients, existingClient.session, fallbackBudget, tier1Accept, 'allow');
+      newBufferClient = await this.pickMainCandidate('own_future', futureCandidateBufferClients, existingClient.session, fallbackBudget, tier1Accept, 'allow');
       usedFutureAvailableFallback = !!newBufferClient;
       this.logger.log(swapCandidateLogLine('tier', clientId, {
         tier: 'own_future', result: newBufferClient ? 'found' : 'none', scanned: futureScanned.length, limit: SETUP_SCAN_LIMIT,
@@ -2165,6 +2166,31 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
     }
   }
 
+  /**
+   * Picks a buffer to become `clientId`'s MAIN: seasoned rows first (buffer-seasoning.ts), each group in the scan order,
+   * and logs one buffer-pick line when a row is picked.
+   */
+  private async pickMainCandidate<T extends { mobile: string; session?: string; sessionRotatedAt?: Date | string | null }>(
+    tier: string,
+    rows: T[],
+    existingClientSession: string,
+    probeBudget: SetupProbeBudget,
+    accept: SwapProbeAcceptance = {},
+    parkedPolicy: ParkedEpisodePolicy = 'exclude',
+  ): Promise<SafeSetupBufferCandidate | null> {
+    const nowMs = Date.now();
+    const { ordered, seasonedCount } = orderBySeasoning(rows ?? [], nowMs);
+    const before = probeBudget.remaining;
+    const picked = await this.findSafeSetupBufferCandidate(ordered, existingClientSession, probeBudget, accept, parkedPolicy, seasonedCount);
+    if (picked) {
+      this.logger.log(bufferPickLogLine({
+        clientId: probeBudget.clientId, tier, mobile: picked.mobile, picked: ordered.find((row) => row.mobile === picked.mobile), nowMs,
+        candidates: ordered.length, seasonedCandidates: seasonedCount, probes: Math.max(0, before - probeBudget.remaining),
+      }));
+    }
+    return picked;
+  }
+
   private async findSafeSetupBufferCandidate(
     candidates: Array<{
       mobile: string;
@@ -2178,6 +2204,39 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
     probeBudget: SetupProbeBudget = { clientId: '-', remaining: MAX_SETUP_PROBES, spentMs: 0, skipped: [] },
     accept: SwapProbeAcceptance = {},
     parkedPolicy: ParkedEpisodePolicy = 'exclude',
+    freshStart = candidates?.length ?? 0,
+  ): Promise<SafeSetupBufferCandidate | null> {
+    // Seasoning (buffer-seasoning.ts): rows from freshStart on are fresh. While seasoned rows are tried, the last probe
+    // of the budget is held back, so a fresh row still gets one probe in this request when every seasoned probe fails.
+    // The total stays at the request's MAX_SETUP_PROBES (no extra Telegram load).
+    let held = freshStart > 0 && freshStart < (candidates?.length ?? 0) && probeBudget.remaining > 1 ? 1 : 0;
+    probeBudget.remaining -= held;
+    try {
+      return await this.findSafeSetupBufferCandidateInOrder(candidates, existingClientSession, probeBudget, accept, parkedPolicy, (index) => {
+        if (held && index >= freshStart) {
+          probeBudget.remaining += held;
+          held = 0;
+        }
+      });
+    } finally {
+      probeBudget.remaining += held;
+    }
+  }
+
+  private async findSafeSetupBufferCandidateInOrder(
+    candidates: Array<{
+      mobile: string;
+      session?: string;
+      availableDate?: string;
+      spamStatus?: string;
+      spamCheckedAt?: Date | string | null;
+      limitedUntil?: Date | string | null;
+    }>,
+    existingClientSession: string,
+    probeBudget: SetupProbeBudget,
+    accept: SwapProbeAcceptance,
+    parkedPolicy: ParkedEpisodePolicy,
+    beforeRow: (index: number) => void,
   ): Promise<SafeSetupBufferCandidate | null> {
     let parkedOpen = new Set<string>();
     let backupChecks = 0;
@@ -2188,7 +2247,8 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
       }
       if (candidates.some((c) => parkedCanonicalMobile(c?.mobile) !== null)) parkedOpen = await this.parkedOpenOnce(probeBudget);
     }
-    for (const candidate of candidates) {
+    for (const [index, candidate] of (candidates ?? []).entries()) {
+      beforeRow(index);
       if (!candidate?.mobile || !candidate?.session) continue;
       if (parkedOpen.size > 0 && parkedOpen.has(parkedCanonicalMobile(candidate.mobile) ?? '')) {
         // P4 re-review L1: a parked pass may be answering on this buffer (an old main resting after its swap).
@@ -2578,8 +2638,18 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
         candidateCount: candidates.length,
         healthyCount: healthy.length,
       });
+      // Tiers 3 / 4 keep their limit order (a limited / harsh pick is chosen by its limit, not by seasoning); the pick
+      // is still logged for the seasoning measurement.
+      const before = budget.remaining;
       const candidate = await this.findSafeSetupBufferCandidate(healthy, existingClient.session, budget, probeAcceptanceForTier(tier), 'allow');
-      if (candidate) return { tier, candidate };
+      if (candidate) {
+        const nowMs = Date.now();
+        this.logger.log(bufferPickLogLine({
+          clientId: existingClient.clientId, tier: `degraded${tier}`, mobile: candidate.mobile, picked: healthy.find((row) => row.mobile === candidate.mobile), nowMs,
+          candidates: healthy.length, seasonedCandidates: orderBySeasoning(healthy, nowMs).seasonedCount, probes: Math.max(0, before - budget.remaining),
+        }));
+        return { tier, candidate };
+      }
     }
     return null;
   }
@@ -2618,7 +2688,7 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
     const accept: SwapProbeAcceptance = { ...probeAcceptanceForTier(2), ...(cleanOnly ? { requireClean: true } : {}) };
     for (const { siblingId, spares } of ranked) {
       const tryable = spares.slice(0, spares.length - SIBLING_MIN_SPARES_AFTER);
-      const candidate = await this.findSafeSetupBufferCandidate(tryable, existingClient.session, budget, accept, 'allow');
+      const candidate = await this.pickMainCandidate('sibling', tryable, existingClient.session, budget, accept, 'allow');
       if (candidate) {
         this.logger.log(swapCandidateLogLine('tier', existingClient.clientId, { tier: 'sibling', result: 'found', from: siblingId, lenders: ranked.length }));
         return { candidate, fromClientId: siblingId };
