@@ -376,9 +376,9 @@ describe('TgSignupService practical flows', () => {
 
         expect(result).toMatchObject({
             status: 200,
-            message: 'Registration successful',
+            message: 'Please confirm login in Telegram',
             session: 'signup-session-1',
-            confirmationRequired: false,
+            confirmationRequired: true,
             firstName: 'User12',
             username: 'user12',
         });
@@ -527,7 +527,8 @@ describe('TgSignupService practical flows', () => {
         const result = await service.verifyCode('+919999000007', '12345');
 
         expect(result.status).toBe(200);
-        expect(result.message).toBe('Registration successful');
+        expect(result.message).toBe('Please confirm login in Telegram');
+        expect(result.confirmationRequired).toBe(true);
         expect(usersService.create).toHaveBeenCalledWith(
             expect.objectContaining({
                 mobile: '919999000007',
@@ -679,9 +680,9 @@ describe('TgSignupService practical flows', () => {
 
         expect(result).toMatchObject({
             status: 200,
-            message: 'Registration successful',
+            message: 'Please confirm login in Telegram',
             session: 'signup-session-1',
-            confirmationRequired: false,
+            confirmationRequired: true,
             firstName: 'User27',
             username: 'user27',
         });

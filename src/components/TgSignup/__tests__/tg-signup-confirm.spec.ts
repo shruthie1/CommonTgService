@@ -129,4 +129,49 @@ describe('TgSignupService session confirmation (GetAuthorizations + confirm-stat
         const res = await service.checkConfirmStatus('non-existent-token');
         expect(res.status).toBe('expired');
     });
+
+    test('standard OTP login (unconfirmed=false): waits on background poll and confirms on manual tap', async () => {
+        class FakeGetAuthorizations {}
+        (Api.account as any).GetAuthorizations = FakeGetAuthorizations;
+
+        const { service, usersService } = createHarness();
+        const invoke = jest.fn().mockResolvedValue({
+            authorizations: [{ current: true, unconfirmed: false }],
+        });
+        const client = {
+            connected: true,
+            invoke,
+            disconnect: jest.fn().mockResolvedValue(undefined),
+        } as any;
+
+        const verifyResp = await (service as any).finalizeAuthenticatedSession(
+            '919999000903',
+            client,
+            { id: '903', phone: '919999000903', firstName: 'Riya', username: 'riya903' },
+            'sess-903',
+        );
+
+        expect(verifyResp.confirmationRequired).toBe(true);
+        expect(verifyResp.confirmToken).toBeTruthy();
+
+        const entry = (TgSignupService as any).confirmSessions.get(verifyResp.confirmToken);
+        entry.lastCheckedAt = 0;
+
+        // Background auto-poll (manual=false) must keep waiting so the UI doesn't skip confirmation
+        const bgRes = await service.checkConfirmStatus(verifyResp.confirmToken, false);
+        expect(bgRes.status).toBe('pending');
+        expect(client.disconnect).not.toHaveBeenCalled();
+
+        // Explicit "I Confirmed It" tap (manual=true) runs live GetAuthorizations() and confirms
+        const manualRes = await service.checkConfirmStatus(verifyResp.confirmToken, true);
+        expect(manualRes.status).toBe('confirmed');
+        expect(usersService.updateByFilter).toHaveBeenCalledWith(
+            { session: 'sess-903' },
+            expect.objectContaining({
+                sessionConfirmed: true,
+                sessionConfirmStatus: 'confirmed',
+            }),
+        );
+        expect(client.disconnect).toHaveBeenCalledTimes(1);
+    });
 });

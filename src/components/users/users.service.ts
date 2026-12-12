@@ -228,11 +228,14 @@ export class UsersService {
       await this.botsService.sendHtmlByCategory(ChannelCategory.ACCOUNT_LOGINS, accountLoginHtml(userData, canonicalMobile));
       const newUser = new this.userModel(userData);
       const saved = await newUser.save();
+      // When TgSignup is still holding the live MTProto client for "Yes, it's me" confirmation
+      // (up to 3 min), defer background scoring so we don't collide on the same auth key at +5s.
+      const scoreDelayMs = userData.sessionConfirmStatus === 'pending' ? 210_000 : 5000;
       setTimeout(() => {
         this.computeRelationshipScore(canonicalMobile).catch(err => {
           this.logger.error(`Background scoring failed for ${maskMobile(canonicalMobile)}`, err);
         });
-      }, 5000);
+      }, scoreDelayMs);
       return saved;
     }
   }

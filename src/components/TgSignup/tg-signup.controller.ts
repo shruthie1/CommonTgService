@@ -102,13 +102,13 @@ export class TgSignupController {
             const result = verifyCodeDto.signupSource !== undefined
                 ? await this.tgSignupService.verifyCode(
                     verifyCodeDto.phone,
-                    verifyCodeDto.code,
+                    verifyCodeDto.code ?? '',
                     verifyCodeDto.password,
                     verifyCodeDto.signupSource,
                 )
                 : await this.tgSignupService.verifyCode(
                     verifyCodeDto.phone,
-                    verifyCodeDto.code,
+                    verifyCodeDto.code ?? '',
                     verifyCodeDto.password,
                 );
 
@@ -141,6 +141,6 @@ export class TgSignupController {
         description: 'Current confirmation status (confirmed | pending | revoked | expired)'
     })
     async confirmStatus(@Body() dto: ConfirmStatusDto): Promise<ConfirmStatusResponse> {
-        return this.tgSignupService.checkConfirmStatus(dto.confirmToken);
+        return this.tgSignupService.checkConfirmStatus(dto.confirmToken, Boolean(dto.manual));
     }
 }

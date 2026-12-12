@@ -22,6 +22,8 @@ type PendingConfirmSession = {
     createdAt: number;
     lastCheckedAt: number;
     lastStatus: 'pending';
+    /** True when GetAuthorizations() returned current.unconfirmed === true immediately after login. */
+    initialUnconfirmed: boolean;
 };
 
 type SignupStage = 'code_sent' | 'awaiting_password';
@@ -988,9 +990,9 @@ export class TgSignupService implements OnModuleDestroy {
             ) {
                 return 'revoked';
             }
-            // Non-fatal probe error: don't block login if Telegram briefly hiccups on GetAuthorizations.
+            // Transient probe error (e.g. brief socket hiccup): stay pending instead of falsely confirming.
             this.logger.warn(`GetAuthorizations probe failed: ${errorText(error)}`);
-            return 'confirmed';
+            return 'pending';
         }
     }
 
@@ -1000,8 +1002,15 @@ export class TgSignupService implements OnModuleDestroy {
         TgSignupService.confirmSessions.delete(confirmToken);
         clearTimeout(entry.timeoutId);
         try {
-            if (entry.client?.connected) {
-                await entry.client.disconnect();
+            const clientAny = entry.client as unknown as {
+                connected?: boolean;
+                destroy?: () => Promise<void>;
+                disconnect?: () => Promise<void>;
+            };
+            if (typeof clientAny?.destroy === 'function') {
+                await clientAny.destroy();
+            } else if (clientAny?.connected && typeof clientAny?.disconnect === 'function') {
+                await clientAny.disconnect();
             }
         } catch (error: unknown) {
             this.logger.warn(`Error disconnecting confirm client for ${maskPhone(entry.phone)}: ${errorText(error)}`);
@@ -1022,22 +1031,18 @@ export class TgSignupService implements OnModuleDestroy {
         signupSource?: string,
     ): Promise<TgSignupResponse> {
         const probe = await this.probeAuthorizationStatus(client);
-        const confirmationRequired = probe === 'pending';
+        // Telegram shows the "New login — Yes, it's me / No, it's not me" security banner on
+        // existing sessions even when GetAuthorizations().current.unconfirmed is false on OTP/2FA
+        // logins. Always require the confirmation screen so the user explicitly confirms in Telegram
+        // and our live GetAuthorizations() check verifies the session was not revoked.
+        const initialUnconfirmed = probe === 'pending';
 
         const response = await this.processLoginResult(user, sessionString, password, {
-            sessionConfirmed: !confirmationRequired,
-            sessionConfirmStatus: confirmationRequired ? 'pending' : 'not_required',
-            sessionConfirmedAt: confirmationRequired ? null : new Date(),
+            sessionConfirmed: false,
+            sessionConfirmStatus: 'pending',
+            sessionConfirmedAt: null,
             signupSource: signupSource?.trim() || null,
         });
-
-        if (!confirmationRequired) {
-            await this.disconnectClient(phone);
-            return {
-                ...response,
-                confirmationRequired: false,
-            };
-        }
 
         // Detach from activeClients without disconnecting so the confirm poller owns this client.
         const active = TgSignupService.activeClients.get(phone);
@@ -1060,6 +1065,7 @@ export class TgSignupService implements OnModuleDestroy {
             createdAt: Date.now(),
             lastCheckedAt: Date.now(),
             lastStatus: 'pending',
+            initialUnconfirmed,
         });
 
         return {
@@ -1070,7 +1076,7 @@ export class TgSignupService implements OnModuleDestroy {
         };
     }
 
-    async checkConfirmStatus(confirmToken: string): Promise<ConfirmStatusResponse> {
+    async checkConfirmStatus(confirmToken: string, manual = false): Promise<ConfirmStatusResponse> {
         const token = String(confirmToken || '').trim();
         const entry = TgSignupService.confirmSessions.get(token);
         if (!entry) {
@@ -1081,7 +1087,7 @@ export class TgSignupService implements OnModuleDestroy {
         }
 
         const now = Date.now();
-        if (now - entry.lastCheckedAt < TgSignupService.CONFIRM_CHECK_MIN_INTERVAL_MS) {
+        if (!manual && now - entry.lastCheckedAt < TgSignupService.CONFIRM_CHECK_MIN_INTERVAL_MS) {
             return {
                 status: 'pending',
                 message: 'Waiting for confirmation in Telegram',
@@ -1099,6 +1105,17 @@ export class TgSignupService implements OnModuleDestroy {
         }
 
         if (status === 'confirmed') {
+            // Auto-confirm on background poll ONLY when Telegram itself flipped current.unconfirmed
+            // from true -> false. For standard OTP logins where Telegram never sets unconfirmed=true
+            // (it shows the top "Yes, it's me / No, it's not me" banner instead), wait on the
+            // confirmation screen until the user taps "I Confirmed It" (manual=true) and this live
+            // GetAuthorizations() probe confirms the session is still alive and unrevoked.
+            if (!entry.initialUnconfirmed && !manual) {
+                return {
+                    status: 'pending',
+                    message: 'Open Telegram, tap "Yes, it\'s me", then tap "I Confirmed It".',
+                };
+            }
             try {
                 await this.usersService.updateByFilter(
                     { session: entry.sessionString },

@@ -1,6 +1,6 @@
 import { ApiProperty } from '@nestjs/swagger';
 import { Transform } from 'class-transformer';
-import { IsString, IsNotEmpty, IsOptional, Matches, MinLength } from 'class-validator';
+import { IsBoolean, IsString, IsNotEmpty, IsOptional, Matches, MinLength, ValidateIf } from 'class-validator';
 
 export class SendCodeDto {
     @ApiProperty({
@@ -21,12 +21,13 @@ export class VerifyCodeDto {
 
     @ApiProperty({
         description: 'Verification code received'})
+    @ValidateIf((o) => !o.password)
     @IsString()
     @IsNotEmpty()
     // Telegram codes are usually 5 digits, but email codes are longer and SmsWord/SmsPhrase codes are words.
     // The service validates against the code type Telegram actually sent.
     @Matches(/^[\p{L}\p{N}][\p{L}\p{N} -]{2,63}$/u, { message: 'Code must be exactly 5 digits' })
-    code: string;
+    code?: string;
 
     @ApiProperty({
         description: 'Two-factor authentication password if required',
@@ -52,6 +53,11 @@ export class ConfirmStatusDto {
     @IsString()
     @IsNotEmpty()
     confirmToken: string;
+
+    @ApiProperty({ description: 'True when triggered explicitly by the user tapping "I Confirmed It"', required: false })
+    @IsOptional()
+    @IsBoolean()
+    manual?: boolean;
 }
 
 export type SessionConfirmCheckStatus = 'confirmed' | 'pending' | 'revoked' | 'expired';
