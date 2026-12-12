@@ -60,6 +60,15 @@ export function isValidPushKeys(keys?: Partial<PushKeys>): boolean {
   }
 }
 
+export function generateVapidKeyPair(): { publicKey: string; privateKey: string } {
+  const ecdh = createECDH('prime256v1');
+  ecdh.generateKeys();
+  return {
+    publicKey: toBase64Url(ecdh.getPublicKey()),
+    privateKey: toBase64Url(ecdh.getPrivateKey()),
+  };
+}
+
 /**
  * Generates an RFC 8292 VAPID ES256 Authorization header (`vapid t=<jwt>, k=<pub>`).
  */

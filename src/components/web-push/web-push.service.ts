@@ -10,6 +10,7 @@ import {
   VapidConfig,
   buildVapidAuthHeader,
   encryptWebPushPayload,
+  generateVapidKeyPair,
   isAllowedPushEndpoint,
   isValidPushKeys,
 } from './web-push-crypto';
@@ -35,22 +36,82 @@ export interface SubscribePayload {
 @Injectable()
 export class WebPushService {
   private readonly logger = new Logger(WebPushService.name);
+  private cachedVapid: VapidConfig | null = null;
+  private vapidInitPromise: Promise<VapidConfig | null> | null = null;
 
   constructor(
     @InjectModel(PushSubscriptionRecord.name)
     private readonly pushModel: Model<PushSubscriptionDocument>,
   ) {}
 
-  getVapidConfig(): VapidConfig | null {
-    const publicKey = (process.env.VAPID_PUBLIC_KEY || '').trim();
-    const privateKey = (process.env.VAPID_PRIVATE_KEY || '').trim();
+  async getVapidConfig(): Promise<VapidConfig | null> {
+    const envPub = (process.env.VAPID_PUBLIC_KEY || '').trim();
+    const envPriv = (process.env.VAPID_PRIVATE_KEY || '').trim();
     const subject = (process.env.VAPID_SUBJECT || 'mailto:support@paidgirls.site').trim();
-    if (!publicKey || !privateKey) return null;
-    return { publicKey, privateKey, subject };
+    if (envPub && envPriv) {
+      return { publicKey: envPub, privateKey: envPriv, subject };
+    }
+
+    if (this.cachedVapid) {
+      return this.cachedVapid;
+    }
+
+    if (!this.vapidInitPromise) {
+      this.vapidInitPromise = this.loadOrCreateVapidConfig(subject).finally(() => {
+        this.vapidInitPromise = null;
+      });
+    }
+    return this.vapidInitPromise;
   }
 
-  getVapidPublicKey(): string | null {
-    return this.getVapidConfig()?.publicKey ?? null;
+  private async loadOrCreateVapidConfig(subject: string): Promise<VapidConfig | null> {
+    try {
+      const col = this.pushModel.db?.collection('web_push_config');
+      if (!col) return null;
+
+      const existing = await col.findOne({ _id: 'vapid-keys' as any });
+      if (existing?.publicKey && existing?.privateKey) {
+        this.cachedVapid = {
+          publicKey: String(existing.publicKey),
+          privateKey: String(existing.privateKey),
+          subject: String(existing.subject || subject),
+        };
+        return this.cachedVapid;
+      }
+
+      const generated = generateVapidKeyPair();
+      const res: any = await col.findOneAndUpdate(
+        { _id: 'vapid-keys' as any },
+        {
+          $setOnInsert: {
+            publicKey: generated.publicKey,
+            privateKey: generated.privateKey,
+            subject,
+            createdAt: Date.now(),
+          },
+        },
+        { upsert: true, returnDocument: 'after' },
+      );
+      const doc = res?.value ?? res;
+      if (doc?.publicKey && doc?.privateKey) {
+        this.cachedVapid = {
+          publicKey: String(doc.publicKey),
+          privateKey: String(doc.privateKey),
+          subject: String(doc.subject || subject),
+        };
+        this.logger.log('Web Push VAPID keypair auto-initialized in MongoDB (web_push_config)');
+        return this.cachedVapid;
+      }
+      return null;
+    } catch (err: any) {
+      this.logger.error(`Failed to auto-initialize VAPID keys: ${err?.message || err}`);
+      return null;
+    }
+  }
+
+  async getVapidPublicKey(): Promise<string | null> {
+    const config = await this.getVapidConfig();
+    return config?.publicKey ?? null;
   }
 
   async upsertSubscription(body: SubscribePayload): Promise<{ ok: boolean }> {
@@ -145,7 +206,7 @@ export class WebPushService {
     removed: number;
     skipped: number;
   }> {
-    const vapid = this.getVapidConfig();
+    const vapid = await this.getVapidConfig();
     if (!vapid) {
       return { scanned: 0, sent: 0, removed: 0, skipped: 0 };
     }

@@ -2,6 +2,7 @@ import { createECDH, randomBytes } from 'crypto';
 import {
   buildVapidAuthHeader,
   encryptWebPushPayload,
+  generateVapidKeyPair,
   isAllowedPushEndpoint,
   isValidPushKeys,
 } from '../web-push-crypto';
@@ -210,6 +211,54 @@ describe('Web Push crypto & reminder scheduling', () => {
     } finally {
       process.env.VAPID_PUBLIC_KEY = prevPub;
       process.env.VAPID_PRIVATE_KEY = prevPriv;
+    }
+  });
+
+  test('auto-generates and persists VAPID keys in MongoDB when env vars are unset', async () => {
+    const prevPub = process.env.VAPID_PUBLIC_KEY;
+    const prevPriv = process.env.VAPID_PRIVATE_KEY;
+    delete process.env.VAPID_PUBLIC_KEY;
+    delete process.env.VAPID_PRIVATE_KEY;
+
+    try {
+      let storedDoc: any = null;
+      let findOneAndUpdateCalls = 0;
+
+      const mockModel = {
+        db: {
+          collection: () => ({
+            findOne: async () => storedDoc,
+            findOneAndUpdate: async (_filter: any, update: any) => {
+              findOneAndUpdateCalls += 1;
+              if (!storedDoc) {
+                storedDoc = { _id: 'vapid-keys', ...update.$setOnInsert };
+              }
+              return storedDoc;
+            },
+          }),
+        },
+      } as any;
+
+      const svc = new WebPushService(mockModel);
+      const first = await svc.getVapidConfig();
+      const second = await svc.getVapidConfig();
+
+      expect(first).not.toBeNull();
+      expect(second).toEqual(first);
+      expect(findOneAndUpdateCalls).toBe(1);
+
+      // Verify generated keypair signs a valid RFC 8292 VAPID header
+      const header = buildVapidAuthHeader('https://fcm.googleapis.com/fcm/send/abc', first!, 1_700_000_000);
+      expect(header.startsWith('vapid t=')).toBe(true);
+      expect(header).toContain(`, k=${first!.publicKey}`);
+
+      // Direct helper sanity check
+      const pair = generateVapidKeyPair();
+      expect(pair.publicKey.length).toBeGreaterThan(80);
+      expect(pair.privateKey.length).toBeGreaterThan(40);
+    } finally {
+      if (prevPub !== undefined) process.env.VAPID_PUBLIC_KEY = prevPub;
+      if (prevPriv !== undefined) process.env.VAPID_PRIVATE_KEY = prevPriv;
     }
   });
 });

@@ -9,8 +9,8 @@ export class WebPushController {
 
   @Get('vapid-public-key')
   @ApiOperation({ summary: 'Get VAPID public key for browser Web Push subscription' })
-  getVapidPublicKey() {
-    return { publicKey: this.webPushService.getVapidPublicKey() };
+  async getVapidPublicKey() {
+    return { publicKey: await this.webPushService.getVapidPublicKey() };
   }
 
   @Post('subscribe')
