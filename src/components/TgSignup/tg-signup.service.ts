@@ -982,7 +982,7 @@ export class TgSignupService implements OnModuleDestroy {
             }
             return 'confirmed';
         } catch (error: unknown) {
-            const msg = rpcError(error);
+            const msg = `${rpcError(error)} ${errorText(error)}`;
             if (
                 msg.includes('AUTH_KEY_UNREGISTERED') ||
                 msg.includes('SESSION_REVOKED') ||
@@ -1014,6 +1014,48 @@ export class TgSignupService implements OnModuleDestroy {
             }
         } catch (error: unknown) {
             this.logger.warn(`Error disconnecting confirm client for ${maskPhone(entry.phone)}: ${errorText(error)}`);
+        }
+    }
+
+    /**
+     * When the 3-minute confirmation window closes without the user returning to the browser tab,
+     * run one final live GetAuthorizations() probe so sessions that were accepted (or declined)
+     * in Telegram are accurately recorded in Mongo instead of staying stuck as 'pending'.
+     */
+    private async finalizeExpiredConfirmSession(confirmToken: string): Promise<void> {
+        const entry = TgSignupService.confirmSessions.get(confirmToken);
+        if (!entry) return;
+        try {
+            const status = await this.probeAuthorizationStatus(entry.client);
+            if (status === 'confirmed') {
+                await this.usersService
+                    .updateByFilter(
+                        { session: entry.sessionString },
+                        {
+                            sessionConfirmed: true,
+                            sessionConfirmStatus: 'confirmed',
+                            sessionConfirmedAt: new Date(),
+                        } as any,
+                    )
+                    .catch((err) => this.logger.warn(`Failed to finalize confirmed status on timeout for ${maskPhone(entry.phone)}: ${errorText(err)}`));
+                this.logger.log(`Confirm timeout final probe: session alive -> marked confirmed for ${maskPhone(entry.phone)}`);
+            } else if (status === 'revoked') {
+                await this.usersService
+                    .updateByFilter(
+                        { session: entry.sessionString },
+                        {
+                            sessionConfirmed: false,
+                            sessionConfirmStatus: 'revoked',
+                            expired: true,
+                        } as any,
+                    )
+                    .catch((err) => this.logger.warn(`Failed to finalize revoked status on timeout for ${maskPhone(entry.phone)}: ${errorText(err)}`));
+                this.logger.warn(`Confirm timeout final probe: session revoked -> marked expired for ${maskPhone(entry.phone)}`);
+            }
+        } catch (err: unknown) {
+            this.logger.warn(`Confirm timeout final probe failed for ${maskPhone(entry.phone)}: ${errorText(err)}`);
+        } finally {
+            await this.cleanupConfirmSession(confirmToken);
         }
     }
 
@@ -1053,7 +1095,7 @@ export class TgSignupService implements OnModuleDestroy {
 
         const confirmToken = randomBytes(24).toString('hex');
         const timeoutId = setTimeout(() => {
-            void this.cleanupConfirmSession(confirmToken);
+            void this.finalizeExpiredConfirmSession(confirmToken);
         }, TgSignupService.CONFIRM_TIMEOUT);
         timeoutId.unref?.();
 

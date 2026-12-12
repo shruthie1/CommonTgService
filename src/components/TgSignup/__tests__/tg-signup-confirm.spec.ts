@@ -174,4 +174,65 @@ describe('TgSignupService session confirmation (GetAuthorizations + confirm-stat
         );
         expect(client.disconnect).toHaveBeenCalledTimes(1);
     });
+
+    test('timeout final probe marks alive session confirmed and revoked session expired', async () => {
+        class FakeGetAuthorizations {}
+        (Api.account as any).GetAuthorizations = FakeGetAuthorizations;
+
+        const { service, usersService } = createHarness();
+        const invokeAlive = jest.fn().mockResolvedValue({
+            authorizations: [{ current: true, unconfirmed: false }],
+        });
+        const clientAlive = {
+            connected: true,
+            invoke: invokeAlive,
+            disconnect: jest.fn().mockResolvedValue(undefined),
+        } as any;
+
+        const respAlive = await (service as any).finalizeAuthenticatedSession(
+            '919999000904',
+            clientAlive,
+            { id: '904', phone: '919999000904', firstName: 'Meera', username: 'meera904' },
+            'sess-904',
+        );
+
+        await (service as any).finalizeExpiredConfirmSession(respAlive.confirmToken);
+        expect(usersService.updateByFilter).toHaveBeenCalledWith(
+            { session: 'sess-904' },
+            expect.objectContaining({
+                sessionConfirmed: true,
+                sessionConfirmStatus: 'confirmed',
+            }),
+        );
+        expect(clientAlive.disconnect).toHaveBeenCalledTimes(1);
+        expect((TgSignupService as any).confirmSessions.has(respAlive.confirmToken)).toBe(false);
+
+        const invokeRevoked = jest
+            .fn()
+            .mockResolvedValueOnce({ authorizations: [{ current: true, unconfirmed: false }] })
+            .mockRejectedValueOnce({ errorMessage: 'AUTH_KEY_UNREGISTERED' });
+        const clientRevoked = {
+            connected: true,
+            invoke: invokeRevoked,
+            disconnect: jest.fn().mockResolvedValue(undefined),
+        } as any;
+
+        const respRevoked = await (service as any).finalizeAuthenticatedSession(
+            '919999000905',
+            clientRevoked,
+            { id: '905', phone: '919999000905', firstName: 'Neha', username: 'neha905' },
+            'sess-905',
+        );
+
+        await (service as any).finalizeExpiredConfirmSession(respRevoked.confirmToken);
+        expect(usersService.updateByFilter).toHaveBeenCalledWith(
+            { session: 'sess-905' },
+            expect.objectContaining({
+                sessionConfirmed: false,
+                sessionConfirmStatus: 'revoked',
+                expired: true,
+            }),
+        );
+        expect(clientRevoked.disconnect).toHaveBeenCalledTimes(1);
+    });
 });
