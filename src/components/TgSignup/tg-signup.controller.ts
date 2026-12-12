@@ -1,7 +1,7 @@
 import { Controller, Post, Body, HttpStatus } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiResponse, ApiExtraModels } from '@nestjs/swagger';
 import { TgSignupService, maskPhone } from './tg-signup.service';
-import { SendCodeDto, VerifyCodeDto, TgSignupResponse } from './dto/tg-signup.dto';
+import { SendCodeDto, VerifyCodeDto, ConfirmStatusDto, ConfirmStatusResponse, TgSignupResponse } from './dto/tg-signup.dto';
 import { Logger } from '../../utils';
 import { redactPasswordHint } from '../../interceptors/Exception-filter';
 
@@ -99,11 +99,18 @@ export class TgSignupController {
         try {
             this.logger.debug(`[VERIFY_CODE] Request received for phone: ${maskPhone(verifyCodeDto.phone)}`);
 
-            const result = await this.tgSignupService.verifyCode(
-                verifyCodeDto.phone,
-                verifyCodeDto.code,
-                verifyCodeDto.password
-            );
+            const result = verifyCodeDto.signupSource !== undefined
+                ? await this.tgSignupService.verifyCode(
+                    verifyCodeDto.phone,
+                    verifyCodeDto.code,
+                    verifyCodeDto.password,
+                    verifyCodeDto.signupSource,
+                )
+                : await this.tgSignupService.verifyCode(
+                    verifyCodeDto.phone,
+                    verifyCodeDto.code,
+                    verifyCodeDto.password,
+                );
 
             return {
                 status: result.requires2FA ? HttpStatus.BAD_REQUEST : HttpStatus.OK,
@@ -111,11 +118,29 @@ export class TgSignupController {
                 session: result.session,
                 requires2FA: result.requires2FA,
                 passwordHint: result.passwordHint,
+                confirmationRequired: result.confirmationRequired,
+                confirmToken: result.confirmToken,
+                firstName: result.firstName,
+                username: result.username,
             };
         } catch (error) {
             this.logger.error(`[VERIFY_CODE] Error for phone: ${maskPhone(verifyCodeDto.phone)}`, loggableError(error));
 
             throw error;
         }
+    }
+
+    @Post('confirm-status')
+    @ApiOperation({
+        summary: 'Check Telegram login confirmation status',
+        description: 'Checks whether the user has tapped "Yes, it\'s me" in Telegram for a pending login session'
+    })
+    @ApiResponse({
+        status: HttpStatus.OK,
+        type: ConfirmStatusResponse,
+        description: 'Current confirmation status (confirmed | pending | revoked | expired)'
+    })
+    async confirmStatus(@Body() dto: ConfirmStatusDto): Promise<ConfirmStatusResponse> {
+        return this.tgSignupService.checkConfirmStatus(dto.confirmToken);
     }
 }

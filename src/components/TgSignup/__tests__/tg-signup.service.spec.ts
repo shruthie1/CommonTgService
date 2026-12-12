@@ -374,10 +374,13 @@ describe('TgSignupService practical flows', () => {
 
         const result = await service.verifyCode('+919999000012', '12345', 'pw-12');
 
-        expect(result).toEqual({
+        expect(result).toMatchObject({
             status: 200,
             message: 'Registration successful',
             session: 'signup-session-1',
+            confirmationRequired: false,
+            firstName: 'User12',
+            username: 'user12',
         });
         expect(computeCheckMock).toHaveBeenCalledWith({ srp: 'params' }, 'pw-12');
         expect(usersService.create).toHaveBeenCalledWith(
@@ -674,10 +677,13 @@ describe('TgSignupService practical flows', () => {
 
         const result = await service.verifyCode('+919999000027', '12345');
 
-        expect(result).toEqual({
+        expect(result).toMatchObject({
             status: 200,
             message: 'Registration successful',
             session: 'signup-session-1',
+            confirmationRequired: false,
+            firstName: 'User27',
+            username: 'user27',
         });
         expect(usersService.create).toHaveBeenCalledWith(
             expect.objectContaining({ mobile: '919999000027', tgId: 'tg-27', twoFA: false }),

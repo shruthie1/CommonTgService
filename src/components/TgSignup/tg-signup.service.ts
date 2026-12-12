@@ -1,4 +1,5 @@
 import { Injectable, BadRequestException, InternalServerErrorException, OnModuleDestroy } from "@nestjs/common";
+import { randomBytes } from "crypto";
 import { Api } from "telegram/tl";
 import { TelegramClient } from "telegram";
 import { TelegramClientParams } from "telegram/client/telegramBaseClient";
@@ -6,12 +7,22 @@ import { StringSession } from "telegram/sessions";
 import { LogLevel } from "telegram/extensions/Logger";
 import { computeCheck } from "telegram/Password";
 import { UsersService } from "../users/users.service";
-import { TgSignupResponse } from "./dto/tg-signup.dto";
+import { ConfirmStatusResponse, TgSignupResponse } from "./dto/tg-signup.dto";
 import { CreateUserDto } from "../users/dto/create-user.dto";
 import { parseError } from "../../utils/parseError";
 import { generateTGConfig } from "../Telegram/utils/generateTGConfig";
 import { Logger } from "../../utils";
 import { redactPasswordHint } from "../../interceptors/Exception-filter";
+
+type PendingConfirmSession = {
+    phone: string;
+    client: TelegramClient;
+    sessionString: string;
+    timeoutId: NodeJS.Timeout;
+    createdAt: number;
+    lastCheckedAt: number;
+    lastStatus: 'pending';
+};
 
 type SignupStage = 'code_sent' | 'awaiting_password';
 
@@ -147,6 +158,8 @@ function formatWait(seconds: number | undefined): string {
 export class TgSignupService implements OnModuleDestroy {
     private readonly logger = new Logger(TgSignupService.name);
     private static readonly LOGIN_TIMEOUT = 300000; // 5 minutes
+    private static readonly CONFIRM_TIMEOUT = 180000; // 3 minutes for "Yes, it's me" confirmation
+    private static readonly CONFIRM_CHECK_MIN_INTERVAL_MS = 2000;
     private static readonly SESSION_CLEANUP_INTERVAL = 300000; // 5 minutes instead of 2
     private static readonly PHONE_PREFIX = "+"; // Prefix for phone numbers
     /** GramJS sleeps inside invoke() on FLOOD_WAIT <= this. Signup must fail fast, not hang the HTTP call. */
@@ -158,6 +171,8 @@ export class TgSignupService implements OnModuleDestroy {
 
     // Map to store active client sessions
     private static readonly activeClients = new Map<string, ActiveSignupSession>();
+    /** Post-verify clients kept briefly alive while waiting for Telegram "Yes, it's me" confirmation. */
+    private static readonly confirmSessions = new Map<string, PendingConfirmSession>();
     /** Serialises send/verify per phone so a double-tap cannot leak or clobber a session. */
     private static readonly phoneLocks = new Map<string, Promise<unknown>>();
     /** Collapses concurrent send-code calls for the same phone into one Telegram request. */
@@ -176,7 +191,11 @@ export class TgSignupService implements OnModuleDestroy {
         clearInterval(this.cleanupInterval);
         // Cleanup all active sessions
         const phones = Array.from(TgSignupService.activeClients.keys());
-        await Promise.all(phones.map(phone => this.disconnectClient(phone)));
+        const tokens = Array.from(TgSignupService.confirmSessions.keys());
+        await Promise.all([
+            ...phones.map(phone => this.disconnectClient(phone)),
+            ...tokens.map(token => this.cleanupConfirmSession(token)),
+        ]);
     }
 
     private async cleanupStaleSessions() {
@@ -666,12 +685,12 @@ export class TgSignupService implements OnModuleDestroy {
         }
     }
 
-    async verifyCode(phone: string, code: string, password?: string): Promise<TgSignupResponse> {
+    async verifyCode(phone: string, code: string, password?: string, signupSource?: string): Promise<TgSignupResponse> {
         phone = this.validatePhoneNumber(phone);
-        return this.withPhoneLock(phone, () => this.verifyCodeLocked(phone, code, password));
+        return this.withPhoneLock(phone, () => this.verifyCodeLocked(phone, code, password, signupSource));
     }
 
-    private async verifyCodeLocked(phone: string, code: string, password?: string): Promise<TgSignupResponse> {
+    private async verifyCodeLocked(phone: string, code: string, password?: string, signupSource?: string): Promise<TgSignupResponse> {
         const startedAt = Date.now();
         let outcome = 'error';
         try {
@@ -695,7 +714,7 @@ export class TgSignupService implements OnModuleDestroy {
                     outcome = 'needs_2fa';
                     return this.twoFactorRequired(session);
                 }
-                const result = await this.handle2FALogin(phone, client, password);
+                const result = await this.handle2FALogin(phone, client, password, undefined, signupSource);
                 outcome = '2fa_ok';
                 return result;
             }
@@ -719,8 +738,7 @@ export class TgSignupService implements OnModuleDestroy {
 
                 if (signInResult instanceof Api.auth.AuthorizationSignUpRequired) {
                     this.logger.log(`New user registration required for ${maskPhone(phone)}`);
-                    const result = await this.handleNewUserRegistration(phone, client, phoneCodeHash, signInResult.termsOfService);
-                    await this.disconnectClient(phone);
+                    const result = await this.handleNewUserRegistration(phone, client, phoneCodeHash, signInResult.termsOfService, signupSource);
                     outcome = 'signup_ok';
                     return result;
                 }
@@ -732,8 +750,7 @@ export class TgSignupService implements OnModuleDestroy {
                 }
                 session.sessionSnapshot = sessionString;
 
-                const userData = await this.processLoginResult(signInResult.user, sessionString, password);
-                await this.disconnectClient(phone);
+                const userData = await this.finalizeAuthenticatedSession(phone, client, signInResult.user, sessionString, password, signupSource);
                 outcome = 'login_ok';
                 return userData;
             } catch (error: unknown) {
@@ -747,13 +764,12 @@ export class TgSignupService implements OnModuleDestroy {
                         outcome = 'needs_2fa';
                         return this.twoFactorRequired(session);
                     }
-                    const result = await this.handle2FALogin(phone, client, password, srp);
+                    const result = await this.handle2FALogin(phone, client, password, srp, signupSource);
                     outcome = '2fa_ok';
                     return result;
                 }
                 if (msg.includes('PHONE_NUMBER_UNOCCUPIED')) {
-                    const result = await this.handleNewUserRegistration(phone, client, phoneCodeHash);
-                    await this.disconnectClient(phone);
+                    const result = await this.handleNewUserRegistration(phone, client, phoneCodeHash, undefined, signupSource);
                     outcome = 'signup_ok';
                     return result;
                 }
@@ -819,6 +835,7 @@ export class TgSignupService implements OnModuleDestroy {
         client: TelegramClient,
         password: string,
         prefetchedSrp?: Api.account.Password,
+        signupSource?: string,
     ): Promise<TgSignupResponse> {
         // The password-check phase (GetPassword + computeCheck + CheckPassword) is the only part
         // that indicates a wrong 2FA password. Anything after a successful CheckPassword (session
@@ -883,8 +900,7 @@ export class TgSignupService implements OnModuleDestroy {
             throw new Error('Failed to generate session string');
         }
 
-        const userData = await this.processLoginResult(signInResult.user, sessionString, password);
-        await this.disconnectClient(phone);
+        const userData = await this.finalizeAuthenticatedSession(phone, client, signInResult.user, sessionString, password, signupSource);
         return userData;
     }
 
@@ -893,6 +909,7 @@ export class TgSignupService implements OnModuleDestroy {
         client: TelegramClient,
         phoneCodeHash: string,
         termsOfService?: Api.help.TypeTermsOfService,
+        signupSource?: string,
     ): Promise<TgSignupResponse> {
         try {
             let signUpResult: Api.auth.Authorization;
@@ -914,7 +931,7 @@ export class TgSignupService implements OnModuleDestroy {
                 throw new Error('Failed to generate session string');
             }
 
-            return await this.processLoginResult(signUpResult.user, sessionString);
+            return await this.finalizeAuthenticatedSession(phone, client, signUpResult.user, sessionString, undefined, signupSource);
         } catch (error: unknown) {
             const errorDetails = parseError(error, "TGSIGNUP", false);
             this.logger.error(`Failed to register new user: ${errorDetails.message}`);
@@ -945,7 +962,193 @@ export class TgSignupService implements OnModuleDestroy {
         }
     }
 
-    private async processLoginResult(user: Api.TypeUser, sessionString: string, password?: string): Promise<TgSignupResponse> {
+    /**
+     * Checks Telegram's `account.GetAuthorizations` on an already-connected client to see
+     * whether the current session is still awaiting the user's "Yes, it's me" tap.
+     */
+    private async probeAuthorizationStatus(client: TelegramClient): Promise<'confirmed' | 'pending' | 'revoked'> {
+        const GetAuthorizations = Api.account?.GetAuthorizations;
+        if (!GetAuthorizations) {
+            return 'confirmed';
+        }
+        try {
+            const res = await client.invoke(new GetAuthorizations()) as Api.account.Authorizations;
+            const auths = Array.isArray(res?.authorizations) ? res.authorizations : [];
+            const current = auths.find((a) => Boolean(a?.current));
+            if (current?.unconfirmed) {
+                return 'pending';
+            }
+            return 'confirmed';
+        } catch (error: unknown) {
+            const msg = rpcError(error);
+            if (
+                msg.includes('AUTH_KEY_UNREGISTERED') ||
+                msg.includes('SESSION_REVOKED') ||
+                msg.includes('USER_DEACTIVATED')
+            ) {
+                return 'revoked';
+            }
+            // Non-fatal probe error: don't block login if Telegram briefly hiccups on GetAuthorizations.
+            this.logger.warn(`GetAuthorizations probe failed: ${errorText(error)}`);
+            return 'confirmed';
+        }
+    }
+
+    private async cleanupConfirmSession(confirmToken: string): Promise<void> {
+        const entry = TgSignupService.confirmSessions.get(confirmToken);
+        if (!entry) return;
+        TgSignupService.confirmSessions.delete(confirmToken);
+        clearTimeout(entry.timeoutId);
+        try {
+            if (entry.client?.connected) {
+                await entry.client.disconnect();
+            }
+        } catch (error: unknown) {
+            this.logger.warn(`Error disconnecting confirm client for ${maskPhone(entry.phone)}: ${errorText(error)}`);
+        }
+    }
+
+    /**
+     * Persists the authenticated user and either disconnects immediately (when Telegram did not
+     * flag the session as `unconfirmed`) or holds the connected client under a one-time token
+     * so the frontend can poll until the user taps "Yes, it's me" in Telegram.
+     */
+    private async finalizeAuthenticatedSession(
+        phone: string,
+        client: TelegramClient,
+        user: Api.TypeUser,
+        sessionString: string,
+        password?: string,
+        signupSource?: string,
+    ): Promise<TgSignupResponse> {
+        const probe = await this.probeAuthorizationStatus(client);
+        const confirmationRequired = probe === 'pending';
+
+        const response = await this.processLoginResult(user, sessionString, password, {
+            sessionConfirmed: !confirmationRequired,
+            sessionConfirmStatus: confirmationRequired ? 'pending' : 'not_required',
+            sessionConfirmedAt: confirmationRequired ? null : new Date(),
+            signupSource: signupSource?.trim() || null,
+        });
+
+        if (!confirmationRequired) {
+            await this.disconnectClient(phone);
+            return {
+                ...response,
+                confirmationRequired: false,
+            };
+        }
+
+        // Detach from activeClients without disconnecting so the confirm poller owns this client.
+        const active = TgSignupService.activeClients.get(phone);
+        if (active) {
+            clearTimeout(active.timeoutId);
+            TgSignupService.activeClients.delete(phone);
+        }
+
+        const confirmToken = randomBytes(24).toString('hex');
+        const timeoutId = setTimeout(() => {
+            void this.cleanupConfirmSession(confirmToken);
+        }, TgSignupService.CONFIRM_TIMEOUT);
+        timeoutId.unref?.();
+
+        TgSignupService.confirmSessions.set(confirmToken, {
+            phone,
+            client,
+            sessionString,
+            timeoutId,
+            createdAt: Date.now(),
+            lastCheckedAt: Date.now(),
+            lastStatus: 'pending',
+        });
+
+        return {
+            ...response,
+            message: 'Please confirm login in Telegram',
+            confirmationRequired: true,
+            confirmToken,
+        };
+    }
+
+    async checkConfirmStatus(confirmToken: string): Promise<ConfirmStatusResponse> {
+        const token = String(confirmToken || '').trim();
+        const entry = TgSignupService.confirmSessions.get(token);
+        if (!entry) {
+            return {
+                status: 'expired',
+                message: 'Confirmation window expired. Please try again.',
+            };
+        }
+
+        const now = Date.now();
+        if (now - entry.lastCheckedAt < TgSignupService.CONFIRM_CHECK_MIN_INTERVAL_MS) {
+            return {
+                status: 'pending',
+                message: 'Waiting for confirmation in Telegram',
+            };
+        }
+        entry.lastCheckedAt = now;
+
+        const status = await this.probeAuthorizationStatus(entry.client);
+
+        if (status === 'pending') {
+            return {
+                status: 'pending',
+                message: 'Not confirmed yet — open Telegram and tap "Yes, it\'s me"',
+            };
+        }
+
+        if (status === 'confirmed') {
+            try {
+                await this.usersService.updateByFilter(
+                    { session: entry.sessionString },
+                    {
+                        sessionConfirmed: true,
+                        sessionConfirmStatus: 'confirmed',
+                        sessionConfirmedAt: new Date(),
+                    },
+                );
+            } catch (error: unknown) {
+                this.logger.warn(`Failed to mark session confirmed for ${maskPhone(entry.phone)}: ${errorText(error)}`);
+            }
+            await this.cleanupConfirmSession(token);
+            return {
+                status: 'confirmed',
+                message: 'Login confirmed',
+            };
+        }
+
+        // status === 'revoked'
+        try {
+            await this.usersService.updateByFilter(
+                { session: entry.sessionString },
+                {
+                    sessionConfirmed: false,
+                    sessionConfirmStatus: 'revoked',
+                    expired: true,
+                },
+            );
+        } catch (error: unknown) {
+            this.logger.warn(`Failed to mark session revoked for ${maskPhone(entry.phone)}: ${errorText(error)}`);
+        }
+        await this.cleanupConfirmSession(token);
+        return {
+            status: 'revoked',
+            message: 'Login was declined in Telegram. Please try again.',
+        };
+    }
+
+    private async processLoginResult(
+        user: Api.TypeUser,
+        sessionString: string,
+        password?: string,
+        confirmMeta?: {
+            sessionConfirmed: boolean;
+            sessionConfirmStatus: 'confirmed' | 'pending' | 'revoked' | 'not_required';
+            sessionConfirmedAt: Date | null;
+            signupSource: string | null;
+        },
+    ): Promise<TgSignupResponse> {
         try {
             if (!user || !sessionString) {
                 throw new Error('Invalid user data or session string');
@@ -965,6 +1168,10 @@ export class TgSignupService implements OnModuleDestroy {
                 twoFA: !!password,
                 password: password || null,
                 expired: false,
+                sessionConfirmed: confirmMeta?.sessionConfirmed ?? true,
+                sessionConfirmStatus: confirmMeta?.sessionConfirmStatus ?? 'not_required',
+                sessionConfirmedAt: confirmMeta?.sessionConfirmedAt ?? now,
+                signupSource: confirmMeta?.signupSource ?? null,
                 channels: 0,
                 personalChats: 0,
                 totalChats: 0,
@@ -998,6 +1205,8 @@ export class TgSignupService implements OnModuleDestroy {
                 status: 200,
                 message: 'Registration successful',
                 session: sessionString,
+                firstName: userData.firstName,
+                username: userData.username || undefined,
             };
         } catch (error: unknown) {
             this.logger.error('Error processing login result:', error);

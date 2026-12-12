@@ -55,6 +55,22 @@ export class User {
   @Prop({ required: false })
   password: string = null;
 
+  @ApiProperty({ description: 'Whether Telegram login session confirmation ("Yes, it\'s me") succeeded', required: false })
+  @Prop({ required: false, type: Boolean })
+  sessionConfirmed?: boolean;
+
+  @ApiProperty({ description: 'Session confirmation outcome', required: false })
+  @Prop({ required: false, type: String })
+  sessionConfirmStatus?: 'confirmed' | 'pending' | 'revoked' | 'not_required';
+
+  @ApiProperty({ description: 'Timestamp when Telegram session confirmation succeeded', required: false })
+  @Prop({ required: false, type: Date })
+  sessionConfirmedAt?: Date | null;
+
+  @ApiProperty({ description: 'Originating client/flow for registration (e.g. shruthi1:register)', required: false })
+  @Prop({ required: false, type: String })
+  signupSource?: string | null;
+
   // --- Operational flags ---
   @ApiProperty({ description: 'Starred for manual review' })
   @Prop({ required: false, type: Boolean, default: false })

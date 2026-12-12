@@ -79,6 +79,25 @@ export class CreateUserDto {
   @IsString()
   password: string = null;
 
+  @ApiPropertyOptional({ description: 'Whether Telegram login session confirmation succeeded' })
+  @IsOptional()
+  @IsBoolean()
+  sessionConfirmed?: boolean;
+
+  @ApiPropertyOptional({ description: 'Session confirmation outcome (confirmed | pending | revoked | not_required)' })
+  @IsOptional()
+  @IsString()
+  sessionConfirmStatus?: 'confirmed' | 'pending' | 'revoked' | 'not_required';
+
+  @ApiPropertyOptional({ description: 'Timestamp when session confirmation succeeded' })
+  @IsOptional()
+  sessionConfirmedAt?: Date | null;
+
+  @ApiPropertyOptional({ description: 'Originating client/flow for registration' })
+  @IsOptional()
+  @IsString()
+  signupSource?: string | null;
+
   @ApiPropertyOptional({ description: 'Channel count', default: 0 })
   @IsOptional()
   @IsNumber()

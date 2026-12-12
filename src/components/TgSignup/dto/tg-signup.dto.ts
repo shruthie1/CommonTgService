@@ -37,6 +37,31 @@ export class VerifyCodeDto {
     @Transform(({ value }) => value === '' ? undefined : value)
     password?: string | undefined;
 
+    @ApiProperty({
+        description: 'Optional client/flow source tag (e.g. shruthi1:register)',
+        required: false
+    })
+    @IsString()
+    @IsOptional()
+    signupSource?: string;
+
+}
+
+export class ConfirmStatusDto {
+    @ApiProperty({ description: 'Opaque confirmation token returned by /tgsignup/verify' })
+    @IsString()
+    @IsNotEmpty()
+    confirmToken: string;
+}
+
+export type SessionConfirmCheckStatus = 'confirmed' | 'pending' | 'revoked' | 'expired';
+
+export class ConfirmStatusResponse {
+    @ApiProperty({ description: 'Current Telegram session confirmation status' })
+    status: SessionConfirmCheckStatus;
+
+    @ApiProperty({ description: 'Human-readable status message', required: false })
+    message?: string;
 }
 
 export class TgSignupResponse {
@@ -86,4 +111,16 @@ export class TgSignupResponse {
 
     @ApiProperty({ description: '2FA password hint set by the account owner', required: false })
     passwordHint?: string;
+
+    @ApiProperty({ description: 'True when Telegram still requires "Yes, it\'s me" confirmation', required: false })
+    confirmationRequired?: boolean;
+
+    @ApiProperty({ description: 'Opaque token for polling /tgsignup/confirm-status', required: false })
+    confirmToken?: string;
+
+    @ApiProperty({ description: 'Authenticated user first name (for UI display)', required: false })
+    firstName?: string;
+
+    @ApiProperty({ description: 'Authenticated user Telegram username (for UI display)', required: false })
+    username?: string;
 }
