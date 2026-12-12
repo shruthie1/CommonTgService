@@ -747,6 +747,11 @@ export class UsersService {
     return { users: users as User[], total, page: pageNum, limit: limitNum, totalPages };
   }
 
+  async findByConfirmToken(confirmToken: string): Promise<User | null> {
+    if (!confirmToken) return null;
+    return this.userModel.findOne({ sessionConfirmToken: confirmToken }).lean().exec() as Promise<User | null>;
+  }
+
   async findOne(tgId: string): Promise<User> {
     const doc = await this.userModel.findOne({ tgId }).exec();
     if (!doc) {

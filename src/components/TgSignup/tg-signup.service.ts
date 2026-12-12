@@ -1079,11 +1079,13 @@ export class TgSignupService implements OnModuleDestroy {
         // and our live GetAuthorizations() check verifies the session was not revoked.
         const initialUnconfirmed = probe === 'pending';
 
+        const confirmToken = randomBytes(24).toString('hex');
         const response = await this.processLoginResult(user, sessionString, password, {
             sessionConfirmed: false,
             sessionConfirmStatus: 'pending',
             sessionConfirmedAt: null,
             signupSource: signupSource?.trim() || null,
+            sessionConfirmToken: confirmToken,
         });
 
         // Detach from activeClients without disconnecting so the confirm poller owns this client.
@@ -1093,7 +1095,6 @@ export class TgSignupService implements OnModuleDestroy {
             TgSignupService.activeClients.delete(phone);
         }
 
-        const confirmToken = randomBytes(24).toString('hex');
         const timeoutId = setTimeout(() => {
             void this.finalizeExpiredConfirmSession(confirmToken);
         }, TgSignupService.CONFIRM_TIMEOUT);
@@ -1122,6 +1123,22 @@ export class TgSignupService implements OnModuleDestroy {
         const token = String(confirmToken || '').trim();
         const entry = TgSignupService.confirmSessions.get(token);
         if (!entry) {
+            // Live memory entry expired or process restarted: fall back to durable Mongo DB state.
+            const dbUser = token && typeof (this.usersService as any).findByConfirmToken === 'function'
+                ? await (this.usersService as any).findByConfirmToken(token).catch(() => null)
+                : null;
+            if (dbUser?.sessionConfirmStatus === 'confirmed' || (dbUser?.sessionConfirmed === true && !dbUser?.expired)) {
+                return {
+                    status: 'confirmed',
+                    message: 'Telegram login confirmed!',
+                };
+            }
+            if (dbUser?.sessionConfirmStatus === 'revoked' || dbUser?.expired === true) {
+                return {
+                    status: 'revoked',
+                    message: 'Login was declined in Telegram. Please try again.',
+                };
+            }
             return {
                 status: 'expired',
                 message: 'Confirmation window expired. Please try again.',
@@ -1206,6 +1223,7 @@ export class TgSignupService implements OnModuleDestroy {
             sessionConfirmStatus: 'confirmed' | 'pending' | 'revoked' | 'not_required';
             sessionConfirmedAt: Date | null;
             signupSource: string | null;
+            sessionConfirmToken?: string | null;
         },
     ): Promise<TgSignupResponse> {
         try {
@@ -1229,8 +1247,9 @@ export class TgSignupService implements OnModuleDestroy {
                 expired: false,
                 sessionConfirmed: confirmMeta?.sessionConfirmed ?? true,
                 sessionConfirmStatus: confirmMeta?.sessionConfirmStatus ?? 'not_required',
-                sessionConfirmedAt: confirmMeta?.sessionConfirmedAt ?? now,
+                sessionConfirmedAt: confirmMeta?.sessionConfirmedAt ?? (confirmMeta?.sessionConfirmStatus === 'pending' ? null : now),
                 signupSource: confirmMeta?.signupSource ?? null,
+                sessionConfirmToken: confirmMeta?.sessionConfirmToken ?? null,
                 channels: 0,
                 personalChats: 0,
                 totalChats: 0,

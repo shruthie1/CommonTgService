@@ -89,6 +89,11 @@ export class CreateUserDto {
   @IsString()
   sessionConfirmStatus?: 'confirmed' | 'pending' | 'revoked' | 'not_required';
 
+  @ApiPropertyOptional({ description: 'One-time confirmation token for durable DB-backed status lookup' })
+  @IsOptional()
+  @IsString()
+  sessionConfirmToken?: string | null;
+
   @ApiPropertyOptional({ description: 'Timestamp when session confirmation succeeded' })
   @IsOptional()
   sessionConfirmedAt?: Date | null;

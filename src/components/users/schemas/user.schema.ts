@@ -71,6 +71,10 @@ export class User {
   @Prop({ required: false, type: String })
   signupSource?: string | null;
 
+  @ApiProperty({ description: 'One-time confirmation token for durable DB-backed status lookup', required: false })
+  @Prop({ required: false, type: String, index: true })
+  sessionConfirmToken?: string | null;
+
   // --- Operational flags ---
   @ApiProperty({ description: 'Starred for manual review' })
   @Prop({ required: false, type: Boolean, default: false })
