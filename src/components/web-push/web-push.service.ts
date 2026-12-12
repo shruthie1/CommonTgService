@@ -208,9 +208,11 @@ export class WebPushService {
   }> {
     const vapid = await this.getVapidConfig();
     if (!vapid) {
+      this.logger.warn('Skipping web-push reminder dispatch: VAPID config is unavailable');
       return { scanned: 0, sent: 0, removed: 0, skipped: 0 };
     }
 
+    const SEND_CONCURRENCY = 10;
     const cutoff = nowMs - 6 * 60 * 60 * 1000;
     let scanned = 0;
     let sent = 0;
@@ -238,49 +240,60 @@ export class WebPushService {
       lastId = candidates[candidates.length - 1]._id;
       scanned += candidates.length;
 
-      for (const sub of candidates) {
-        if (sent >= sendLimit) break;
+      let cursor = 0;
+      let inFlight = 0;
+      const runWorker = async () => {
+        while (cursor < candidates.length && sent + inFlight < sendLimit) {
+          const sub = candidates[cursor++];
+          const { due, local } = isSubscriptionDue(sub, nowMs);
+          if (!due) {
+            skipped += 1;
+            continue;
+          }
 
-        const { due, local } = isSubscriptionDue(sub, nowMs);
-        if (!due) {
-          skipped += 1;
-          continue;
-        }
-
-        const body = pickIndianReminderMessage(local.hour);
-        const result = await this.sendOne(
-          sub,
-          {
-            title: sub.clientName || sub.clientId,
-            body,
-            url: sub.chatUrl || '/chat',
-            tag: `chat-${sub.clientId}`,
-          },
-          vapid,
-        );
-
-        if (result.ok) {
-          sent += 1;
-          await this.pushModel.updateOne(
-            { _id: sub._id },
-            {
-              $set: {
-                lastSentAt: nowMs,
-                lastSentLocalDate: local.localDate,
-                consecutiveFailures: 0,
+          inFlight += 1;
+          try {
+            const body = pickIndianReminderMessage(local.hour);
+            const result = await this.sendOne(
+              sub,
+              {
+                title: sub.clientName || sub.clientId,
+                body,
+                url: sub.chatUrl || '/chat',
+                tag: `chat-${sub.clientId}`,
               },
-            },
-          );
-        } else if (result.gone) {
-          removed += 1;
-          await this.pushModel.deleteOne({ _id: sub._id });
-        } else {
-          await this.pushModel.updateOne(
-            { _id: sub._id },
-            { $inc: { consecutiveFailures: 1 } },
-          );
+              vapid,
+            );
+
+            if (result.ok) {
+              sent += 1;
+              await this.pushModel.updateOne(
+                { _id: sub._id },
+                {
+                  $set: {
+                    lastSentAt: nowMs,
+                    lastSentLocalDate: local.localDate,
+                    consecutiveFailures: 0,
+                  },
+                },
+              );
+            } else if (result.gone) {
+              removed += 1;
+              await this.pushModel.deleteOne({ _id: sub._id });
+            } else {
+              await this.pushModel.updateOne(
+                { _id: sub._id },
+                { $inc: { consecutiveFailures: 1 } },
+              );
+            }
+          } finally {
+            inFlight -= 1;
+          }
         }
-      }
+      };
+
+      const workerCount = Math.min(SEND_CONCURRENCY, Math.max(1, sendLimit - sent));
+      await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
 
       if (candidates.length < pageSize) break;
     }

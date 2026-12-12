@@ -46,3 +46,4 @@ export class PushSubscriptionRecord {
 export const PushSubscriptionSchema = SchemaFactory.createForClass(PushSubscriptionRecord);
 PushSubscriptionSchema.index({ endpoint: 1, clientId: 1 }, { unique: true });
 PushSubscriptionSchema.index({ lastSentAt: 1, lastActiveAt: 1 });
+PushSubscriptionSchema.index({ consecutiveFailures: 1, lastSentAt: 1, lastActiveAt: 1 });

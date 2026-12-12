@@ -213,6 +213,7 @@ BufferClientSchema.index(
       clientId: { $type: 'string' },
       inUse: true } },
 );
+BufferClientSchema.index({ clientId: 1, status: 1, inUse: 1, availableDate: 1 });
 
 /** Harsh limits are indefinite on Telegram's side, but we only trust a harsh verdict for this long before re-probing. */
 export const HARSH_RECHECK_AFTER_MS = 30 * 24 * 60 * 60 * 1000;

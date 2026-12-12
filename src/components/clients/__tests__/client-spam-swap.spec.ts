@@ -1,5 +1,6 @@
 import { ClientService } from '../client.service';
-import { buildSpamEligibleFilter } from '../../buffer-clients/schemas/buffer-client.schema';
+import { BufferClientSchema, buildSpamEligibleFilter } from '../../buffer-clients/schemas/buffer-client.schema';
+import { ClientHelperUtils } from '../../shared/client-helper.utils';
 
 /** clientChannels (per-client channels, 2026-12-07): no owners in these worlds. */
 const NO_CHANNEL_OWNERS = { find: () => ({ toArray: async () => [] }) };
@@ -245,7 +246,8 @@ describe('spam-aware setupClient swap', () => {
       const got = await (makeService() as any).findSafeSetupBufferCandidate([cand('921')], 'main-session', budget);
       expect(got).toBeNull();
       expect(budget.skipped).toEqual(['921 connect failed']);
-      expect(bufferClientService.update).not.toHaveBeenCalled();
+      const tomorrow = ClientHelperUtils.toDateString(Date.now() + 24 * 60 * 60 * 1000);
+      expect(bufferClientService.update).toHaveBeenCalledWith('921', { availableDate: tomorrow });
     });
 
     test('REVIEW B3: a probe that could not message SpamBot (PEER_FLOOD) rejects the candidate', async () => {
@@ -253,7 +255,8 @@ describe('spam-aware setupClient swap', () => {
       const budget = { clientId: 'c1', remaining: 3, spentMs: 0, skipped: [] as string[] };
       expect(await (makeService() as any).findSafeSetupBufferCandidate([cand('922')], 'main-session', budget)).toBeNull();
       expect(budget.skipped).toEqual(['922 probe failed: PEER_FLOOD']);
-      expect(bufferClientService.update).not.toHaveBeenCalled();
+      const tomorrow = ClientHelperUtils.toDateString(Date.now() + 24 * 60 * 60 * 1000);
+      expect(bufferClientService.update).toHaveBeenCalledWith('922', { availableDate: tomorrow });
     });
 
     test('REVIEW B1/B2: a busy candidate is skipped without spending budget and flags a retry', async () => {
@@ -526,6 +529,78 @@ describe('spam-aware setupClient swap', () => {
       expect(got.mobile).toBe('905');
       expect(find).not.toHaveBeenCalled();
       expect(warn).toHaveBeenCalledWith('[c1] 1 setup candidate(s) with a non-phone mobile were not checked for parked episodes');
+    });
+  });
+
+  describe('reliability & latency fixes', () => {
+    test('connectFailed and sendFailed bump candidate availableDate by +1 day without throwing on missing/failing update', async () => {
+      const tomorrow = ClientHelperUtils.toDateString(Date.now() + 24 * 60 * 60 * 1000);
+
+      mockProbe
+        .mockResolvedValueOnce({ status: 'unknown', limitedUntil: null, connectFailed: true, error: 'AUTH_KEY_UNREGISTERED' })
+        .mockResolvedValueOnce({ status: 'unknown', limitedUntil: null, sendFailed: true, error: 'PEER_FLOOD' });
+
+      const svc = makeService() as any;
+      const got = await svc.findSafeSetupBufferCandidate(
+        [cand('9190007001', { availableDate: '2026-10-01' }), cand('9190007002', { availableDate: '2099-01-01' })],
+        'main-session',
+      );
+      expect(got).toBeNull();
+      expect(bufferClientService.update).toHaveBeenCalledWith('9190007001', { availableDate: tomorrow });
+      // Never pulls a future availableDate earlier
+      expect(bufferClientService.update).toHaveBeenCalledWith('9190007002', { availableDate: '2099-01-01' });
+
+      // Missing update method or throwing update must never throw out of isSpamSafeForSwap
+      bufferClientService.update = jest.fn().mockRejectedValue(new Error('db down'));
+      mockProbe.mockResolvedValueOnce({ status: 'unknown', limitedUntil: null, connectFailed: true, error: 'TIMEOUT' });
+      await expect(svc.findSafeSetupBufferCandidate([cand('9190007003')], 'main-session')).resolves.toBeNull();
+
+      delete bufferClientService.update;
+      mockProbe.mockResolvedValueOnce({ status: 'unknown', limitedUntil: null, sendFailed: true, error: 'FLOOD_WAIT' });
+      await expect(svc.findSafeSetupBufferCandidate([cand('9190007004')], 'main-session')).resolves.toBeNull();
+    });
+
+    test('recordDeadMainReport preserves deadMain.at for the same mobile and stamps fresh at when mobile changed or missing', async () => {
+      const svc = makeService() as any;
+      const updateOne = jest.fn();
+      svc.clientModel.updateOne = updateOne;
+
+      // Case 1: same mobile already has deadMain.at -> first conditional update matches, second is NOT called
+      updateOne.mockReturnValueOnce({ exec: jest.fn().mockResolvedValue({ matchedCount: 1 }) });
+      await svc.recordDeadMainReport('c1', '911', 'FROZEN_METHOD_INVALID');
+      expect(updateOne).toHaveBeenCalledTimes(1);
+      expect(updateOne).toHaveBeenCalledWith(
+        { clientId: 'c1', mobile: '911', 'deadMain.mobile': '911', 'deadMain.at': { $exists: true, $ne: null } },
+        { $set: { 'deadMain.reason': 'FROZEN_METHOD_INVALID' } },
+      );
+
+      // Case 2: first report or mobile changed -> first conditional update matches 0, second stamps fresh at
+      updateOne.mockReset();
+      updateOne
+        .mockReturnValueOnce({ exec: jest.fn().mockResolvedValue({ matchedCount: 0 }) })
+        .mockReturnValueOnce({ exec: jest.fn().mockResolvedValue({ matchedCount: 1 }) });
+      await svc.recordDeadMainReport('c1', '912', 'AUTH_KEY_UNREGISTERED');
+      expect(updateOne).toHaveBeenCalledTimes(2);
+      expect(updateOne.mock.calls[1]).toEqual([
+        { clientId: 'c1', mobile: '912' },
+        { $set: { deadMain: { mobile: '912', reason: 'AUTH_KEY_UNREGISTERED', at: expect.any(Date) } } },
+      ]);
+    });
+
+    test('Swap started notify is non-blocking so a slow Telegram bot API never stalls handleSetupClient', async () => {
+      const { sendBotNotice } = jest.requireMock('../../../utils/bot-notice');
+      sendBotNotice.mockImplementation(() => new Promise(() => undefined)); // hangs forever
+      bufferClientService.executeQuery.mockResolvedValue([cand('9190008001')]);
+      mockProbe.mockResolvedValueOnce({ status: 'free', limitedUntil: null });
+      const svc = makeService() as any;
+
+      const res = await svc.handleSetupClient('c1', { days: 0, archiveOld: false, formalities: false, reason: 'x' });
+      expect(res).toMatchObject({ status: 'swapped', newMobile: '9190008001' });
+    });
+
+    test('BufferClientSchema declares compound index { clientId, status, inUse, availableDate }', () => {
+      const indexes = BufferClientSchema.indexes().map(([spec]) => spec);
+      expect(indexes).toContainEqual({ clientId: 1, status: 1, inUse: 1, availableDate: 1 });
     });
   });
 });

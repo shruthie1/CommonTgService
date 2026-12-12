@@ -7,6 +7,7 @@ import {
   isValidPushKeys,
 } from '../web-push-crypto';
 import { WebPushService } from '../web-push.service';
+import { PushSubscriptionSchema } from '../schemas/push-subscription.schema';
 import {
   getLocalTimeParts,
   isSubscriptionDue,
@@ -259,6 +260,84 @@ describe('Web Push crypto & reminder scheduling', () => {
     } finally {
       if (prevPub !== undefined) process.env.VAPID_PUBLIC_KEY = prevPub;
       if (prevPriv !== undefined) process.env.VAPID_PRIVATE_KEY = prevPriv;
+    }
+  });
+
+  test('declares compound index { consecutiveFailures, lastSentAt, lastActiveAt } on PushSubscriptionSchema', () => {
+    const indexes = PushSubscriptionSchema.indexes().map(([spec]) => spec);
+    expect(indexes).toContainEqual({ consecutiveFailures: 1, lastSentAt: 1, lastActiveAt: 1 });
+  });
+
+  test('logs a warning and skips dispatch when VAPID config is null', async () => {
+    const svc = new WebPushService({} as any);
+    jest.spyOn(svc, 'getVapidConfig').mockResolvedValue(null);
+    const warnSpy = jest.spyOn((svc as any).logger, 'warn').mockImplementation(() => undefined);
+
+    const summary = await svc.dispatchDueReminders();
+    expect(summary).toEqual({ scanned: 0, sent: 0, removed: 0, skipped: 0 });
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('VAPID'));
+  });
+
+  test('dispatches due reminders with bounded concurrency (<= 10 in flight) and respects sendLimit', async () => {
+    const key = createECDH('prime256v1');
+    key.generateKeys();
+    const prevPub = process.env.VAPID_PUBLIC_KEY;
+    const prevPriv = process.env.VAPID_PRIVATE_KEY;
+    process.env.VAPID_PUBLIC_KEY = toBase64Url(key.getPublicKey());
+    process.env.VAPID_PRIVATE_KEY = toBase64Url(key.getPrivateKey());
+
+    try {
+      const now = Date.UTC(2026, 11, 12, 8, 0, 0); // 13:30 IST
+      const validKeys = {
+        p256dh: toBase64Url(key.getPublicKey()),
+        auth: toBase64Url(randomBytes(16)),
+      };
+      const rows = Array.from({ length: 25 }, (_, i) => ({
+        _id: String(i + 1).padStart(3, '0'),
+        endpoint: `https://fcm.googleapis.com/fcm/send/sub-${i}`,
+        clientId: 'shruthi1',
+        clientName: 'Shruthi',
+        timezone: 'Asia/Kolkata',
+        chatUrl: '/chat',
+        lastActiveAt: now - 86_400_000,
+        lastSentAt: 0,
+        lastSentLocalDate: '',
+        consecutiveFailures: 0,
+        keys: validKeys,
+      }));
+
+      const mockModel = {
+        find(query: any) {
+          const gt = query?._id?.$gt;
+          const filtered = gt ? rows.filter((r) => r._id > gt) : rows;
+          return {
+            sort() { return this; },
+            limit(n: number) { this._slice = filtered.slice(0, n); return this; },
+            lean() { return Promise.resolve(this._slice); },
+          };
+        },
+        updateOne: jest.fn().mockResolvedValue({}),
+        deleteOne: jest.fn().mockResolvedValue({}),
+      } as any;
+
+      const svc = new WebPushService(mockModel);
+      let active = 0;
+      let maxActive = 0;
+      jest.spyOn(svc, 'sendOne').mockImplementation(async () => {
+        active += 1;
+        if (active > maxActive) maxActive = active;
+        await new Promise((r) => setTimeout(r, 15));
+        active -= 1;
+        return { ok: true, status: 201 };
+      });
+
+      const summary = await svc.dispatchDueReminders(now, 15, 25);
+      expect(summary).toEqual({ scanned: 25, sent: 15, removed: 0, skipped: 0 });
+      expect(maxActive).toBeGreaterThan(1);
+      expect(maxActive).toBeLessThanOrEqual(10);
+    } finally {
+      process.env.VAPID_PUBLIC_KEY = prevPub;
+      process.env.VAPID_PRIVATE_KEY = prevPriv;
     }
   });
 });

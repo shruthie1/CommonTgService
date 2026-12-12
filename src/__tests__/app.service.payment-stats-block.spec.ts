@@ -5,16 +5,18 @@ jest.mock('../utils/redisClient', () => ({ RedisClient: { getClient: jest.fn(() 
 
 const DAY = 24 * 60 * 60 * 1000;
 
-/** getPaymentStats with the other-persona rows given (query1 = paid rows, query2 = all rows). */
+/** getPaymentStats with the other-persona rows given (single query for all other-persona rows). */
 async function stats(rows: Array<Record<string, unknown>>) {
+  const executeQuery = jest.fn(async () => rows);
   const service: any = Object.assign(Object.create(AppService.prototype), {
     userDataService: {
-      executeQuery: jest.fn(async (query: Record<string, unknown>) => ('payAmount' in query ? [] : rows)),
+      executeQuery,
       update: jest.fn().mockResolvedValue(undefined),
     },
     logger: { warn: jest.fn(), error: jest.fn(), log: jest.fn() },
   });
-  return service.getPaymentStats('12345', 'own');
+  const result = await service.getPaymentStats('12345', 'own');
+  return { ...result, _executeQueryCalls: executeQuery.mock.calls.length };
 }
 
 describe('getPaymentStats canCall: blocked on another persona', () => {
@@ -28,5 +30,19 @@ describe('getPaymentStats canCall: blocked on another persona', () => {
     const now = Date.now();
     expect((await stats([{ profile: 'other', canReply: 1, lastMsgTimeStamp: now, callTime: now }])).canCall).toBe(true);
     expect((await stats([])).canCall).toBe(true);
+  });
+
+  it('counts paid rows (payAmount >= 10) in a single Mongo query round-trip', async () => {
+    const now = Date.now();
+    const res = await stats([
+      { profile: 'p1', payAmount: 10, canReply: 1, callTime: 0, videos: [] },
+      { profile: 'p2', payAmount: 50, canReply: 1, callTime: now, videos: [] },
+      { profile: 'p3', payAmount: 9, canReply: 1, callTime: 0, videos: [] },
+      { profile: 'p4', payAmount: 0, canReply: 1, callTime: 0, videos: [] },
+      { profile: 'p5', payAmount: null, canReply: 1, callTime: 0, videos: [] },
+      { profile: 'p6', canReply: 1, callTime: 0, videos: [] },
+    ]);
+    expect(res.paid).toBe(2);
+    expect(res._executeQueryCalls).toBe(1);
   });
 });

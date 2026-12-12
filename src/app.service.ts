@@ -493,22 +493,14 @@ export class AppService implements OnModuleInit, OnModuleDestroy {
     const threeDaysAgo = Date.now() - 3 * 24 * 60 * 60 * 1000;
 
     try {
-      const query1 = {
-        chatId,
-        profile: { $exists: true, $ne: profile },
-        payAmount: { $gte: 10 },
-      };
-      const query2 = { chatId, profile: { $exists: true, $ne: profile } };
+      const query = { chatId, profile: { $exists: true, $ne: profile } };
+      const docs = await this.userDataService.executeQuery(query);
 
-      const document = await this.userDataService.executeQuery(query1);
-      const document2 = await this.userDataService.executeQuery(query2);
-
-      if (document.length > 0) {
-        resp.paid = document.length;
-      }
-
-      if (document2.length > 0) {
-        for (const doc of document2) {
+      if (docs.length > 0) {
+        for (const doc of docs) {
+          if ((doc.payAmount ?? 0) >= 10) {
+            resp.paid++;
+          }
           // Owner rule (2026-10-21): blocked on any other persona = no call, however old the block.
           if (doc.canReply == 0) {
             resp.canCall = false;

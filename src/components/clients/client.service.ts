@@ -907,10 +907,20 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
    */
   private async recordDeadMainReport(clientId: string, mobile: string, reason?: string): Promise<void> {
     if (!reason || !isDeadSwapReason(reason) || reason.startsWith(DEAD_MAIN_RESCUE_REASON)) return;
+    const trimmedReason = reason.substring(0, 200);
     try {
+      // Preserve existing deadMain.at when the same mobile is already recorded so repeated
+      // /setupClient retries do not keep pushing out the 35-min rescue timer.
+      const preserved = await this.clientModel.updateOne(
+        { clientId, mobile, 'deadMain.mobile': mobile, 'deadMain.at': { $exists: true, $ne: null } },
+        { $set: { 'deadMain.reason': trimmedReason } },
+      ).exec();
+      if (preserved && typeof preserved.matchedCount === 'number' && preserved.matchedCount > 0) {
+        return;
+      }
       await this.clientModel.updateOne(
         { clientId, mobile },
-        { $set: { deadMain: { mobile, reason: reason.substring(0, 200), at: new Date() } } },
+        { $set: { deadMain: { mobile, reason: trimmedReason, at: new Date() } } },
       ).exec();
     } catch (error) {
       this.logger.warn(`[${clientId}] Could not record the dead-main report: ${parseError(error, '', false).message}`);
@@ -1164,7 +1174,9 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
         { availableDate: 1, createdAt: 1 },
         SETUP_SCAN_LIMIT,
       );
-      const futureCandidateBufferClients = r3Mode === 'off' ? futureScanned : await this.recheckSpamEligible(r3Mode, futureScanned);
+      const triedDueMobiles = new Set(candidateBufferClients.map((c) => c.mobile));
+      const futureCandidateBufferClients = (r3Mode === 'off' ? futureScanned : await this.recheckSpamEligible(r3Mode, futureScanned))
+        .filter((c) => !triedDueMobiles.has(c.mobile));
       fallbackBudget = newProbeBudget();
       // Rescue tier: an open parked episode does not exclude (P4 verification fix 2).
       newBufferClient = await this.pickMainCandidate('own_future', futureCandidateBufferClients, existingClient.session, fallbackBudget, tier1Accept, 'allow');
@@ -1334,7 +1346,7 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
         },
       );
       if (degradedPlan) this.degradedPlans.set(planKey, degradedPlan);
-      await this.notify({
+      void this.notify({
         title: 'Swap started',
         fields: [
           { label: 'Client ID', value: clientId },
@@ -1344,7 +1356,7 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
           ...(degradedPlan ? [{ label: 'Degraded tier', value: String(degradedPlan.markerTier ?? `${degradedPlan.pickTier} (meets tier-1 rules)`), code: false }] : []),
         ],
         tables: this.probeSkipTables(probeBudget, fallbackBudget, degradedBudget === probeBudget ? undefined : degradedBudget),
-      });
+      }).catch((err) => this.logger.warn('Failed to send notification', err instanceof Error ? err.message : String(err)));
       this.logger.debug(`[${clientId}] Active client setup registered`, {
         existingMobile: maskMobile(existingClientMobile),
         newMobile: maskMobile(newBufferClient.mobile),
@@ -1437,7 +1449,6 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
       days,
       setupMobile: maskMobile(setupMobile || newMobile),
     });
-    await sleep(2000);
     const existingClient = await this.findOne(clientId);
     if (!existingClient) throw new NotFoundException(`Client ${clientId} not found`);
     let newTelegramClient: TelegramManager;
@@ -1510,7 +1521,8 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
       // Use the username already set during warmup — no Telegram API call needed
       const updatedUsername = bufferDoc?.username || me.username;
       this.logger.info(`[${clientId}] Using pre-set buffer username: @${updatedUsername} (current TG: @${me.username})`);
-      await this.notify({ title: 'Cutover username', fields: [{ label: 'Client ID', value: clientId }, { label: 'New mobile', value: newMobile }, { label: 'Username', value: updatedUsername ? `@${updatedUsername}` : undefined }] });
+      void this.notify({ title: 'Cutover username', fields: [{ label: 'Client ID', value: clientId }, { label: 'New mobile', value: newMobile }, { label: 'Username', value: updatedUsername ? `@${updatedUsername}` : undefined }] })
+        .catch((err) => this.logger.warn('Failed to send notification', err instanceof Error ? err.message : String(err)));
       if (!newSession?.trim()) {
         throw new BadRequestException(`Invalid replacement session for ${newMobile}`);
       }
@@ -1629,7 +1641,8 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
 
     const cleanUpdateDto: Mutable<UpdateClientDto> = this.cleanUpdateObject(updateClientDto);
     cleanUpdateDto.mobile = this.canonicalMobile(cleanUpdateDto.mobile!);
-    await this.notifyClientUpdate(clientId);
+    void this.notifyClientUpdate(clientId)
+      .catch((err) => this.logger.warn('Failed to send notification', err instanceof Error ? err.message : String(err)));
 
     // A degraded pick stamps clients.degraded; any other cutover (tier 1, or a pick that meets
     // tier-1 rules: markerTier null) clears it.
@@ -2459,12 +2472,18 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
       // Connected but could not even message SpamBot (PEER_FLOOD, FLOOD_WAIT, auth errors): not safe.
       this.logger.warn(`[${budget.clientId}] Skipping setup candidate ${maskMobile(candidate.mobile)}: SpamBot probe send failed (${result.error || 'unknown error'})`);
       budget.skipped.push(`${candidate.mobile} probe failed: ${(result.error || 'unknown error').slice(0, 60)}`);
+      if (!accept.limited && !accept.harsh) {
+        await this.deferBrokenProbeCandidate(budget.clientId, candidate);
+      }
       return false;
     }
     if (result.status === 'unknown' && result.connectFailed) {
       // Could not even connect the account: treat like unsafe (it could not serve as a live account either).
       this.logger.warn(`[${budget.clientId}] Skipping setup candidate ${maskMobile(candidate.mobile)}: SpamBot probe could not connect (${result.error || 'unknown error'})`);
       budget.skipped.push(`${candidate.mobile} connect failed`);
+      if (!accept.limited && !accept.harsh) {
+        await this.deferBrokenProbeCandidate(budget.clientId, candidate);
+      }
       return false;
     }
     if (result.status === 'unknown') {
@@ -2518,6 +2537,26 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
     this.logger.log(swapCandidateLogLine('skip', budget.clientId, { reason: result.status, mobile: last4(candidate.mobile) }));
     budget.skipped.push(`${candidate.mobile} ${detail}`);
     return false;
+  }
+
+  /**
+   * Best-effort push of a broken probe candidate's availableDate by +1 day so subsequent
+   * setupClient retries advance past it instead of re-probing the same 3 accounts forever.
+   * Only ever pushes availableDate later, never earlier.
+   */
+  private async deferBrokenProbeCandidate(
+    clientId: string,
+    candidate: { mobile: string; availableDate?: string },
+  ): Promise<void> {
+    try {
+      const nextDate = ClientHelperUtils.toDateString(Date.now() + 24 * 60 * 60 * 1000);
+      const availableDate = candidate.availableDate && candidate.availableDate > nextDate
+        ? candidate.availableDate
+        : nextDate;
+      await this.bufferClientService?.update?.(candidate.mobile, { availableDate });
+    } catch (error) {
+      this.logger.warn(`[${clientId}] Failed to defer broken probe candidate ${maskMobile(candidate.mobile)}: ${parseError(error, '', false).message}`);
+    }
   }
 
   /** Tier-1 eligibility for `clientId`'s own pool (also tier 2 on a sibling's pool). No availableDate. */

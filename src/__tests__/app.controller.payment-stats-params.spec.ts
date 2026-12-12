@@ -50,24 +50,20 @@ describe('GET /paymentstats query params', () => {
     jest.spyOn(console, 'log').mockImplementation(() => undefined);
     executeQuery.mockReset();
     update.mockReset().mockResolvedValue(undefined);
-    executeQuery.mockImplementation(async (q: Record<string, unknown>) => {
-      if ('payAmount' in q) return [{ profile: 'kavya', chatId: '12345', payAmount: 50 }];
-      return [
-        { profile: 'kavya', chatId: '12345', canReply: 1, callTime: NOW - DAY, demoGiven: true, secondShow: true, fullShow: false, videos: [1, 1012] },
-        { profile: 'nidhi', chatId: '12345', canReply: 0, callTime: NOW - 10 * DAY, lastMsgTimeStamp: NOW - 25 * DAY, videos: [3] },
-      ];
-    });
+    executeQuery.mockImplementation(async () => [
+      { profile: 'kavya', chatId: '12345', payAmount: 50, canReply: 1, callTime: NOW - DAY, demoGiven: true, secondShow: true, fullShow: false, videos: [1, 1012] },
+      { profile: 'nidhi', chatId: '12345', canReply: 0, callTime: NOW - 10 * DAY, lastMsgTimeStamp: NOW - 25 * DAY, videos: [3] },
+    ]);
   });
 
   afterEach(() => jest.restoreAllMocks());
 
-  it('valid call: response bytes unchanged, both filters scoped to chatId and other personas', async () => {
+  it('valid call: response bytes unchanged, single filter scoped to chatId and other personas', async () => {
     const res = await request(app.getHttpServer()).get('/paymentstats?chatId=12345&profile=shruthi');
     expect(res.status).toBe(200);
     // Captured from HEAD (before the param check) — must stay byte-identical.
     expect(res.text).toBe('{"paid":1,"demoGiven":1,"secondShow":1,"fullShow":0,"latestCallTime":1799913600000,"canCall":false,"videos":[1,1012]}');
     expect(executeQuery.mock.calls.map((c) => c[0])).toEqual([
-      { chatId: '12345', profile: { $exists: true, $ne: 'shruthi' }, payAmount: { $gte: 10 } },
       { chatId: '12345', profile: { $exists: true, $ne: 'shruthi' } },
     ]);
     // Owner decision 2026-11-08 (item 7): read-only. The 25-day-stale 'nidhi' row is no longer reset.

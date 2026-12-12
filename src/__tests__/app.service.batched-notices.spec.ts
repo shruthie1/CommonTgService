@@ -147,7 +147,6 @@ describe('AppService batched notices', () => {
       const service = makeService([], {
         userDataService: {
           executeQuery: jest.fn()
-            .mockResolvedValueOnce([])
             .mockResolvedValueOnce([stale('p1'), stale('p2'), stale('p3')]),
           update,
         },
