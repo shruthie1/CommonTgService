@@ -38,6 +38,7 @@ const ORIGIN_ONLY_PATHS: RegExp[] = [
     /^\/timestamps(?:$|[/?])/i,
     /^\/folders(?:$|[/?])/i,
     /^\/tgsignup(?:$|[/?])/i,
+    /^\/push(?:$|[/?])/i,
 ];
 
 /**

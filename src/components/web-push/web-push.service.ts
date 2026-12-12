@@ -1,0 +1,232 @@
+import { Injectable, Logger } from '@nestjs/common';
+import { InjectModel } from '@nestjs/mongoose';
+import { Model } from 'mongoose';
+import axios from 'axios';
+import {
+  PushSubscriptionDocument,
+  PushSubscriptionRecord,
+} from './schemas/push-subscription.schema';
+import {
+  VapidConfig,
+  buildVapidAuthHeader,
+  encryptWebPushPayload,
+  isAllowedPushEndpoint,
+  isValidPushKeys,
+} from './web-push-crypto';
+import {
+  isSubscriptionDue,
+  pickIndianReminderMessage,
+} from './push-messages';
+
+export interface SubscribePayload {
+  clientId: string;
+  clientName?: string;
+  timezone?: string;
+  chatUrl?: string;
+  subscription: {
+    endpoint: string;
+    keys: {
+      p256dh: string;
+      auth: string;
+    };
+  };
+}
+
+@Injectable()
+export class WebPushService {
+  private readonly logger = new Logger(WebPushService.name);
+
+  constructor(
+    @InjectModel(PushSubscriptionRecord.name)
+    private readonly pushModel: Model<PushSubscriptionDocument>,
+  ) {}
+
+  getVapidConfig(): VapidConfig | null {
+    const publicKey = (process.env.VAPID_PUBLIC_KEY || '').trim();
+    const privateKey = (process.env.VAPID_PRIVATE_KEY || '').trim();
+    const subject = (process.env.VAPID_SUBJECT || 'mailto:support@paidgirls.site').trim();
+    if (!publicKey || !privateKey) return null;
+    return { publicKey, privateKey, subject };
+  }
+
+  getVapidPublicKey(): string | null {
+    return this.getVapidConfig()?.publicKey ?? null;
+  }
+
+  async upsertSubscription(body: SubscribePayload): Promise<{ ok: boolean }> {
+    const endpoint = (body?.subscription?.endpoint || '').trim();
+    const p256dh = (body?.subscription?.keys?.p256dh || '').trim();
+    const auth = (body?.subscription?.keys?.auth || '').trim();
+    const clientId = (body?.clientId || '').trim().toLowerCase();
+
+    if (!endpoint || !p256dh || !auth || !clientId) {
+      return { ok: false };
+    }
+    if (!isAllowedPushEndpoint(endpoint) || !isValidPushKeys({ p256dh, auth })) {
+      return { ok: false };
+    }
+
+    const clientName = (body.clientName || clientId).trim();
+    const timezone = (body.timezone || 'Asia/Kolkata').trim();
+    const chatUrl = (body.chatUrl || '/chat').trim();
+
+    await this.pushModel.updateOne(
+      { endpoint, clientId },
+      {
+        $set: {
+          clientName,
+          keys: { p256dh, auth },
+          timezone,
+          chatUrl,
+          lastActiveAt: Date.now(),
+          consecutiveFailures: 0,
+        },
+        $setOnInsert: {
+          lastSentAt: 0,
+          lastSentLocalDate: '',
+        },
+      },
+      { upsert: true },
+    );
+
+    return { ok: true };
+  }
+
+  async removeSubscription(endpoint: string, clientId?: string): Promise<{ ok: boolean }> {
+    const cleanEndpoint = (endpoint || '').trim();
+    if (!cleanEndpoint) return { ok: false };
+    const filter: Record<string, string> = { endpoint: cleanEndpoint };
+    if (clientId) filter.clientId = clientId.trim().toLowerCase();
+    await this.pushModel.deleteMany(filter);
+    return { ok: true };
+  }
+
+  async sendOne(
+    sub: PushSubscriptionRecord,
+    payload: { title: string; body: string; icon?: string; url: string; tag: string },
+    vapid: VapidConfig,
+  ): Promise<{ ok: boolean; status?: number; gone?: boolean }> {
+    if (!isAllowedPushEndpoint(sub.endpoint) || !isValidPushKeys(sub.keys)) {
+      this.logger.warn(`Removing invalid push subscription for ${sub.clientId}`);
+      return { ok: false, gone: true };
+    }
+
+    try {
+      const encrypted = encryptWebPushPayload(JSON.stringify(payload), sub.keys);
+      const authHeader = buildVapidAuthHeader(sub.endpoint, vapid);
+
+      const resp = await axios.post(sub.endpoint, encrypted, {
+        headers: {
+          Authorization: authHeader,
+          'Content-Encoding': 'aes128gcm',
+          'Content-Type': 'application/octet-stream',
+          TTL: '21600',
+          Urgency: 'normal',
+        },
+        timeout: 15_000,
+        maxRedirects: 0,
+        validateStatus: () => true,
+      });
+
+      if (resp.status >= 200 && resp.status < 300) {
+        return { ok: true, status: resp.status };
+      }
+      const gone = resp.status === 404 || resp.status === 410;
+      return { ok: false, status: resp.status, gone };
+    } catch (error) {
+      this.logger.warn(`Push send failed for ${sub.clientId}: ${(error as Error)?.message}`);
+      return { ok: false };
+    }
+  }
+
+  async dispatchDueReminders(nowMs = Date.now(), sendLimit = 250, pageSize = 250): Promise<{
+    scanned: number;
+    sent: number;
+    removed: number;
+    skipped: number;
+  }> {
+    const vapid = this.getVapidConfig();
+    if (!vapid) {
+      return { scanned: 0, sent: 0, removed: 0, skipped: 0 };
+    }
+
+    const cutoff = nowMs - 6 * 60 * 60 * 1000;
+    let scanned = 0;
+    let sent = 0;
+    let removed = 0;
+    let skipped = 0;
+    let lastId: unknown = null;
+
+    while (sent < sendLimit) {
+      const query: Record<string, unknown> = {
+        lastActiveAt: { $lte: cutoff },
+        lastSentAt: { $lte: cutoff },
+        consecutiveFailures: { $lt: 4 },
+      };
+      if (lastId !== null) {
+        query._id = { $gt: lastId };
+      }
+
+      const candidates = await this.pushModel
+        .find(query)
+        .sort({ _id: 1 })
+        .limit(pageSize)
+        .lean();
+
+      if (candidates.length === 0) break;
+      lastId = candidates[candidates.length - 1]._id;
+      scanned += candidates.length;
+
+      for (const sub of candidates) {
+        if (sent >= sendLimit) break;
+
+        const { due, local } = isSubscriptionDue(sub, nowMs);
+        if (!due) {
+          skipped += 1;
+          continue;
+        }
+
+        const body = pickIndianReminderMessage(local.hour);
+        const result = await this.sendOne(
+          sub,
+          {
+            title: sub.clientName || sub.clientId,
+            body,
+            url: sub.chatUrl || '/chat',
+            tag: `chat-${sub.clientId}`,
+          },
+          vapid,
+        );
+
+        if (result.ok) {
+          sent += 1;
+          await this.pushModel.updateOne(
+            { _id: sub._id },
+            {
+              $set: {
+                lastSentAt: nowMs,
+                lastSentLocalDate: local.localDate,
+                consecutiveFailures: 0,
+              },
+            },
+          );
+        } else if (result.gone) {
+          removed += 1;
+          await this.pushModel.deleteOne({ _id: sub._id });
+        } else {
+          await this.pushModel.updateOne(
+            { _id: sub._id },
+            { $inc: { consecutiveFailures: 1 } },
+          );
+        }
+      }
+
+      if (candidates.length < pageSize) break;
+    }
+
+    if (sent > 0 || removed > 0) {
+      this.logger.log(`web-push reminders: scanned=${scanned} sent=${sent} removed=${removed} skipped=${skipped}`);
+    }
+    return { scanned, sent, removed, skipped };
+  }
+}

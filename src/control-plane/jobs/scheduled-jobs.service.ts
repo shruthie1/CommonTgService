@@ -22,6 +22,7 @@ import { AnalyticsHealthCheck } from '../../components/daily-analytics/analytics
 import { PoolSnapshotWriter } from '../../components/monitor/pool-snapshot.writer';
 import { PaymentHealthService } from '../../components/payment-health/payment-health.service';
 import { ClientChannelPostsService } from '../../components/client-channels/client-channel-posts.service';
+import { WebPushService } from '../../components/web-push/web-push.service';
 
 const IST = 'Asia/Kolkata';
 /**
@@ -64,6 +65,7 @@ export class ScheduledJobsService implements OnModuleInit, OnModuleDestroy {
     private readonly poolSnapshot: PoolSnapshotWriter,
     @Optional() private readonly paymentHealth?: PaymentHealthService,
     @Optional() private readonly channelPosts?: ClientChannelPostsService,
+    @Optional() private readonly webPushService?: WebPushService,
   ) {}
 
   onModuleInit(): void {
@@ -111,6 +113,10 @@ export class ScheduledJobsService implements OnModuleInit, OnModuleDestroy {
 
     this.register('cms-client-channel-posts', '*/10 * * * *', async () => {
       await this.channelPosts?.runDuePosts();
+    });
+
+    this.register('cms-web-push-reminders', '15 * * * *', async () => {
+      await this.webPushService?.dispatchDueReminders();
     });
 
     // Run buffer warmup advancement 4× daily (was once) at spread, non-round IST times so no

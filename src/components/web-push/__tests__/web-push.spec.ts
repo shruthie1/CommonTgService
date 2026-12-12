@@ -1,0 +1,215 @@
+import { createECDH, randomBytes } from 'crypto';
+import {
+  buildVapidAuthHeader,
+  encryptWebPushPayload,
+  isAllowedPushEndpoint,
+  isValidPushKeys,
+} from '../web-push-crypto';
+import { WebPushService } from '../web-push.service';
+import {
+  getLocalTimeParts,
+  isSubscriptionDue,
+  pickIndianReminderMessage,
+} from '../push-messages';
+
+function toBase64Url(buf: Buffer): string {
+  return buf.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+describe('Web Push crypto & reminder scheduling', () => {
+  test('builds valid RFC 8292 VAPID ES256 Authorization header', () => {
+    const ecdh = createECDH('prime256v1');
+    ecdh.generateKeys();
+    const pub = toBase64Url(ecdh.getPublicKey());
+    const priv = toBase64Url(ecdh.getPrivateKey());
+
+    const header = buildVapidAuthHeader(
+      'https://fcm.googleapis.com/fcm/send/sample-token',
+      { publicKey: pub, privateKey: priv, subject: 'mailto:test@paidgirls.site' },
+      1_700_000_000,
+    );
+
+    expect(header.startsWith('vapid t=')).toBe(true);
+    expect(header).toContain(`, k=${pub}`);
+    const jwt = header.slice('vapid t='.length).split(',')[0];
+    expect(jwt.split('.').length).toBe(3);
+  });
+
+  test('encrypts Web Push payload into RFC 8291 aes128gcm binary frame', () => {
+    const clientEcdh = createECDH('prime256v1');
+    clientEcdh.generateKeys();
+    const p256dh = toBase64Url(clientEcdh.getPublicKey());
+    const auth = toBase64Url(randomBytes(16));
+
+    const frame = encryptWebPushPayload(
+      JSON.stringify({ title: 'Shruthi', body: 'Heyy, free ho abhi? 😊' }),
+      { p256dh, auth },
+    );
+
+    // Header: 16B salt + 4B rs + 1B idlen (65) + 65B pubkey = 86B, plus ciphertext + 16B tag
+    expect(frame.length).toBeGreaterThan(86 + 16);
+    expect(frame.readUInt32BE(16)).toBe(4096);
+    expect(frame[20]).toBe(65);
+    expect(frame[21]).toBe(0x04);
+  });
+
+  test('enforces waking hours (10:00-22:59 local), 6h activity gap, and max 1 notification per client per local day', () => {
+    // 2026-12-12 08:00 UTC = 13:30 IST (waking), 03:00 America/New_York (sleeping)
+    const nowMs = Date.UTC(2026, 11, 12, 8, 0, 0);
+    const eightHoursAgo = nowMs - 8 * 60 * 60 * 1000;
+    const twoHoursAgo = nowMs - 2 * 60 * 60 * 1000;
+
+    // Eligible in IST
+    const istDue = isSubscriptionDue(
+      { timezone: 'Asia/Kolkata', lastActiveAt: eightHoursAgo, lastSentAt: 0, lastSentLocalDate: '' },
+      nowMs,
+    );
+    expect(istDue.due).toBe(true);
+    expect(istDue.local.hour).toBe(13);
+    expect(istDue.local.localDate).toBe('2026-12-12');
+
+    // Blocked in sleeping timezone (03:00 New York)
+    const nySleeping = isSubscriptionDue(
+      { timezone: 'America/New_York', lastActiveAt: eightHoursAgo, lastSentAt: 0, lastSentLocalDate: '' },
+      nowMs,
+    );
+    expect(nySleeping.due).toBe(false);
+
+    // Blocked when already sent today for this client
+    const alreadySentToday = isSubscriptionDue(
+      { timezone: 'Asia/Kolkata', lastActiveAt: eightHoursAgo, lastSentAt: eightHoursAgo, lastSentLocalDate: '2026-12-12' },
+      nowMs,
+    );
+    expect(alreadySentToday.due).toBe(false);
+
+    // Blocked when user was active < 6h ago
+    const recentlyActive = isSubscriptionDue(
+      { timezone: 'Asia/Kolkata', lastActiveAt: twoHoursAgo, lastSentAt: 0, lastSentLocalDate: '' },
+      nowMs,
+    );
+    expect(recentlyActive.due).toBe(false);
+  });
+
+  test('falls back to Asia/Kolkata on invalid timezone and picks casual Indian-style copy', () => {
+    const nowMs = Date.UTC(2026, 11, 12, 14, 0, 0); // 19:30 IST
+    const local = getLocalTimeParts('Invalid/Zone', nowMs);
+    expect(local.hour).toBe(19);
+
+    const dayMsg = pickIndianReminderMessage(13, () => 0);
+    const eveMsg = pickIndianReminderMessage(18, () => 0);
+    const nightMsg = pickIndianReminderMessage(21, () => 0);
+    expect(dayMsg.length).toBeGreaterThan(5);
+    expect(eveMsg.length).toBeGreaterThan(5);
+    expect(nightMsg.length).toBeGreaterThan(5);
+  });
+
+  test('blocks non-push / internal SSRF endpoints and malformed keys', () => {
+    expect(isAllowedPushEndpoint('https://fcm.googleapis.com/fcm/send/abc')).toBe(true);
+    expect(isAllowedPushEndpoint('https://web.push.apple.com/Q123')).toBe(true);
+    expect(isAllowedPushEndpoint('http://127.0.0.1:5001/internal')).toBe(false);
+    expect(isAllowedPushEndpoint('https://127.0.0.1/internal')).toBe(false);
+    expect(isAllowedPushEndpoint('https://evil.example.com/hook')).toBe(false);
+
+    expect(isValidPushKeys({ p256dh: 'bad', auth: 'bad' })).toBe(false);
+  });
+
+  test('isolates malformed stored records and paginates past sleeping subscriptions', async () => {
+    const key = createECDH('prime256v1');
+    key.generateKeys();
+    const prevPub = process.env.VAPID_PUBLIC_KEY;
+    const prevPriv = process.env.VAPID_PRIVATE_KEY;
+    process.env.VAPID_PUBLIC_KEY = toBase64Url(key.getPublicKey());
+    process.env.VAPID_PRIVATE_KEY = toBase64Url(key.getPrivateKey());
+
+    try {
+      const now = Date.UTC(2026, 11, 12, 8, 0, 0); // 13:30 IST, 03:00 NY
+      const validKeys = {
+        p256dh: toBase64Url(key.getPublicKey()),
+        auth: toBase64Url(randomBytes(16)),
+      };
+      const rows = [
+        {
+          _id: '001',
+          endpoint: 'https://fcm.googleapis.com/fcm/send/poison',
+          clientId: 'shruthi1',
+          clientName: 'Shruthi',
+          timezone: 'Asia/Kolkata',
+          chatUrl: '/chat',
+          lastActiveAt: now - 86_400_000,
+          lastSentAt: 0,
+          lastSentLocalDate: '',
+          consecutiveFailures: 0,
+          keys: { p256dh: 'invalid', auth: 'invalid' },
+        },
+        {
+          _id: '002',
+          endpoint: 'https://fcm.googleapis.com/fcm/send/sleeping',
+          clientId: 'shruthi1',
+          clientName: 'Shruthi',
+          timezone: 'America/New_York',
+          chatUrl: '/chat',
+          lastActiveAt: now - 86_400_000,
+          lastSentAt: 0,
+          lastSentLocalDate: '',
+          consecutiveFailures: 0,
+          keys: validKeys,
+        },
+        {
+          _id: '003',
+          endpoint: 'https://fcm.googleapis.com/fcm/send/eligible',
+          clientId: 'shruthi1',
+          clientName: 'Shruthi',
+          timezone: 'Asia/Kolkata',
+          chatUrl: '/chat',
+          lastActiveAt: now - 86_400_000,
+          lastSentAt: 0,
+          lastSentLocalDate: '',
+          consecutiveFailures: 0,
+          keys: validKeys,
+        },
+      ];
+
+      const deleted: string[] = [];
+      const mockModel = {
+        find(query: any) {
+          const gt = query?._id?.$gt;
+          const filtered = gt ? rows.filter((r) => r._id > gt) : rows;
+          return {
+            sort() {
+              return this;
+            },
+            limit(n: number) {
+              this._slice = filtered.slice(0, n);
+              return this;
+            },
+            lean() {
+              return Promise.resolve(this._slice);
+            },
+          };
+        },
+        updateOne: async () => ({}),
+        deleteOne: async (filter: any) => {
+          deleted.push(filter._id);
+          return {};
+        },
+      } as any;
+
+      const svc = new WebPushService(mockModel);
+      const originalSendOne = svc.sendOne.bind(svc);
+      jest.spyOn(svc, 'sendOne').mockImplementation(async (sub, payload, vapid) => {
+        if (sub.endpoint.endsWith('/poison')) {
+          return originalSendOne(sub, payload, vapid);
+        }
+        return { ok: true, status: 201 };
+      });
+
+      // pageSize=2 forces pagination past the poison + sleeping records to reach '003'
+      const summary = await svc.dispatchDueReminders(now, 10, 2);
+      expect(summary).toEqual({ scanned: 3, sent: 1, removed: 1, skipped: 1 });
+      expect(deleted).toEqual(['001']);
+    } finally {
+      process.env.VAPID_PUBLIC_KEY = prevPub;
+      process.env.VAPID_PRIVATE_KEY = prevPriv;
+    }
+  });
+});
