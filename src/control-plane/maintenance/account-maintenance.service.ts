@@ -1,5 +1,6 @@
+import { retryStatsRequest } from '../../components/Telegram/manager/stats-retry';
 import { Injectable, Logger, Optional } from '@nestjs/common';
-import { sleep, type TotalList } from 'telegram/Helpers';
+import { sleep } from 'telegram/Helpers';
 import { Api } from 'telegram/tl';
 import type { Dialog } from 'telegram/tl/custom/dialog';
 import {
@@ -321,22 +322,38 @@ export class AccountMaintenanceService {
         autoDisconnect: true,
         handler: false,
       });
+      // A transient stats failure must not erase the previously stored field group.
+      // Keep dead-session errors on the same outer retirement path as required fetches.
+      const optionalStats = async <T>(name: string, fetch: () => Promise<T>): Promise<T | undefined> => {
+        try {
+          return await fetch();
+        } catch (error) {
+          const details = parseError(error, name, false);
+          const raw = error as { errorMessage?: string; message?: string };
+          const text = `${details.message} ${raw?.errorMessage ?? ''} ${raw?.message ?? ''}`;
+          if (MAINTENANCE_DEAD_CODES.some(code => containsToken(text, code)) && !containsToken(text, 'INPUT_USER_DEACTIVATED')) {
+            throw error;
+          }
+          this.logger.warn(`Account stats ${name} failed for ${user.mobile}: ${details.message}`);
+          return undefined;
+        }
+      };
       const [
         foreignLastActive,
         me,
         selfMessages,
-        dialogs,
+        dialogCounts,
         contacts,
         hasPassword,
         calls,
       ] = await Promise.all([
         manager.getLastForeignActiveDate(),
         manager.getMe(),
-        manager.getSelfMSgsInfo(),
-        manager.getDialogs({ limit: 5 }),
-        manager.getContacts(),
+        optionalStats('getSelfMSgsInfo', () => manager.getSelfMSgsInfo()),
+        optionalStats('getDialogCounts', () => retryStatsRequest(() => manager.getDialogCounts())),
+        optionalStats('getContacts', () => retryStatsRequest(() => manager.getContacts())),
         manager.hasPassword(),
-        manager.getCallLogStats(),
+        optionalStats('getCallLogStats', () => manager.getCallLogStats()),
       ]);
       // lastActive: write a real foreign-session date when there is one. With no foreign
       // authorization (we hold the only session) or a failed lookup, keep the stored value so the
@@ -351,24 +368,26 @@ export class AccountMaintenanceService {
       await this.usersService.updateByFilter(
         { tgId: user.tgId },
         {
-          contacts: 'savedCount' in contacts ? contacts.savedCount : 0,
-          calls: calls || {
-            incoming: 0,
-            outgoing: 0,
-            totalCalls: 0,
-            video: 0,
-            audio: 0,
-          },
+          ...(contacts && 'contacts' in contacts && Array.isArray(contacts.contacts) ? { contacts: contacts.contacts.length } : {}),
+          ...(calls ? { calls } : {}),
           firstName: me.firstName,
           lastName: me.lastName,
           username: me.username,
-          msgs: selfMessages.total,
-          totalChats: dialogs.total,
-          ownPhotoCount: selfMessages.ownPhotoCount,
-          movieCount: selfMessages.movieCount,
-          otherPhotoCount: selfMessages.otherPhotoCount,
-          otherVideoCount: selfMessages.otherVideoCount,
-          ownVideoCount: selfMessages.ownVideoCount,
+          ...(dialogCounts ? {
+            totalChats: dialogCounts.totalChats,
+            channels: dialogCounts.channels,
+            personalChats: dialogCounts.personalChats,
+          } : {}),
+          ...(selfMessages ? {
+            msgs: selfMessages.total,
+            photoCount: selfMessages.photoCount,
+            videoCount: selfMessages.videoCount,
+            ownPhotoCount: selfMessages.ownPhotoCount,
+            movieCount: selfMessages.movieCount,
+            otherPhotoCount: selfMessages.otherPhotoCount,
+            otherVideoCount: selfMessages.otherVideoCount,
+            ownVideoCount: selfMessages.ownVideoCount,
+          } : {}),
           twoFA: Boolean(hasPassword),
           ...(lastActive ? { lastActive } : {}),
           tgId: me.id.toString(),
@@ -386,7 +405,10 @@ export class AccountMaintenanceService {
           `Online status update failed for ${user.mobile}: ${parseError(statusError, 'UpdateStatus', false).message}`,
         );
       }
-      await this.persistDiscoveredChannels(dialogs);
+      // The full count pass already yields the same first five dialogs used by discovery.
+      // On a failed pass, keep discovery isolated with its original bounded read.
+      const dialogs = dialogCounts?.recentDialogs ?? await optionalStats('getDialogs', () => retryStatsRequest(() => manager.getDialogs({ limit: 5 })));
+      await this.persistDiscoveredChannels(dialogs ?? []);
       const outcome = newEngageOutcome();
       const effectiveLastActive = lastActive ?? user.lastActive;
       if (!isEligibleForChannelEngagement(user.createdAt, effectiveLastActive)) {
@@ -438,7 +460,7 @@ export class AccountMaintenanceService {
   }
 
   private async persistDiscoveredChannels(
-    dialogs: TotalList<Dialog>,
+    dialogs: Dialog[],
   ): Promise<void> {
     const now = Date.now();
     const discovered = await Promise.all(

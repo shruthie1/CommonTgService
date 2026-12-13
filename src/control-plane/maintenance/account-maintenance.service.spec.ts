@@ -10,6 +10,8 @@ import * as authOps from '../../components/Telegram/manager/auth-operations';
 import * as tgConfig from '../../components/Telegram/utils/tg-config';
 
 describe('AccountMaintenanceService lifecycle ownership', () => {
+  beforeEach(() => { jest.useFakeTimers(); jest.setSystemTime(new Date('2026-12-14T00:00:00Z')); });
+  afterEach(() => jest.useRealTimers());
   function createService() {
     const usersService = {
       executeQuery: jest.fn().mockResolvedValue([]),
@@ -148,9 +150,11 @@ describe('AccountMaintenanceService lifecycle ownership', () => {
         getLastActiveTime: jest.fn().mockResolvedValue('2026-10-19'),
         getLastForeignActiveDate: jest.fn().mockResolvedValue('2026-10-19'),
         getMe: jest.fn().mockResolvedValue({ phone: '10000000009', firstName: 'A', lastName: 'B', username: 'u', id: { toString: () => '99' } }),
-        getSelfMSgsInfo: jest.fn().mockResolvedValue({ total: 3, ownPhotoCount: 0, movieCount: 0, otherPhotoCount: 0, otherVideoCount: 0, ownVideoCount: 0 }),
+        getSelfMSgsInfo: jest.fn().mockResolvedValue({ total: 3, photoCount: 5, videoCount: 2, ownPhotoCount: 4, movieCount: 0, otherPhotoCount: 1, otherVideoCount: 0, ownVideoCount: 2 }),
         getDialogs: jest.fn().mockResolvedValue(dialogs),
-        getContacts: jest.fn().mockResolvedValue({ savedCount: 4 }),
+        getDialogCounts: jest.fn().mockResolvedValue({ totalChats: 7, channels: 5, personalChats: 2, recentDialogs: dialogs }),
+        // savedCount is the imported-phonebook tally (0 here); the contact list itself has 4 entries.
+        getContacts: jest.fn().mockResolvedValue({ savedCount: 0, contacts: [{}, {}, {}, {}], users: [] }),
         hasPassword: jest.fn().mockResolvedValue(true),
         getCallLogStats: jest.fn().mockResolvedValue(null),
         setOnlineStatus: jest.fn().mockResolvedValue(undefined),
@@ -177,12 +181,72 @@ describe('AccountMaintenanceService lifecycle ownership', () => {
 
       await (service as any).updateUser({ mobile: '10000000009', tgId: '99' });
 
+      expect(manager.getDialogCounts).toHaveBeenCalledTimes(1);
+      expect(manager.getDialogs).not.toHaveBeenCalled();
       expect(manager.setOnlineStatus).toHaveBeenCalledTimes(1);
       expect(manager.client.sendMessage).not.toHaveBeenCalled();
       expect(usersService.updateByFilter).toHaveBeenCalledWith(
         { tgId: '99' },
         expect.objectContaining({ lastActive: '2026-10-19', totalChats: 7, contacts: 4, twoFA: true, msgs: 3 }),
       );
+    });
+
+    it('writes full dialog counts, the contact-list size and Saved Messages photo/video totals', async () => {
+      const manager = makeManager();
+      const { service, usersService, persist } = setup(manager);
+
+      await (service as any).updateUser({ mobile: '10000000009', tgId: '99' });
+
+      expect(manager.getDialogCounts).toHaveBeenCalledTimes(1);
+      expect(manager.getDialogs).not.toHaveBeenCalled();
+      expect(persist).toHaveBeenCalledWith((await manager.getDialogCounts.mock.results[0].value).recentDialogs);
+      expect(usersService.updateByFilter).toHaveBeenCalledWith(
+        { tgId: '99' },
+        expect.objectContaining({
+          totalChats: 7, channels: 5, personalChats: 2, contacts: 4,
+          photoCount: 5, videoCount: 2, ownPhotoCount: 4, otherPhotoCount: 1, ownVideoCount: 2, otherVideoCount: 0,
+        }),
+      );
+    });
+
+    it.each([
+      ['getSelfMSgsInfo', ['msgs', 'photoCount', 'videoCount', 'ownPhotoCount', 'otherPhotoCount', 'movieCount', 'ownVideoCount', 'otherVideoCount']],
+      ['getDialogCounts', ['totalChats', 'channels', 'personalChats']],
+      ['getContacts', ['contacts']],
+      ['getCallLogStats', ['calls']],
+    ])('isolates %s failure and continues discovery and disconnect', async (method, fields) => {
+      const manager = makeManager({ [method as string]: jest.fn().mockRejectedValue(new Error('temporary stats error')) });
+      const { service, usersService, persist } = setup(manager);
+      const warn = jest.spyOn((service as any).logger, 'warn');
+      await (service as any).updateUser({ mobile: '10000000009', tgId: '99' });
+      const write = usersService.updateByFilter.mock.calls[0][1];
+      expect(write).toMatchObject({ firstName: 'A', twoFA: true, maintenanceFailures: 0 });
+      for (const field of fields) expect(write).not.toHaveProperty(field);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('temporary stats error'));
+      expect(manager.setOnlineStatus).toHaveBeenCalledTimes(1);
+      expect(persist).toHaveBeenCalledTimes(1);
+      expect(connectionManager.unregisterClient).toHaveBeenCalledWith('10000000009');
+      // Check what happens next for the fatal branch of these same fetches too.
+      for (const required of [method as string, 'getMe', 'hasPassword']) {
+        jest.restoreAllMocks();
+        const dead = setup(makeManager({ [required]: jest.fn().mockRejectedValue(new Error('SESSION_REVOKED')) }));
+        await (dead.service as any).updateUser({ mobile: '10000000009', tgId: '99' });
+        expect(dead.usersService.delete).toHaveBeenCalled();
+        expect(dead.usersService.updateByFilter).not.toHaveBeenCalled();
+        expect(dead.persist).not.toHaveBeenCalled();
+        expect(connectionManager.unregisterClient).toHaveBeenCalledWith('10000000009');
+      }
+
+    });
+
+    it('peer deactivation from an optional fetch is not account retirement', async () => {
+      const manager = makeManager({ getContacts: jest.fn().mockRejectedValue(new Error('INPUT_USER_DEACTIVATED')) });
+      const { service, usersService, persist } = setup(manager);
+      await (service as any).updateUser({ mobile: '10000000009', tgId: '99' });
+      expect(usersService.updateByFilter.mock.calls[0][1]).toHaveProperty('msgs', 3);
+      expect(usersService.updateByFilter.mock.calls[0][1]).not.toHaveProperty('contacts');
+      expect(usersService.delete).not.toHaveBeenCalled();
+      expect(persist).toHaveBeenCalled();
     });
 
     it('a failed status call does not fail the refresh or skip channel discovery', async () => {
@@ -198,7 +262,7 @@ describe('AccountMaintenanceService lifecycle ownership', () => {
       expect(connectionManager.unregisterClient).toHaveBeenCalledWith('10000000009');
     });
 
-    const oldCreatedAt = new Date(Date.now() - 40 * 24 * 60 * 60 * 1000);
+    const oldCreatedAt = new Date('2026-11-04T00:00:00Z');
 
     it('engages after discovery and still disconnects', async () => {
       const manager = makeManager();

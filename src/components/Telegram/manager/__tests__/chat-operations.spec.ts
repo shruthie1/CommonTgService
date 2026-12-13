@@ -15,7 +15,7 @@ jest.mock('../helpers', () => ({
 import {
     safeGetEntityById, getMe, getchatId,
     getEntity as opGetEntity, getMessages as opGetMessages, getAllChats,
-    getMessagesNew, getSelfMSgsInfo, getChatStatistics, getMessageStats,
+    getMessagesNew, getSelfMSgsInfo, getDialogCounts, getChatStatistics, getMessageStats,
     getChatMediaCounts, getCallLogStats, getCallLog, getChatCallHistory,
     getChats, updateChatSettings, createChatFolder, getChatFolders,
     getTopPrivateChats, createBot,
@@ -72,6 +72,7 @@ function makePhotoMedia() {
 
 describe('chat-operations', () => {
     beforeEach(() => {
+        jest.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-12-14T00:00:00Z'));
         downloadFileFromUrlMock.mockClear().mockResolvedValue(Buffer.from('data'));
     });
 
@@ -415,50 +416,89 @@ describe('chat-operations', () => {
         test('throws when no client', async () => {
             await expect(getSelfMSgsInfo(makeCtx(null))).rejects.toThrow('Client is not initialized');
         });
-        test('aggregates counts and scans for movies', async () => {
-            const getMessages = jest.fn(async (peer: any, opts: any) => {
-                if (opts.filter instanceof Api.InputMessagesFilterPhotos && opts.fromUser) return { total: 4 };
-                if (opts.filter instanceof Api.InputMessagesFilterPhotos) return { total: 10 };
-                if (opts.filter instanceof Api.InputMessagesFilterVideo && opts.fromUser) return { total: 2 };
-                if (opts.filter instanceof Api.InputMessagesFilterVideo) return { total: 6 };
-                return { total: 50 };
+        function selfCounters(photos: number, videos: number) {
+            return jest.fn(async (req: any) => {
+                if (req instanceof Api.messages.GetSearchCounters) {
+                    // Returned in reverse order: the code must map by filter, not position.
+                    return [
+                        new Api.messages.SearchCounter({ filter: new Api.InputMessagesFilterVideo(), count: videos }),
+                        new Api.messages.SearchCounter({ filter: new Api.InputMessagesFilterPhotos(), count: photos }),
+                    ];
+                }
+                throw new Error('unexpected request');
             });
-            const iterMessages = async function* () {
-                yield { text: 'a 1080p movie' };
-                yield { text: 'hello' };
-            };
-            const ctx = makeCtx({ getMessages, iterMessages });
-            const r = await getSelfMSgsInfo(ctx, 500);
-            expect(r.photoCount).toBe(10);
-            expect(r.videoCount).toBe(6);
-            expect(r.movieCount).toBe(1);
-            expect(r.total).toBe(50);
-            expect(r.otherPhotoCount).toBe(6);
+        }
+        test('batches total counters and reuses movie history total, preserving exact sender counts (six reads to four)', async () => {
+            // Forwarded headers and a limited window cannot define own/other counts.
+            const history: any = [ { text: 'a 1080p movie', fwdFrom: {} }, { text: 'hello' } ];
+            history.total = 5000;
+            const getMessages = jest.fn(async (_peer, options) => {
+                if (options.fromUser) return Object.assign([], { total: options.filter instanceof Api.InputMessagesFilterPhotos ? 3 : 2 });
+                return history;
+            });
+            const invoke = selfCounters(10, 6);
+            const r = await getSelfMSgsInfo(makeCtx({ getMessages, invoke }), 500);
+            expect(invoke).toHaveBeenCalledTimes(1);
+            expect(getMessages).toHaveBeenCalledTimes(3);
+            expect(getMessages.mock.calls.map(c => c[1])).toEqual([
+                expect.objectContaining({ fromUser: 'me', limit: 1 }),
+                expect.objectContaining({ fromUser: 'me', limit: 1 }),
+                { limit: 500 },
+            ]);
+            expect(r).toEqual({ total: 5000, photoCount: 10, videoCount: 6, movieCount: 1,
+                ownPhotoCount: 3, otherPhotoCount: 7, ownVideoCount: 2, otherVideoCount: 4, analyzedMessages: 2 });
+        });
+        test('inexact counters fall back to exact searches; old forwards outside the window retain own/other totals', async () => {
+            const invoke = jest.fn().mockResolvedValue([
+                new Api.messages.SearchCounter({ filter: new Api.InputMessagesFilterPhotos(), count: 999, inexact: true }),
+                new Api.messages.SearchCounter({ filter: new Api.InputMessagesFilterVideo(), count: 6 }),
+            ]);
+            const getMessages = jest.fn(async (_peer, opts) => Object.assign([], {
+                total: opts.fromUser ? (opts.filter instanceof Api.InputMessagesFilterPhotos ? 7 : 4) : opts.filter ? 10 : 1000,
+            }));
+            const result = await getSelfMSgsInfo(makeCtx({ invoke, getMessages }));
+            expect(result).toMatchObject({ total: 1000, photoCount: 10, videoCount: 6, ownPhotoCount: 7, ownVideoCount: 4, otherPhotoCount: 3, otherVideoCount: 2 });
+            expect(invoke).toHaveBeenCalledTimes(1);
+            expect(getMessages).toHaveBeenCalledTimes(4);
         });
         test('rethrows on error', async () => {
             const getMessages = jest.fn().mockImplementation(() => { throw new Error('boom'); });
-            const ctx = makeCtx({ getMessages, iterMessages: async function* () {} });
+            const ctx = makeCtx({ getMessages, invoke: selfCounters(0, 0) });
             await expect(getSelfMSgsInfo(ctx)).rejects.toThrow('boom');
         });
-        // Business scenario: filtered photo/video count queries hit a flood-wait and reject,
-        // but the full message scan still succeeds. Counts degrade to 0, total comes from scan.
-        test('filtered count queries that reject degrade to zero', async () => {
-            const getMessages = jest.fn().mockRejectedValue(new Error('FLOOD_WAIT_30'));
-            const iterMessages = async function* () {
-                yield { text: 'a terabox movie 1080' };
-                yield { text: 'random chat' };
-                yield { text: 'another movie series mkv' };
-            };
-            const ctx = makeCtx({ getMessages, iterMessages });
-            const r = await getSelfMSgsInfo(ctx, 500);
-            expect(r.photoCount).toBe(0);
-            expect(r.videoCount).toBe(0);
-            expect(r.ownPhotoCount).toBe(0);
-            // totalBatch rejected too -> total falls back to analyzedMessages from the scan
-            expect(r.total).toBe(3);
-            expect(r.analyzedMessages).toBe(3);
-            expect(r.movieCount).toBe(2);
+        // A flood-wait on the counters must surface (maintenance records a failure and retries)
+        // instead of writing zeros over real counts.
+        test('a failed counters call rejects instead of degrading to zero', async () => {
+            const getMessages = jest.fn().mockResolvedValue([]);
+            const invoke = jest.fn().mockRejectedValue(new Error('FLOOD_WAIT_30'));
+            const ctx = makeCtx({ getMessages, invoke });
+            await expect(getSelfMSgsInfo(ctx, 500)).rejects.toThrow('FLOOD_WAIT_30');
         });
+    });
+
+    test('getChatMediaCounts uses Messages length when GetHistory has no count', async () => {
+        const ctx = makeCtx({
+            getInputEntity: jest.fn().mockResolvedValue(new Api.InputPeerSelf()),
+            invoke: jest.fn(async req => req instanceof Api.messages.GetSearchCounters ? [] :
+                new Api.messages.Messages({ messages: [new Api.MessageEmpty({ id: 1 })], chats: [], users: [] })),
+        });
+        expect((await getChatMediaCounts(ctx, 'me')).totalMessages).toBe(1);
+    });
+
+    test.each(['counters', 'history'])('getChatMediaCounts logs %s failures with error text', async (failure) => {
+        const ctx = makeCtx({
+            getInputEntity: jest.fn().mockResolvedValue(new Api.InputPeerSelf()),
+            invoke: jest.fn(async req => {
+                if (req instanceof Api.messages.GetSearchCounters) {
+                    if (failure === 'counters') throw new Error('counters unavailable');
+                    return [];
+                }
+                if (failure === 'history') throw new Error('history unavailable');
+                return { count: 0 };
+            }),
+        });
+        await getChatMediaCounts(ctx, 'me');
+        expect(ctx.logger.warn).toHaveBeenCalledWith(ctx.phoneNumber, expect.stringContaining(`${failure} unavailable`));
     });
 
     describe('getChatStatistics', () => {
@@ -713,6 +753,29 @@ describe('chat-operations', () => {
             expect(Object.keys(r)).toContain('10');
             expect(r['10'].length).toBe(2);
         });
+        test('a repeated page stops before counting duplicate calls', async () => {
+            const messages = [callMessage(9, new Api.PeerUser({ userId: bigInt(10) }))];
+            const invoke = jest.fn().mockResolvedValue({ messages });
+            const r = await getCallLog(makeCtx({ invoke }), 500);
+            expect(invoke).toHaveBeenCalledTimes(2);
+            expect(r['10']).toHaveLength(1);
+        });
+        test('a regressing offset stops before counting an invalid page', async () => {
+            const peer = new Api.PeerUser({ userId: bigInt(10) });
+            const invoke = jest.fn().mockResolvedValueOnce({ messages: [callMessage(9, peer)] })
+                .mockResolvedValue({ messages: [callMessage(10, peer)] });
+            const r = await getCallLog(makeCtx({ invoke }), 500);
+            expect(invoke).toHaveBeenCalledTimes(2);
+            expect(r['10']).toHaveLength(1);
+        });
+        test('maxCalls limits both the requested page and counted entries', async () => {
+            const peer = new Api.PeerUser({ userId: bigInt(10) });
+            const invoke = jest.fn().mockResolvedValue({ messages: [callMessage(9, peer), callMessage(8, peer)] });
+            const r = await getCallLog(makeCtx({ invoke }), 1);
+            expect(invoke.mock.calls[0][0].limit).toBe(1);
+            expect(invoke).toHaveBeenCalledTimes(1);
+            expect(r['10']).toHaveLength(1);
+        });
         test('getCallLogStats aggregates', async () => {
             const messages = [
                 callMessage(1, new Api.PeerUser({ userId: bigInt(10) as any }), { out: true, video: true }),
@@ -791,9 +854,9 @@ describe('chat-operations', () => {
             expect(r['40'][0].reason).toBe('unknown');
         });
         // Business scenario: an account with a long call history. The first page returns a full
-        // chunk (200), so we must paginate: advance offsetId past the last id and fetch again.
+        // chunk (100), so we must paginate: advance offsetId past the last id and fetch again.
         test('getCallLog paginates when a full chunk is returned', async () => {
-            const fullChunk = Array.from({ length: 200 }, (_, i) =>
+            const fullChunk = Array.from({ length: 100 }, (_, i) =>
                 callMessage(1000 - i, new Api.PeerUser({ userId: bigInt(10) as any }), { reason: new Api.PhoneCallDiscardReasonHangup() }));
             let call = 0;
             let secondOffsetId: number | undefined;
@@ -807,9 +870,52 @@ describe('chat-operations', () => {
             const ctx = makeCtx({ invoke });
             const r = await getCallLog(ctx, 2000);
             expect(invoke).toHaveBeenCalledTimes(2);
-            // offsetId for the second page is the last message id of the first chunk (1000-199 = 801)
-            expect(secondOffsetId).toBe(801);
+            // offsetId for the second page is the last message id of the first chunk (1000-99 = 901)
+            expect(secondOffsetId).toBe(901);
+            expect(r['10'].length).toBe(100);
+        });
+        // The server caps messages.search at 100 per page: a 100-message page is not the end of the log.
+        test('getCallLog keeps paging after a short (server-capped) page until an empty page', async () => {
+            const page = (from: number) => Array.from({ length: 100 }, (_, i) =>
+                callMessage(from - i, new Api.PeerUser({ userId: bigInt(10) as any }), { reason: new Api.PhoneCallDiscardReasonHangup() }));
+            let call = 0;
+            const invoke = jest.fn(async () => {
+                call++;
+                const messages = call === 1 ? page(1000) : call === 2 ? page(900) : [];
+                return Object.assign(Object.create(Api.messages.Messages.prototype), { messages });
+            });
+            const ctx = makeCtx({ invoke });
+            const r = await getCallLog(ctx, 2000);
+            expect(invoke).toHaveBeenCalledTimes(3);
+            expect((invoke.mock.calls[0] as any[])[0].limit).toBe(100);
             expect(r['10'].length).toBe(200);
+        });
+    });
+
+    describe('getDialogCounts', () => {
+        test('counts every dialog: channels+groups, real private chats, total', async () => {
+            const channel = Object.create(Api.Channel.prototype);
+            const bot = makeUser('5', { bot: true });
+            const self = makeUser('6', { self: true });
+            const service = makeUser('777000');
+            const person = makeUser('7');
+            const iterDialogs = jest.fn(async function* () {
+                yield { isChannel: true, isGroup: false, isUser: false, entity: channel };
+                yield { isChannel: false, isGroup: true, isUser: false, entity: {} };
+                yield { isChannel: false, isGroup: false, isUser: true, entity: person };
+                yield { isChannel: false, isGroup: false, isUser: true, entity: bot };
+                yield { isChannel: false, isGroup: false, isUser: true, entity: self };
+                yield { isChannel: false, isGroup: false, isUser: true, entity: service };
+            });
+            const r = await getDialogCounts(makeCtx({ iterDialogs }));
+            expect(iterDialogs).toHaveBeenCalledWith({});
+            expect(iterDialogs).toHaveBeenCalledTimes(1);
+            expect(r.recentDialogs).toHaveLength(5);
+            expect(r.recentDialogs.map(d => d.entity)).toEqual([channel, {}, person, bot, self]);
+            expect(r).toMatchObject({ totalChats: 6, channels: 2, personalChats: 1 });
+        });
+        test('throws when no client', async () => {
+            await expect(getDialogCounts(makeCtx(null))).rejects.toThrow('Client is not initialized');
         });
     });
 
@@ -1070,6 +1176,36 @@ describe('chat-operations', () => {
     });
 
     describe('getTopPrivateChats', () => {
+        test.each([false, true])('global call pagination rejects repeats and returns complete summaries (enrich=%s)', async (enrich) => {
+            const user = makeUser('10');
+            const messages = [Object.assign(Object.create(Api.MessageService.prototype), {
+                id: 8, peerId: new Api.PeerUser({ userId: bigInt(10) }), date: 1700000000,
+                action: new Api.MessageActionPhoneCall({ callId: bigInt(1), duration: 60 }),
+            }), Object.assign(Object.create(Api.MessageService.prototype), {
+                id: 7, peerId: new Api.PeerUser({ userId: bigInt(10) }), date: 1699999999,
+                action: new Api.MessageActionPhoneCall({ callId: bigInt(2), video: true, reason: new Api.PhoneCallDiscardReasonMissed() }),
+            })];
+            const invoke = jest.fn(async req => {
+                if (req instanceof Api.messages.Search) return { messages };
+                if (req instanceof Api.messages.GetSearchCounters) return [];
+                if (req instanceof Api.messages.GetHistory) return { count: 20 };
+                throw new Error('Unexpected request');
+            });
+            const ctx = makeCtx({
+                getMe: jest.fn().mockResolvedValue(makeUser('999')),
+                iterDialogs: async function* () { yield { isUser: true, entity: user }; },
+                getMessages: jest.fn().mockResolvedValue(Object.assign([], { total: 20 })),
+                getInputEntity: jest.fn().mockResolvedValue(new Api.InputPeerUser({ userId: bigInt(10), accessHash: bigInt(0) })),
+                invoke,
+            });
+            const result = await getTopPrivateChats(ctx, 45, enrich);
+            expect(invoke.mock.calls.filter(([r]) => r instanceof Api.messages.Search)).toHaveLength(2);
+            expect(result.items.find(item => item.chatId === '10').calls).toMatchObject({
+                totalCalls: 2, incoming: 2, outgoing: 0, audioCalls: 1, videoCalls: 1,
+                missed: 1, totalDuration: 60, averageDuration: 30, longestCall: 60,
+                lastCallDate: new Date(1700000000 * 1000).toISOString(),
+            });
+        });
         test('throws when no client', async () => {
             await expect(getTopPrivateChats(makeCtx(null))).rejects.toThrow('Client not initialized');
         });

@@ -17,6 +17,7 @@ import { getThumbnailBuffer } from './media-operations';
 import { CustomFile } from 'telegram/client/uploads';
 import { Dialog } from 'telegram/tl/custom/dialog';
 import bigInt from 'big-integer';
+import { retryStatsRequest } from './stats-retry';
 
 const SYSTEM_CHAT_IDS = new Set(['777000']);
 
@@ -28,7 +29,7 @@ export async function safeGetEntityById(ctx: TgContext, entityId: string): Promi
     try {
         return await ctx.client.getEntity(entityId);
     } catch (error) {
-        ctx.logger.info(ctx.phoneNumber, `Failed to get entity directly for ${entityId}, searching in dialogs...`);
+        ctx.logger.info(ctx.phoneNumber, `Failed to get entity directly for ${entityId}, searching in dialogs: ${(error as Error)?.message ?? String(error)}`);
         try {
             for await (const dialog of ctx.client.iterDialogs({})) {
                 const entity = dialog.entity;
@@ -88,7 +89,8 @@ export async function getMessages(ctx: TgContext, entityLike: Api.TypeEntityLike
         try {
             const entity = await safeGetEntityById(ctx, sid);
             entityCache.set(sid, entity as Api.User | Api.Chat | Api.Channel | null);
-        } /* istanbul ignore next -- safeGetEntityById swallows all resolution errors internally and only throws when the client is missing, which cannot happen here */ catch {
+        } /* istanbul ignore next -- safeGetEntityById swallows all resolution errors internally and only throws when the client is missing, which cannot happen here */ catch (error) {
+            ctx.logger.warn(ctx.phoneNumber, `Sender lookup failed: ${(error as Error)?.message ?? String(error)}`);
             entityCache.set(sid, null);
         }
     }));
@@ -211,7 +213,8 @@ export async function getMessagesNew(ctx: TgContext, chatId: string, offset: num
         try {
             const entity = await safeGetEntityById(ctx, sid);
             entityCache.set(sid, entity as Api.User | Api.Chat | Api.Channel | null);
-        } /* istanbul ignore next -- safeGetEntityById swallows all resolution errors internally and only throws when the client is missing, which cannot happen here */ catch {
+        } /* istanbul ignore next -- safeGetEntityById swallows all resolution errors internally and only throws when the client is missing, which cannot happen here */ catch (error) {
+            ctx.logger.warn(ctx.phoneNumber, `Sender lookup failed: ${(error as Error)?.message ?? String(error)}`);
             entityCache.set(sid, null);
         }
     }));
@@ -291,48 +294,85 @@ export async function getSelfMSgsInfo(ctx: TgContext, limit: number = 500): Prom
         const maxLimit = Math.min(Math.max(limit, 1), 10000);
         const movieKeywords = ['movie', 'series', '1080', '720', 'terabox', '640', 'title', 'aac', '265', '264', 'instagr', 'hdrip', 'mkv', 'hq', '480', 'blura', 's0', 'se0', 'uncut'];
 
-        const [photosList, videosList, photosByUsList, videosByUsList, totalBatch, movieScan] = await Promise.all([
-            ctx.client.getMessages('me', { filter: new Api.InputMessagesFilterPhotos(), limit: 1 }).catch(() => []),
-            ctx.client.getMessages('me', { filter: new Api.InputMessagesFilterVideo(), limit: 1 }).catch(() => []),
-            ctx.client.getMessages('me', { filter: new Api.InputMessagesFilterPhotos(), limit: 1, fromUser: 'me' }).catch(() => []),
-            ctx.client.getMessages('me', { filter: new Api.InputMessagesFilterVideo(), limit: 1, fromUser: 'me' }).catch(() => []),
-            ctx.client.getMessages('me', { limit: 1 }).catch(() => []),
-            (async () => {
-                let analyzedMessages = 0;
-                let movieCount = 0;
-                for await (const message of ctx.client.iterMessages('me', { limit: maxLimit, reverse: false })) {
-                    analyzedMessages++;
-                    if (message?.text && contains(message.text.toLowerCase(), movieKeywords)) movieCount++;
-                }
-                return { analyzedMessages, movieCount };
-            })(),
+        // Exact Saved Messages totals in one call: messages.getSearchCounters with Photos + Video filters.
+        // Counters are read by their returned `filter`, not by position.
+        const counters = await retryStatsRequest(() => ctx.client.invoke(new Api.messages.GetSearchCounters({
+            peer: 'me',
+            filters: [new Api.InputMessagesFilterPhotos(), new Api.InputMessagesFilterVideo()],
+        })));
+        let photoCount = 0;
+        let videoCount = 0;
+        for (const counter of counters) {
+            if (counter.filter instanceof Api.InputMessagesFilterPhotos) photoCount = counter.count;
+            else if (counter.filter instanceof Api.InputMessagesFilterVideo) videoCount = counter.count;
+        }
+
+        // Sender-filtered searches are the exact existing definition of "own".
+        // Forward headers (especially in a truncated window) are not equivalent.
+        const [ownPhotos, ownVideos, history] = await Promise.all([
+            retryStatsRequest(() => ctx.client.getMessages('me', { filter: new Api.InputMessagesFilterPhotos(), limit: 1, fromUser: 'me' })),
+            retryStatsRequest(() => ctx.client.getMessages('me', { filter: new Api.InputMessagesFilterVideo(), limit: 1, fromUser: 'me' })),
+            retryStatsRequest(() => ctx.client.getMessages('me', { limit: maxLimit })),
         ]);
+        // Telegram marks approximate counters explicitly. Fall back to the old exact
+        // search when necessary; never store an approximate count as an optimization.
+        for (const counter of counters) {
+            if (!counter.inexact) continue;
+            const exact = await retryStatsRequest(() => ctx.client.getMessages('me', { filter: counter.filter, limit: 1 }));
+            if (counter.filter instanceof Api.InputMessagesFilterPhotos) photoCount = exact.total ?? 0;
+            if (counter.filter instanceof Api.InputMessagesFilterVideo) videoCount = exact.total ?? 0;
+        }
+        const ownPhotoCount = ownPhotos.total ?? 0;
+        const ownVideoCount = ownVideos.total ?? 0;
+        let movieCount = 0;
+        for (const message of history) {
+            if (message?.text && contains(message.text.toLowerCase(), movieKeywords)) movieCount++;
+        }
+        const analyzedMessages = history.length;
+        const totalMessages = history.total ?? analyzedMessages;
+        const otherPhotoCount = Math.max(0, photoCount - ownPhotoCount);
+        const otherVideoCount = Math.max(0, videoCount - ownVideoCount);
 
-        const photoCount = (photosList as { total?: number })?.total ?? 0;
-        const videoCount = (videosList as { total?: number })?.total ?? 0;
-        const ownPhotoCount = (photosByUsList as { total?: number })?.total ?? 0;
-        const ownVideoCount = (videosByUsList as { total?: number })?.total ?? 0;
-
-        let totalMessages = movieScan.analyzedMessages;
-        const totalFromBatch = (totalBatch as { total?: number })?.total;
-        if (totalFromBatch != null) totalMessages = totalFromBatch;
-
-        ctx.logger.info(ctx.phoneNumber, `getSelfMSgsInfo: Analyzed ${movieScan.analyzedMessages} messages`, {
-            photoCount, videoCount, movieCount: movieScan.movieCount, total: totalMessages,
+        ctx.logger.info(ctx.phoneNumber, `getSelfMSgsInfo: Analyzed ${analyzedMessages} messages`, {
+            photoCount, videoCount, movieCount, total: totalMessages,
         });
 
         return {
-            total: totalMessages, photoCount, videoCount,
-            movieCount: movieScan.movieCount, ownPhotoCount,
-            otherPhotoCount: Math.max(0, photoCount - ownPhotoCount),
+            total: totalMessages, photoCount, videoCount, movieCount,
+            ownPhotoCount,
+            otherPhotoCount,
             ownVideoCount,
-            otherVideoCount: Math.max(0, videoCount - ownVideoCount),
-            analyzedMessages: movieScan.analyzedMessages,
+            otherVideoCount,
+            analyzedMessages,
         };
     } catch (error) {
         ctx.logger.error(ctx.phoneNumber, 'Error in getSelfMSgsInfo:', error);
         throw error;
     }
+}
+
+/**
+ * Dialog totals from one full iterDialogs pass (messages.getDialogs, all folders incl. archived).
+ * channels = broadcast channels + groups (the same set the pools count as joined channels);
+ * personalChats = private chats with real users (no bots, no Saved Messages, no service account).
+ */
+export async function getDialogCounts(ctx: TgContext): Promise<{ totalChats: number; channels: number; personalChats: number; recentDialogs: Dialog[] }> {
+    if (!ctx.client) throw new Error('Client is not initialized');
+    const recentDialogs: Dialog[] = [];
+    let totalChats = 0;
+    let channels = 0;
+    let personalChats = 0;
+    for await (const dialog of ctx.client.iterDialogs({})) {
+        totalChats++;
+        if (recentDialogs.length < 5) recentDialogs.push(dialog);
+        if (dialog.isChannel || dialog.isGroup) {
+            channels++;
+        } else if (dialog.isUser && dialog.entity instanceof Api.User) {
+            const user = dialog.entity;
+            if (!user.bot && !user.self && !SYSTEM_CHAT_IDS.has(user.id.toString())) personalChats++;
+        }
+    }
+    return { totalChats, channels, personalChats, recentDialogs };
 }
 
 // ---- Chat stats ----
@@ -387,7 +427,7 @@ export async function getChatStatistics(ctx: TgContext, chatId: string, period: 
                     } else if (entity instanceof Api.Chat) {
                         name = entity.title || 'Unknown';
                     }
-                } catch { /* ignore */ }
+                } catch (error) { ctx.logger.warn(ctx.phoneNumber, `Sender lookup failed: ${(error as Error)?.message ?? String(error)}`); }
                 return { id, name, username, count };
             }));
         })(),
@@ -450,7 +490,8 @@ export async function getChatMediaCounts(ctx: TgContext, chatId: string): Promis
     let inputPeer: Api.TypeInputPeer;
     try {
         inputPeer = await ctx.client.getInputEntity(chatId);
-    } catch {
+    } catch (error) {
+        ctx.logger.warn(ctx.phoneNumber, `Input peer lookup failed: ${(error as Error)?.message ?? String(error)}`);
         // Fallback: resolve via safeGetEntityById and build InputPeer manually
         const entity = await safeGetEntityById(ctx, chatId);
         if (!entity) throw new Error(`Could not resolve entity for chatId: ${chatId}`);
@@ -480,7 +521,10 @@ export async function getChatMediaCounts(ctx: TgContext, chatId: string): Promis
                     new Api.InputMessagesFilterUrl(),
                 ],
             })
-        ).catch(() => []),
+        ).catch(error => {
+            ctx.logger.warn(ctx.phoneNumber, `Media counters fetch failed: ${error?.message ?? String(error)}`);
+            return [];
+        }),
         ctx.client.invoke(
             new Api.messages.GetHistory({
                 peer: inputPeer,
@@ -492,7 +536,10 @@ export async function getChatMediaCounts(ctx: TgContext, chatId: string): Promis
                 minId: 0,
                 hash: bigInt(0),
             })
-        ).then(r => (r as { count?: number }).count ?? 0).catch(() => 0),
+        ).then(r => (r as { count?: number; messages?: unknown[] }).count ?? (r as { messages?: unknown[] }).messages?.length ?? 0).catch(error => {
+            ctx.logger.warn(ctx.phoneNumber, `Media history fetch failed: ${error?.message ?? String(error)}`);
+            return 0;
+        }),
     ]);
 
     const counts = countersResult as any as Array<{ count: number }>;
@@ -534,14 +581,18 @@ export async function getCallLogStats(ctx: TgContext, maxCalls: number = 10): Pr
  * Returns a record mapping chatId → CallHistoryEntry[].
  * PhoneCalls filter only works with InputPeerEmpty, so we fetch all and bucket client-side.
  */
+/** messages.search page cap (server returns at most 100 per call). */
+const CALL_LOG_PAGE_SIZE = 100;
+
 export async function getCallLog(ctx: TgContext, maxCalls: number = 1000): Promise<Record<string, CallHistoryEntry[]>> {
     const callsByChat: Record<string, CallHistoryEntry[]> = {};
-    const chunkSize = 200;
+    // messages.search returns at most 100 per page; a short page is not the end, an empty one is.
+    const chunkSize = CALL_LOG_PAGE_SIZE;
     let offsetId = 0;
     let fetched = 0;
 
     while (fetched < maxCalls) {
-        const result = <Api.messages.Messages>await ctx.client.invoke(
+        const result = <Api.messages.Messages>await retryStatsRequest(() => ctx.client.invoke(
             new Api.messages.Search({
                 peer: new Api.InputPeerEmpty(),
                 q: '',
@@ -550,16 +601,17 @@ export async function getCallLog(ctx: TgContext, maxCalls: number = 1000): Promi
                 maxDate: 0,
                 offsetId,
                 addOffset: 0,
-                limit: chunkSize,
+                limit: Math.min(chunkSize, maxCalls - fetched),
                 maxId: 0,
                 minId: 0,
                 hash: bigInt(0),
             })
-        );
+        ));
 
-        const messages = result.messages || [];
-        if (messages.length === 0) break;
-
+        const messages = (result.messages || []).slice(0, maxCalls - fetched);
+        const lastMessage = messages[messages.length - 1];
+        // The first offset is 0; subsequent pages must move strictly backwards.
+        if (!lastMessage || (offsetId !== 0 && lastMessage.id >= offsetId)) break;
         for (const m of messages) {
             if (!((m instanceof Api.Message || m instanceof Api.MessageService) && m.action instanceof Api.MessageActionPhoneCall)) continue;
             const action = m.action as Api.MessageActionPhoneCall;
@@ -589,9 +641,7 @@ export async function getCallLog(ctx: TgContext, maxCalls: number = 1000): Promi
         }
 
         fetched += messages.length;
-        if (messages.length < chunkSize) break;
-        const lastMessage = messages[messages.length - 1];
-        if (lastMessage) offsetId = lastMessage.id;
+        offsetId = lastMessage.id;
         await sleep(200);
     }
 
@@ -702,7 +752,8 @@ export async function getChats(ctx: TgContext, options: {
                         senderName = dialog.title || "Unknown Channel User";
                     }
                 }
-            } catch {
+            } catch (error) {
+                ctx.logger.warn(ctx.phoneNumber, `Sender lookup failed: ${(error as Error)?.message ?? String(error)}`);
                 senderName = "Unknown";
             }
         }
@@ -736,7 +787,7 @@ export async function getChats(ctx: TgContext, options: {
                 if (photoResult && Buffer.isBuffer(photoResult) && (photoResult as Buffer).length > 0) {
                     photoBase64 = bufferToBase64DataUrl(photoResult as Buffer);
                 }
-            } catch { /* ignore photo download failures */ }
+            } catch (error) { ctx.logger.warn(ctx.phoneNumber, `Photo download failed: ${(error as Error)?.message ?? String(error)}`); }
         }
 
         return {
@@ -921,11 +972,11 @@ async function fetchCallEntriesGlobal(
     const callCountsByChat: Record<string, PerChatCallStats> = {};
     const callEntriesByChat: Record<string, CallHistoryEntry[]> = {};
 
-    const chunkSize = 200;
+    const chunkSize = CALL_LOG_PAGE_SIZE;
     let offsetId = 0;
     let fetched = 0;
     while (fetched < clamped) {
-        const result = <Api.messages.Messages>await ctx.client.invoke(
+        const result = <Api.messages.Messages>await retryStatsRequest(() => ctx.client.invoke(
             new Api.messages.Search({
                 peer: new Api.InputPeerEmpty(),
                 q: '',
@@ -934,13 +985,16 @@ async function fetchCallEntriesGlobal(
                 maxDate: 0,
                 offsetId,
                 addOffset: 0,
-                limit: chunkSize,
+                limit: Math.min(chunkSize, clamped - fetched),
                 maxId: 0,
                 minId: 0,
                 hash: bigInt(0),
             }),
-        );
-        const messages = result.messages || [];
+        ));
+        const messages = (result.messages || []).slice(0, clamped - fetched);
+        const lastMessage = messages[messages.length - 1];
+        // The first offset is 0; subsequent pages must move strictly backwards.
+        if (!lastMessage || (offsetId !== 0 && lastMessage.id >= offsetId)) break;
         for (const m of messages) {
             if (!((m instanceof Api.Message || m instanceof Api.MessageService) && m.action instanceof Api.MessageActionPhoneCall)) continue;
             const peerId = m.peerId;
@@ -977,9 +1031,7 @@ async function fetchCallEntriesGlobal(
             });
         }
         fetched += messages.length;
-        if (messages.length < chunkSize) break;
-        const lastMessage = messages[messages.length - 1];
-        if (lastMessage) offsetId = lastMessage.id;
+        offsetId = lastMessage.id;
         if (fetched >= clamped) break;
     }
     ctx.logger.info(ctx.phoneNumber, `fetchCallEntriesGlobal: scanned ${fetched} call messages, found calls in ${Object.keys(callCountsByChat).length} chats`);
@@ -1080,7 +1132,10 @@ export async function getTopPrivateChats(
         textMessage: 1,
     };
 
-    const me = await getMe(ctx).catch(() => null);
+    const me = await getMe(ctx).catch(error => {
+        ctx.logger.warn(ctx.phoneNumber, `Self user fetch failed: ${error?.message ?? String(error)}`);
+        return null;
+    });
     if (!me) throw new Error('Failed to fetch self userInfo');
     const selfChatId = me.id.toString();
     ctx.logger.info(ctx.phoneNumber, `selfChatId=${selfChatId}, Duration=${Date.now() - startTime}ms`);

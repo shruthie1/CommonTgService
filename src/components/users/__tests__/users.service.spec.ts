@@ -103,7 +103,7 @@ describe('UsersService', () => {
 });
 
 // ─── Real-Mongo backed coverage ──────────────────────────────────────────────
-describe('UsersService (real Mongo)', () => {
+(process.env.TG_IT_MONGO === '0' ? describe.skip : describe)('UsersService (real Mongo)', () => {
     let mongod: MongoMemoryServer;
     let connection: Connection;
     let model: any;
@@ -950,10 +950,15 @@ describe('UsersService (real Mongo)', () => {
                 getMe: jest.fn(async () => ({ id: { toString: () => 'self1' } })),
                 getContacts: jest.fn(async () => ({ users: [{ id: { toString: () => '111' }, mutualContact: true }] })),
                 getchatId: jest.fn(async () => new Api.PeerUser({ userId: bigInt('111') })),
-                getChatCallHistory: jest.fn(async () => ({
-                    totalCalls: 4, incoming: 2, outgoing: 2, videoCalls: 1, audioCalls: 3,
-                    totalDuration: 240, averageDuration: 60,
-                    calls: [{ durationSeconds: 60 }, { durationSeconds: 10 }],
+                // One global call log: chat 111 is the candidate, chat 333 is not (account-wide totals must include it).
+                getCallLog: jest.fn(async () => ({
+                    '111': [
+                        { messageId: 4, date: '', durationSeconds: 60, video: true, outgoing: true, reason: 'hangup' },
+                        { messageId: 3, date: '', durationSeconds: 10, video: false, outgoing: false, reason: 'hangup' },
+                    ],
+                    '333': [
+                        { messageId: 2, date: '', durationSeconds: 0, video: true, outgoing: false, reason: 'missed' },
+                    ],
                 })),
                 client: {
                     invoke: jest.fn(async (req: any) => {
@@ -995,6 +1000,58 @@ describe('UsersService (real Mongo)', () => {
             expect(doc.calls.totalCalls).not.toBe(9);
             expect(doc.calls.totalCalls).toBe(doc.calls.incoming + doc.calls.outgoing);
             expect(Object.keys(doc.calls).sort()).toEqual(['audio', 'chatCallCounts', 'chats', 'incoming', 'outgoing', 'totalCalls', 'video']);
+        });
+
+        test('calls totals are account-wide from one call-log scan; candidate calls come from the same scan', async () => {
+            const mobile = '919999000180';
+            await seedUser({ mobile });
+            const fake = buildFakeClient();
+            jest.spyOn(connectionManager, 'hasClient').mockReturnValue(false);
+            jest.spyOn(connectionManager, 'getClient').mockResolvedValue(fake as any);
+            jest.spyOn(connectionManager, 'unregisterClient').mockResolvedValue(undefined as any);
+
+            await service.computeRelationshipScore(mobile);
+
+            const doc = await model.findOne({ mobile }).lean();
+            expect(fake.getCallLog).toHaveBeenCalledTimes(1);
+            expect(doc.calls).toEqual(expect.objectContaining({ totalCalls: 3, incoming: 2, outgoing: 1, video: 2, audio: 1 }));
+            expect(doc.relationships.top[0].calls).toEqual(expect.objectContaining({
+                total: 2, incoming: 1, videoCalls: 1, totalDuration: 70, avgDuration: 35, meaningfulCalls: 1,
+            }));
+        });
+
+        test('a failed call-log scan leaves stored calls untouched instead of writing zeros', async () => {
+            const mobile = '919999000181';
+            await seedUser({ mobile, calls: { totalCalls: 9, incoming: 9, outgoing: 0, video: 0, audio: 9 } });
+            const fake = buildFakeClient({ getCallLog: jest.fn(async () => { throw new Error('FLOOD_WAIT_30'); }) });
+            jest.spyOn(connectionManager, 'hasClient').mockReturnValue(false);
+            jest.spyOn(connectionManager, 'getClient').mockResolvedValue(fake as any);
+            jest.spyOn(connectionManager, 'unregisterClient').mockResolvedValue(undefined as any);
+
+            await service.computeRelationshipScore(mobile);
+
+            const doc = await model.findOne({ mobile }).lean();
+            expect(doc.relationships.computedAt).toBeTruthy();
+            expect(doc.calls).toEqual(expect.objectContaining({ totalCalls: 9, incoming: 9, audio: 9 }));
+        });
+
+        test('keyword search result without count (messages.Messages) counts its messages', async () => {
+            const mobile = '919999000182';
+            await seedUser({ mobile });
+            const fake = buildFakeClient();
+            const baseInvoke = fake.client.invoke;
+            fake.client.invoke = jest.fn(async (req: any) => {
+                if (req instanceof Api.messages.Search) return { messages: [{ id: 1 }] };
+                return baseInvoke(req);
+            });
+            jest.spyOn(connectionManager, 'hasClient').mockReturnValue(false);
+            jest.spyOn(connectionManager, 'getClient').mockResolvedValue(fake as any);
+            jest.spyOn(connectionManager, 'unregisterClient').mockResolvedValue(undefined as any);
+
+            await service.computeRelationshipScore(mobile);
+
+            const doc = await model.findOne({ mobile }).lean();
+            expect(doc.relationships.top[0].intimateMessageCount).toBeGreaterThan(0);
         });
 
         test('happy path persists scores + cleans up unregistered client', async () => {
@@ -1515,11 +1572,11 @@ describe('UsersService (real Mongo)', () => {
             expect(doc.relationships.top[0].lastMessageDate ?? null).toBeNull();
         });
 
-        test('candidate filtered out when getEntity reports a bot', async () => {
+        test('bot candidate is filtered out in discovery without a getEntity call', async () => {
             const mobile = '919999000222';
             await seedUser({ mobile, relationships: { score: 0, bestScore: 0, top: [] } });
             const candUser = new Api.User({ id: bigInt('111'), firstName: 'C', accessHash: bigInt(0) } as any);
-            (candUser as any).bot = false;
+            (candUser as any).bot = true;
             const topPeers = new Api.contacts.TopPeers({
                 categories: [
                     new Api.TopPeerCategoryPeers({
@@ -1542,8 +1599,8 @@ describe('UsersService (real Mongo)', () => {
                         return {};
                     }),
                     iterDialogs: jest.fn(async function* () { /* none */ }),
-                    // getEntity reports a bot → candidate skipped via `continue`
-                    getEntity: jest.fn(async () => ({ bot: true })),
+                    // per-candidate getEntity was removed: discovery already reads User.bot
+                    getEntity: jest.fn(async () => ({ bot: false })),
                     getMessages: jest.fn(async () => ({ total: 100 })),
                 },
             };
@@ -1553,6 +1610,7 @@ describe('UsersService (real Mongo)', () => {
             await service.computeRelationshipScore(mobile);
             const doc = await model.findOne({ mobile });
             expect(doc.relationships.top.length).toBe(0);
+            expect(fake.client.getEntity).not.toHaveBeenCalled();
         });
 
         test('bot users in topPeers and dialogs are excluded; self/excluded ids skipped', async () => {

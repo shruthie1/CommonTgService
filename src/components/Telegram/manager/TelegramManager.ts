@@ -177,6 +177,10 @@ import { Dialog } from 'telegram/tl/custom/dialog';
             return chatOps.getSelfMSgsInfo(this.ctx, limit);
         }
 
+        async getDialogCounts(): Promise<{ totalChats: number; channels: number; personalChats: number; recentDialogs: Dialog[] }> {
+            return chatOps.getDialogCounts(this.ctx);
+        }
+
         async getCallLog(maxCalls: number = 1000): Promise<Record<string, CallHistoryEntry[]>> {
             return chatOps.getCallLog(this.ctx, maxCalls);
         }

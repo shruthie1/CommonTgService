@@ -13,7 +13,7 @@ import { UserSchema } from '../../components/users/schemas/user.schema';
 // Runs the real selection query and the real UsersService.updateByFilter against
 // mongodb-memory-server, so the users schema (canonicalizeMobile setter, timestamps)
 // behaves exactly as in production.
-describe('AccountMaintenanceService raw-user selection and retry state', () => {
+(process.env.TG_IT_MONGO === '0' ? describe.skip : describe)('AccountMaintenanceService raw-user selection and retry state', () => {
   const HOUR = 60 * 60 * 1000;
   const old = new Date('2026-01-01T00:00:00Z');
   let mongod: MongoMemoryServer;
@@ -46,7 +46,8 @@ describe('AccountMaintenanceService raw-user selection and retry state', () => {
       getMe: jest.fn().mockResolvedValue({ phone, firstName: 'A', id: { toString: () => '777' } }),
       getSelfMSgsInfo: jest.fn().mockResolvedValue({ total: 0 }),
       getDialogs: jest.fn().mockResolvedValue(dialogs),
-      getContacts: jest.fn().mockResolvedValue({ savedCount: 0 }),
+      getDialogCounts: jest.fn().mockResolvedValue({ totalChats: 0, channels: 0, personalChats: 0, recentDialogs: dialogs }),
+      getContacts: jest.fn().mockResolvedValue({ savedCount: 0, contacts: [], users: [] }),
       hasPassword: jest.fn().mockResolvedValue(true),
       getCallLogStats: jest.fn().mockResolvedValue(null),
       setOnlineStatus: jest.fn().mockResolvedValue(undefined),

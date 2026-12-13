@@ -24,6 +24,8 @@ import bigInt from 'big-integer';
 import { parseError } from '../../utils/parseError';
 import { canonicalizeMobile } from '../shared/mobile-utils';
 import { getTelegramCommonChatIds } from '../../utils/telegram-utils/common-chats';
+import { retryStatsRequest } from '../Telegram/manager/stats-retry';
+import type { CallHistoryEntry } from '../Telegram/manager/types';
 import { BufferClientService } from '../buffer-clients/buffer-client.service';
 import { PromoteClientService } from '../promote-clients/promote-client.service';
 import { escapeTelegramHtml } from '../../utils/rich-message';
@@ -1001,7 +1003,7 @@ export class UsersService {
 
       // Source A: GetTopPeers (1 API call — most valuable signal)
       try {
-        const topPeersResult = await telegramClient.client.invoke(
+        const topPeersResult = await retryStatsRequest(() => telegramClient.client.invoke(
           new Api.contacts.GetTopPeers({
             correspondents: true,
             phoneCalls: true,
@@ -1010,7 +1012,7 @@ export class UsersService {
             limit: 50,
             hash: bigInt(0),
           }),
-        );
+        ));
 
         if (topPeersResult instanceof Api.contacts.TopPeers) {
           const userMap = new Map<string, Api.User>();
@@ -1071,51 +1073,67 @@ export class UsersService {
         this.logger.warn(`[${maskMobile(mobile)}] iterDialogs failed: ${(dialogError as Error).message}`);
       }
 
+      // One global call-log scan (messages.search + InputMessagesFilterPhoneCalls) serves every candidate and the
+      // account-wide totals. A failed scan leaves `calls` untouched instead of writing zeros.
+      let callLog: Record<string, CallHistoryEntry[]> | null = null;
+      try {
+        callLog = await telegramClient.getCallLog(2000);
+      } catch (callLogError) {
+        this.logger.warn(`[${maskMobile(mobile)}] Call log fetch failed: ${(callLogError as Error).message}`);
+      }
+
       if (candidateMap.size === 0) {
         this.logger.log(`[${maskMobile(mobile)}] No candidates found from either source`);
+        if (callLog) {
+          await this.userModel.updateMany({ mobile: canonicalMobile }, {
+            $set: Object.fromEntries(Object.entries(accountCallTotals(callLog)).map(([k, v]) => [`calls.${k}`, v])),
+          }).exec();
+        }
         return;
       }
 
-      // ─── Phase 1.5: Contacts for mutual detection ───
+      // Keep contacts.getContacts as the exact authority: dialog/top-peer User objects may
+      // be minimal or older and cannot prove membership in the current mutual-contact set.
       const mutualChatIds = new Set<string>();
       try {
-        const contactsResult = await telegramClient.getContacts();
-        if (contactsResult && 'users' in contactsResult) {
-          for (const user of (contactsResult as any).users || []) {
-            if (user.mutualContact) mutualChatIds.add(user.id?.toString());
+        const contacts = await retryStatsRequest(() => telegramClient.getContacts());
+        if (contacts && 'users' in contacts) {
+          for (const user of contacts.users) {
+            if ((user as Api.User).mutualContact) mutualChatIds.add(user.id.toString());
           }
         }
-      } catch { }
+      } catch (error) {
+        this.logger.warn(`[${maskMobile(mobile)}] Contacts failed: ${(error as Error).message}`);
+      }
 
       // ─── Phase 2: Per-chat enrichment (top 15 candidates) ───
       // For each candidate: message count, media count, voice count, call stats,
       // common chats, intimate keyword search — NO media filter (text-heavy relationships qualify)
 
+      // Preserve the original order and 15-candidate window. Ranking by messages
+      // before fetching keywords/calls could discard a chat with a higher final score.
       const allCandidates = Array.from(candidateMap.values()).slice(0, 15);
       const candidates: RelationshipCandidate[] = [];
-      const callAgg = { totalCalls: 0, incoming: 0, outgoing: 0, video: 0, audio: 0 };
 
       for (const candidate of allCandidates) {
         try {
           if (excludedIds.has(candidate.id)) continue;
-          try {
-            const entity = await telegramClient.client.getEntity(candidate.id);
-            if ((entity as any).bot) continue;
-          } catch { }
 
+          // Discovery already checks User.bot in both sources; another getEntity
+          // would refetch the same bot identity without adding scoring information.
           const chatPeer = await telegramClient.getchatId(candidate.id);
 
-          // Message count (1 API call)
+          // Only the latest message is needed; keyword counts must use Telegram search.
           let totalMessages = 0;
           let lastMessageDate: string | null = null;
           try {
-            const msgResult = await telegramClient.client.getMessages(candidate.id, { limit: 1 });
+            const msgResult = await retryStatsRequest(() => telegramClient.client.getMessages(candidate.id, { limit: 1 }));
             totalMessages = (msgResult as any)?.total ?? 0;
-            const lastMsg = (msgResult as any)?.[0];
+            const lastMsg = msgResult[0];
             if (lastMsg?.date) {
               lastMessageDate = new Date(lastMsg.date * 1000).toISOString();
             }
-          } catch { }
+          } catch (error) { this.logger.warn(`[${maskMobile(mobile)}] Message count failed: ${(error as Error)?.message ?? String(error)}`); }
 
           // Skip chats with < 5 messages (noise)
           if (totalMessages < 5) {
@@ -1132,7 +1150,7 @@ export class UsersService {
           let roundVideoCount = 0;
           let voiceCount = 0;
           try {
-            const counters = await telegramClient.client.invoke(
+            const counters = await retryStatsRequest(() => telegramClient.client.invoke(
               new Api.messages.GetSearchCounters({
                 peer: chatPeer,
                 filters: [
@@ -1142,59 +1160,38 @@ export class UsersService {
                   new Api.InputMessagesFilterVoice(),
                 ],
               }),
-            );
+            ));
             const counterArr = counters as any as Array<{ count: number }>;
             photoCount = counterArr?.[0]?.count ?? 0;
             videoCount = counterArr?.[1]?.count ?? 0;
             roundVideoCount = counterArr?.[2]?.count ?? 0;
             voiceCount = counterArr?.[3]?.count ?? 0;
-          } catch { }
+          } catch (error) { this.logger.warn(`[${maskMobile(mobile)}] GetSearchCounters failed: ${(error as Error)?.message ?? String(error)}`); }
           // Personal media = photos + round videos (always small/personal)
           // Regular videos discounted 50% (many are forwarded movies/clips >20MB)
           const mediaCount = photoCount + roundVideoCount + Math.floor(videoCount * 0.5);
 
-          // Call stats — includeCalls=true to get per-call entries for duration filtering
-          let callStats = { totalCalls: 0, incoming: 0, videoCalls: 0, totalDuration: 0, averageDuration: 0, outgoing: 0, audioCalls: 0, meaningfulCalls: 0 };
-          try {
-            const callHistory = await telegramClient.getChatCallHistory(candidate.id, 200, true);
-            const meaningfulCalls = (callHistory as any).calls
-              ? (callHistory as any).calls.filter((c: any) => c.durationSeconds > 30).length
-              : (callHistory.averageDuration > 30 ? callHistory.totalCalls : 0);
-            callStats = {
-              totalCalls: callHistory.totalCalls,
-              incoming: callHistory.incoming,
-              outgoing: callHistory.outgoing,
-              videoCalls: callHistory.videoCalls,
-              audioCalls: callHistory.audioCalls,
-              totalDuration: callHistory.totalDuration,
-              averageDuration: callHistory.averageDuration,
-              meaningfulCalls,
-            };
-            callAgg.totalCalls += callStats.totalCalls;
-            callAgg.incoming += callStats.incoming;
-            callAgg.outgoing += callStats.outgoing;
-            callAgg.video += callStats.videoCalls;
-            callAgg.audio += callStats.audioCalls;
-          } catch { }
+          // Same newest 200 entries as getChatCallHistory(id, 200, true), without refetching the global log.
+          const callStats = summarizeCandidateCalls((callLog?.[candidate.id] ?? []).slice(0, 200));
 
           // Common chats
           let commonChats = 0;
           try {
-            const commonChatIds = await getTelegramCommonChatIds(telegramClient.client, {
+            const commonChatIds = await retryStatsRequest(() => getTelegramCommonChatIds(telegramClient.client, {
               userId: candidate.id,
               maxId: bigInt(0),
               limit: 100,
-            });
+            }));
             commonChats = commonChatIds.length;
-          } catch { }
+          } catch (error) { this.logger.warn(`[${maskMobile(mobile)}] GetCommonChats failed: ${(error as Error)?.message ?? String(error)}`); }
 
-          // Keyword search — intimate (positive) + movie/piracy (negative)
+          // Local tokenization/stemming cannot reproduce Telegram search exactly, even
+          // with the entire history. Keep one exact server count per keyword.
           let intimateMessageCount = 0;
           let negativeKeywordCount = 0;
-
           const searchKeyword = async (keyword: string): Promise<number> => {
             try {
-              const result = await telegramClient.client.invoke(
+              const result = await retryStatsRequest(() => telegramClient.client.invoke(
                 new Api.messages.Search({
                   peer: chatPeer,
                   q: keyword,
@@ -1208,10 +1205,14 @@ export class UsersService {
                   minId: 0,
                   hash: bigInt(0),
                 }),
-              );
+              ));
               await sleep(150);
-              return (result as any)?.count ?? 0;
-            } catch { return 0; }
+              // messages.Messages (every hit fits in one page) has no `count`; its length is the count.
+              return (result as any)?.count ?? (result as any)?.messages?.length ?? 0;
+            } catch (error) {
+              this.logger.warn(`[${maskMobile(mobile)}] Keyword search failed: ${(error as Error)?.message ?? String(error)}`);
+              return 0;
+            }
           };
 
           for (const keyword of INTIMATE_KEYWORDS) {
@@ -1265,8 +1266,9 @@ export class UsersService {
             'relationships.computedAt': new Date(),
             'relationships.top': top,
             // Path writes: maintenance owns calls.chats / calls.chatCallCounts (getCallLogStats) and ranking reads
-            // them; replacing the whole `calls` object dropped them (schema audit 2026-11-21).
-            ...Object.fromEntries(Object.entries(callAgg).map(([k, v]) => [`calls.${k}`, v])),
+            // them; replacing the whole `calls` object dropped them (schema audit 2026-11-21). Totals are account-wide
+            // (every chat in the call log), the same meaning maintenance writes.
+            ...(callLog ? Object.fromEntries(Object.entries(accountCallTotals(callLog)).map(([k, v]) => [`calls.${k}`, v])) : {}),
           },
         },
       ).exec();
@@ -1693,4 +1695,39 @@ export class UsersService {
     }
   }
 
+}
+
+/** Per-chat call summary for relationship scoring. A call with no duration (missed, busy, unanswered) counts as 0 s. */
+export function summarizeCandidateCalls(entries: CallHistoryEntry[]): {
+  totalCalls: number; incoming: number; outgoing: number; videoCalls: number; audioCalls: number;
+  totalDuration: number; averageDuration: number; meaningfulCalls: number;
+} {
+  let incoming = 0, outgoing = 0, videoCalls = 0, totalDuration = 0, meaningfulCalls = 0;
+  for (const call of entries) {
+    if (call.outgoing) outgoing++; else incoming++;
+    if (call.video) videoCalls++;
+    totalDuration += call.durationSeconds;
+    if (call.durationSeconds > 30) meaningfulCalls++;
+  }
+  const totalCalls = entries.length;
+  return {
+    totalCalls, incoming, outgoing, videoCalls, audioCalls: totalCalls - videoCalls,
+    totalDuration, averageDuration: totalCalls ? Math.round(totalDuration / totalCalls) : 0, meaningfulCalls,
+  };
+}
+
+/** Account-wide call totals over every chat in the call log. */
+export function accountCallTotals(callLog: Record<string, CallHistoryEntry[]>): {
+  totalCalls: number; incoming: number; outgoing: number; video: number; audio: number;
+} {
+  const totals = { totalCalls: 0, incoming: 0, outgoing: 0, video: 0, audio: 0 };
+  for (const entries of Object.values(callLog)) {
+    const s = summarizeCandidateCalls(entries);
+    totals.totalCalls += s.totalCalls;
+    totals.incoming += s.incoming;
+    totals.outgoing += s.outgoing;
+    totals.video += s.videoCalls;
+    totals.audio += s.audioCalls;
+  }
+  return totals;
 }
