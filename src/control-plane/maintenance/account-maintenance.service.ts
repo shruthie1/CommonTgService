@@ -51,6 +51,10 @@ const MAINTENANCE_RETRY_BASE_MS = 3 * 60 * 60 * 1000;
 const MAINTENANCE_RETRY_MAX_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_MAINTENANCE_FAILURES = 5;
 const ENGAGEMENT_MIN_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+// Relationship scoring is a heavy Telegram read: only accounts 30+ days old, only when the score is missing or
+// 50+ days old, and at most this many per run so one run still ends before the next 3 h tick.
+const RELATIONSHIP_RESCORE_MS = 50 * 24 * 60 * 60 * 1000;
+const MAX_RELATIONSHIP_SCORES_PER_RUN = 100;
 
 function parseDateMs(value: unknown): number | null {
   if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value.getTime();
@@ -62,22 +66,28 @@ function parseDateMs(value: unknown): number | null {
   return null;
 }
 
-/** Client-channel reactions/comments require both createdAt and lastActive to be older than 30 days. */
-export function isEligibleForChannelEngagement(
+/** Client-channel reactions require createdAt older than 30 days. lastActive is not checked. */
+export function isEligibleForChannelReaction(createdAt: unknown, nowMs = Date.now()): boolean {
+  const createdMs = parseDateMs(createdAt);
+  return createdMs !== null && createdMs < nowMs - ENGAGEMENT_MIN_AGE_MS;
+}
+
+/** Client-channel comments (posting a message) require both createdAt and lastActive older than 30 days. */
+export function isEligibleForChannelComment(
   createdAt: unknown,
   lastActive: unknown,
   nowMs = Date.now(),
 ): boolean {
   const cutoffMs = nowMs - ENGAGEMENT_MIN_AGE_MS;
-  const createdMs = parseDateMs(createdAt);
   const lastActiveMs = parseDateMs(lastActive);
-  return createdMs !== null && createdMs < cutoffMs && lastActiveMs !== null && lastActiveMs < cutoffMs;
+  return isEligibleForChannelReaction(createdAt, nowMs) && lastActiveMs !== null && lastActiveMs < cutoffMs;
 }
 
 @Injectable()
 export class AccountMaintenanceService {
   private readonly logger = new Logger(AccountMaintenanceService.name);
   private running = false;
+  private relationshipScoresThisRun = 0;
 
   constructor(
     private readonly usersService: UsersService,
@@ -149,6 +159,7 @@ export class AccountMaintenanceService {
     }
 
     this.running = true;
+    this.relationshipScoresThisRun = 0;
     try {
       this.logger.log(`Starting raw-user maintenance (limit=${limit}, skip=${skip})`);
       const users = await this.findEligibleUsers(limit, skip);
@@ -198,8 +209,8 @@ export class AccountMaintenanceService {
     weekAgo.setDate(weekAgo.getDate() - 7);
     const monthAgo = new Date(now);
     monthAgo.setDate(monthAgo.getDate() - 30);
-    const threeMonthsAgo = new Date(now);
-    threeMonthsAgo.setDate(threeMonthsAgo.getDate() - 70);
+    const twoMonthsAgo = new Date(now);
+    twoMonthsAgo.setDate(twoMonthsAgo.getDate() - 60);
 
     // A mobile in either pool is owned by its lifecycle worker (CMS for buffer, UMS for promote). UMS-test must never
     // open a session of that mobile (hotfix 2026-11-30, pool exclusion restored): its users[0].session may be the pool
@@ -246,15 +257,15 @@ export class AccountMaintenanceService {
             sessionConfirmed: true,
             maintenanceAt: { $exists: false },
           },
+          // Accounts younger than 30 days: refresh every 7 days.
           { createdAt: { $gt: monthAgo }, updatedAt: { $lt: weekAgo } },
+          // Accounts 30 to 60 days old: refresh every 30 days.
           {
-            createdAt: { $lte: monthAgo, $gt: threeMonthsAgo },
+            createdAt: { $lte: monthAgo, $gt: twoMonthsAgo },
             updatedAt: { $lt: monthAgo },
           },
-          {
-            createdAt: { $lte: threeMonthsAgo },
-            updatedAt: { $lte: threeMonthsAgo },
-          },
+          // Accounts older than 60 days: refresh every 60 days.
+          { createdAt: { $lte: twoMonthsAgo }, updatedAt: { $lt: twoMonthsAgo } },
         ],
         // $not also matches docs that never failed (field missing).
         maintenanceRetryAt: { $not: { $gt: now } },
@@ -423,11 +434,13 @@ export class AccountMaintenanceService {
       await this.persistDiscoveredChannels(dialogs ?? []);
       const outcome = newEngageOutcome();
       const effectiveLastActive = lastActive ?? user.lastActive;
-      if (!isEligibleForChannelEngagement(user.createdAt, effectiveLastActive)) {
+      if (!isEligibleForChannelReaction(user.createdAt)) {
         this.logger.log(engageLine(outcome, user.mobile, 'account_too_recent'));
       } else {
         try {
-          await this.clientChannelsService.engageRandomChannel(manager.client, me.id.toString(), outcome);
+          // Reactions need only an account older than 30 days; a comment also needs lastActive older than 30 days.
+          const allowComment = isEligibleForChannelComment(user.createdAt, effectiveLastActive);
+          await this.clientChannelsService.engageRandomChannel(manager.client, me.id.toString(), outcome, allowComment);
           this.logger.log(engageLine(outcome, user.mobile));
         } catch (engagementError) {
           const raw = engagementError as { errorMessage?: string; message?: string };
@@ -443,6 +456,23 @@ export class AccountMaintenanceService {
           }
           if (hidden) this.logger.log(engageLine(outcome, user.mobile, 'username_hidden'));
           else this.logger.warn(`${engageLine(outcome, user.mobile, `error:${code}`)} detail=${parseError(engagementError, 'ClientChannelEngagement', false).message}`);
+        }
+      }
+      // Refresh the relationship score on the same login. Best effort: it must not fail the refresh.
+      const scoredMs = parseDateMs(user.relationships?.computedAt);
+      const scoreDue = scoredMs === null || scoredMs < Date.now() - RELATIONSHIP_RESCORE_MS;
+      if (
+        isEligibleForChannelReaction(user.createdAt) &&
+        scoreDue &&
+        this.relationshipScoresThisRun < MAX_RELATIONSHIP_SCORES_PER_RUN
+      ) {
+        this.relationshipScoresThisRun++;
+        try {
+          await this.usersService.computeRelationshipScore(user.mobile);
+        } catch (scoreError) {
+          this.logger.warn(
+            `Relationship score failed for ${user.mobile}: ${parseError(scoreError, 'ComputeRelationshipScore', false).message}`,
+          );
         }
       }
     } catch (error) {

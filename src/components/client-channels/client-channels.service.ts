@@ -48,7 +48,7 @@ export class ClientChannelsService {
     ) {}
 
     /** `outcome` is filled as the pick runs (logging only), so a caller that catches an error still has it. */
-    async engageRandomChannel(client: TelegramClient, userTgId: string, outcome: EngageOutcome = newEngageOutcome()): Promise<EngageOutcome> {
+    async engageRandomChannel(client: TelegramClient, userTgId: string, outcome: EngageOutcome = newEngageOutcome(), allowComment = true): Promise<EngageOutcome> {
         const [channel] = await this.model.aggregate<Pick<ClientChannelDocument, '_id' | 'channelId' | 'username'>>([
             { $match: { status: 'active', channelId: { $type: 'string', $ne: '' }, username: { $type: 'string', $ne: '' } } },
             { $sample: { size: 1 } },
@@ -57,7 +57,8 @@ export class ClientChannelsService {
         if (!channel) { outcome.reason = 'no_channel'; return outcome; }
         const stateId = `${userTgId}:${normalizeTelegramChannelId(channel.channelId)}`;
         const active = () => this.model.exists({ _id: channel._id, channelId: channel.channelId, status: 'active' });
-        return joinAndEngageWithClientChannel(client, channel, {
+        // allowComment=false: react only, never post a message.
+        return joinAndEngageWithClientChannel(client, channel, !allowComment ? undefined : {
             attempt: async (postId, postText, send) => {
                 if (!/^\d+$/.test(userTgId) || !await active()) return;
                 // One claim per user/channel pair, not per client record. Other users

@@ -166,7 +166,7 @@ describe('AccountMaintenanceService lifecycle ownership', () => {
 
     function setup(manager: any) {
       const { service } = createService();
-      const usersService = { updateByFilter: jest.fn().mockResolvedValue(1), delete: jest.fn() };
+      const usersService = { updateByFilter: jest.fn().mockResolvedValue(1), delete: jest.fn(), computeRelationshipScore: jest.fn().mockResolvedValue(undefined) };
       (service as any).usersService = usersService;
       const persist = jest.spyOn(service as any, 'persistDiscoveredChannels').mockResolvedValue(undefined);
       jest.spyOn(connectionManager, 'getClient').mockResolvedValue(manager);
@@ -296,12 +296,35 @@ describe('AccountMaintenanceService lifecycle ownership', () => {
       const { service, persist } = setup(manager);
       const engage = (service as any).clientChannelsService.engageRandomChannel;
       await (service as any).updateUser({ mobile: '10000000009', tgId: '99', createdAt: oldCreatedAt });
-      expect(engage).toHaveBeenCalledWith(manager.client, '99', expect.objectContaining({ reason: 'pending' }));
+      expect(engage).toHaveBeenCalledWith(manager.client, '99', expect.objectContaining({ reason: 'pending' }), true);
       expect(persist.mock.invocationCallOrder[0]).toBeLessThan(engage.mock.invocationCallOrder[0]);
       expect(connectionManager.unregisterClient).toHaveBeenCalledWith('10000000009');
     });
 
-    it('skips engageRandomChannel unless both createdAt and lastActive are older than 30 days', async () => {
+    it('rescored relationships on refresh only for accounts 30+ days old with a missing or 50+ day old score, capped per run', async () => {
+      const day = 24 * 60 * 60 * 1000;
+      const ago = (d: number) => new Date(Date.now() - d * day);
+      const run = async (user: Record<string, unknown>, scoredThisRun = 0) => {
+        const { service, usersService } = setup(makeManager());
+        (service as any).relationshipScoresThisRun = scoredThisRun;
+        await (service as any).updateUser({ mobile: '10000000009', tgId: '99', ...user });
+        return usersService.computeRelationshipScore;
+      };
+
+      expect(await run({ createdAt: ago(60) })).toHaveBeenCalledWith('10000000009');                                   // never scored
+      expect(await run({ createdAt: ago(60), relationships: { computedAt: ago(55) } })).toHaveBeenCalledTimes(1);      // stale
+      expect(await run({ createdAt: ago(60), relationships: { computedAt: ago(40) } })).not.toHaveBeenCalled();        // fresh
+      expect(await run({ createdAt: ago(10) })).not.toHaveBeenCalled();                                                 // too young
+      expect(await run({ createdAt: ago(60) }, 100)).not.toHaveBeenCalled();                                           // per-run cap
+
+      // a scoring failure does not fail the refresh
+      const { service, usersService } = setup(makeManager());
+      usersService.computeRelationshipScore.mockRejectedValue(new Error('boom'));
+      await expect((service as any).updateUser({ mobile: '10000000009', tgId: '99', createdAt: ago(60) })).resolves.toBeUndefined();
+      expect(usersService.delete).not.toHaveBeenCalled();
+    });
+
+    it('engages only when createdAt is older than 30 days; comments also need lastActive older than 30 days', async () => {
       const recentDate = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000);
       const recentDay = recentDate.toISOString().split('T')[0];
       const oldDay = oldCreatedAt.toISOString().split('T')[0];
@@ -317,11 +340,12 @@ describe('AccountMaintenanceService lifecycle ownership', () => {
         'client-channel engage channel=- acct=0009 joined=false reaction=none reason=account_too_recent post=- confirmed=- comment=off',
       );
 
-      // 2. Old createdAt, recent lastActive -> skip
+      // 2. Old createdAt, recent lastActive -> engage for reactions only, no comment
       const m2 = makeManager({ getLastForeignActiveDate: jest.fn().mockResolvedValue(recentDay) });
       const { service: s2 } = setup(m2);
       await (s2 as any).updateUser({ mobile: '10000000009', tgId: '99', createdAt: oldCreatedAt, lastActive: recentDay });
-      expect((s2 as any).clientChannelsService.engageRandomChannel).not.toHaveBeenCalled();
+      expect((s2 as any).clientChannelsService.engageRandomChannel).toHaveBeenCalledTimes(1);
+      expect((s2 as any).clientChannelsService.engageRandomChannel.mock.calls[0][3]).toBe(false);
 
       // 3. Recent createdAt, old lastActive -> skip
       const m3 = makeManager({ getLastForeignActiveDate: jest.fn().mockResolvedValue(oldDay) });
@@ -329,11 +353,12 @@ describe('AccountMaintenanceService lifecycle ownership', () => {
       await (s3 as any).updateUser({ mobile: '10000000009', tgId: '99', createdAt: recentDate, lastActive: oldDay });
       expect((s3 as any).clientChannelsService.engageRandomChannel).not.toHaveBeenCalled();
 
-      // 4. Both > 30 days -> engage
+      // 4. Both > 30 days -> engage with comments allowed
       const m4 = makeManager({ getLastForeignActiveDate: jest.fn().mockResolvedValue(oldDay) });
       const { service: s4 } = setup(m4);
       await (s4 as any).updateUser({ mobile: '10000000009', tgId: '99', createdAt: oldCreatedAt, lastActive: oldDay });
       expect((s4 as any).clientChannelsService.engageRandomChannel).toHaveBeenCalledTimes(1);
+      expect((s4 as any).clientChannelsService.engageRandomChannel.mock.calls[0][3]).toBe(true);
     });
 
     it('a channel failure still disconnects and allows the next user to refresh', async () => {

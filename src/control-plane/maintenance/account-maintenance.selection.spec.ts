@@ -61,6 +61,8 @@ import { UserSchema } from '../../components/users/schemas/user.schema';
       userModel: model,
       telegramService: { getOwnAccountMobiles: jest.fn().mockResolvedValue([]) },
       delete: jest.fn().mockResolvedValue(undefined),
+      // Scoring is covered in its own spec; here it would add a second login per user.
+      computeRelationshipScore: jest.fn().mockResolvedValue(undefined),
     });
     const pool = { findAll: jest.fn().mockResolvedValue([]), channelOwnerExclusion: jest.fn(ownerExclusion) };
     const channels = {
@@ -106,6 +108,26 @@ import { UserSchema } from '../../components/users/schemas/user.schema';
     expect(getClient).toHaveBeenCalledTimes(1);
     expect(result.processed).toBe(1);
     expect((updateUser.mock.calls[0][0] as any).updatedAt).toEqual(new Date(old.getTime() + 7000));
+  });
+
+  it('refreshes accounts every 7 days under 30 days old, every 30 days at 30 to 60 days old, every 60 days beyond', async () => {
+    const day = 24 * 60 * 60 * 1000;
+    const ago = (d: number) => new Date(Date.now() - d * day);
+    await seed([
+      { mobile: '919999991001', tgId: '801', createdAt: ago(200), updatedAt: ago(61) },  // over 60 old, 61 stale: due
+      { mobile: '919999991002', tgId: '802', createdAt: ago(200), updatedAt: ago(40) },  // over 60 old, 40 stale: not due
+      { mobile: '919999991003', tgId: '803', createdAt: ago(45), updatedAt: ago(31) },   // 45 old, 31 stale: due
+      { mobile: '919999991004', tgId: '804', createdAt: ago(20), updatedAt: ago(8) },    // young, 8 stale: due
+      { mobile: '919999991005', tgId: '805', createdAt: ago(20), updatedAt: ago(3) },    // young, 3 stale: not due
+      { mobile: '919999991006', tgId: '806', createdAt: ago(45), updatedAt: ago(20) },   // 45 old, 20 stale: not due
+    ]);
+    const getClient = jest.spyOn(connectionManager, 'getClient').mockImplementation(async (mobile) => makeManager(mobile) as any);
+    jest.spyOn(connectionManager, 'unregisterClient').mockResolvedValue(undefined as any);
+    const { service } = createService();
+
+    await service.processEligibleUsers(400, 0);
+
+    expect(getClient.mock.calls.map(([mobile]) => mobile).sort()).toEqual(['919999991001', '919999991003', '919999991004']);
   });
 
   it('counts the limit in mobiles, not in duplicate docs', async () => {
