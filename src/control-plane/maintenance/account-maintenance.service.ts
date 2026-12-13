@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
 import { sleep, type TotalList } from 'telegram/Helpers';
 import { Api } from 'telegram/tl';
 import type { Dialog } from 'telegram/tl/custom/dialog';
@@ -9,6 +9,7 @@ import {
   connectionManager,
   PromoteClientService,
   TelegramManager,
+  TgSignupService,
   UsersService,
 } from '../../components';
 import { parseError } from '../../utils';
@@ -48,6 +49,29 @@ const DUPLICATE_DOC_OVERFETCH = 5;
 const MAINTENANCE_RETRY_BASE_MS = 3 * 60 * 60 * 1000;
 const MAINTENANCE_RETRY_MAX_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_MAINTENANCE_FAILURES = 5;
+const ENGAGEMENT_MIN_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+
+function parseDateMs(value: unknown): number | null {
+  if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value.getTime();
+  if (typeof value === 'string' && value.trim()) {
+    const ms = Date.parse(value);
+    return Number.isNaN(ms) ? null : ms;
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  return null;
+}
+
+/** Client-channel reactions/comments require both createdAt and lastActive to be older than 30 days. */
+export function isEligibleForChannelEngagement(
+  createdAt: unknown,
+  lastActive: unknown,
+  nowMs = Date.now(),
+): boolean {
+  const cutoffMs = nowMs - ENGAGEMENT_MIN_AGE_MS;
+  const createdMs = parseDateMs(createdAt);
+  const lastActiveMs = parseDateMs(lastActive);
+  return createdMs !== null && createdMs < cutoffMs && lastActiveMs !== null && lastActiveMs < cutoffMs;
+}
 
 @Injectable()
 export class AccountMaintenanceService {
@@ -61,7 +85,56 @@ export class AccountMaintenanceService {
     private readonly bufferClientService: BufferClientService,
     private readonly promoteClientService: PromoteClientService,
     private readonly clientChannelsService: ClientChannelsService,
-  ) {}
+    @Optional() private readonly tgSignupService?: TgSignupService,
+  ) {
+    this.tgSignupService?.setOnSessionConfirmed((sessionString) =>
+      this.updateConfirmedUser(sessionString),
+    );
+  }
+
+  async updateConfirmedUser(sessionString: string): Promise<boolean> {
+    if (!sessionString) return false;
+    const rows = await this.usersService.executeQuery(
+      { session: sessionString, expired: false },
+      { updatedAt: -1, _id: 1 },
+      1,
+      0,
+    );
+    const user = rows?.[0];
+    if (!user?.mobile || !user?.tgId) return false;
+
+    const [bufferClients, promoteClients] = await Promise.all([
+      this.bufferClientService.findAll(),
+      this.promoteClientService.findAll(),
+    ]);
+    const poolMobiles = new Set(
+      [...bufferClients, ...promoteClients]
+        .map((client) => client.mobile)
+        .filter((mobile): mobile is string => Boolean(mobile)),
+    );
+    if (poolMobiles.has(user.mobile)) {
+      this.logger.log(`Post-confirm updateUser skipped for pool mobile ${user.mobile}`);
+      return false;
+    }
+
+    let owners: Set<string>;
+    try {
+      const forms = await this.bufferClientService.channelOwnerExclusion();
+      if (!Array.isArray(forms)) throw new Error('owner exclusion is not a list');
+      owners = new Set(forms);
+    } catch (error) {
+      this.logger.error('Post-confirm updateUser skipped: client-channel owner read failed', error);
+      return false;
+    }
+    const canon = canonMobile(user.mobile);
+    if (owners.has(user.mobile) || (canon && owners.has(canon))) {
+      this.logger.log(`Post-confirm updateUser skipped for channel owner ${user.mobile}`);
+      return false;
+    }
+
+    await this.updateUser(user);
+    return true;
+  }
 
   async processEligibleUsers(
     limit = 300,
@@ -164,9 +237,14 @@ export class AccountMaintenanceService {
     const rows = await this.usersService.executeQuery(
       {
         expired: false,
-        updatedAt: { $lt: weekAgo },
         ...(excludedMobiles.length ? { mobile: { $nin: excludedMobiles } } : {}),
         $or: [
+          // Recent confirmed signups that haven't had their initial updateUser yet (backfill + restart safety).
+          {
+            createdAt: { $gt: weekAgo },
+            sessionConfirmed: true,
+            maintenanceAt: { $exists: false },
+          },
           { createdAt: { $gt: monthAgo }, updatedAt: { $lt: weekAgo } },
           {
             createdAt: { $lte: monthAgo, $gt: threeMonthsAgo },
@@ -294,6 +372,7 @@ export class AccountMaintenanceService {
           twoFA: Boolean(hasPassword),
           ...(lastActive ? { lastActive } : {}),
           tgId: me.id.toString(),
+          maintenanceAt: new Date(),
           maintenanceFailures: 0,
           maintenanceRetryAt: null,
         } as any,
@@ -309,23 +388,28 @@ export class AccountMaintenanceService {
       }
       await this.persistDiscoveredChannels(dialogs);
       const outcome = newEngageOutcome();
-      try {
-        await this.clientChannelsService.engageRandomChannel(manager.client, me.id.toString(), outcome);
-        this.logger.log(engageLine(outcome, user.mobile));
-      } catch (engagementError) {
-        const raw = engagementError as { errorMessage?: string; message?: string };
-        const text = `${raw?.errorMessage ?? ''} ${raw?.message ?? ''}`;
-        // GramJS turns ResolveUsername's USERNAME_NOT_OCCUPIED into this text: the account cannot see the
-        // public username (the channel resolves for others). A skip, not a warning.
-        const hidden = containsToken(text, 'USERNAME_NOT_OCCUPIED') || /No user has ".*" as username/.test(text);
-        const code = engageErrorCode(raw);
-        // Session/account failures still belong to the existing retirement path below.
-        if (!hidden && MAINTENANCE_DEAD_CODES.some((token) => containsToken(text, token))) {
-          this.logger.warn(engageLine(outcome, user.mobile, `error:${code}`));
-          throw engagementError;
+      const effectiveLastActive = lastActive ?? user.lastActive;
+      if (!isEligibleForChannelEngagement(user.createdAt, effectiveLastActive)) {
+        this.logger.log(engageLine(outcome, user.mobile, 'account_too_recent'));
+      } else {
+        try {
+          await this.clientChannelsService.engageRandomChannel(manager.client, me.id.toString(), outcome);
+          this.logger.log(engageLine(outcome, user.mobile));
+        } catch (engagementError) {
+          const raw = engagementError as { errorMessage?: string; message?: string };
+          const text = `${raw?.errorMessage ?? ''} ${raw?.message ?? ''}`;
+          // GramJS turns ResolveUsername's USERNAME_NOT_OCCUPIED into this text: the account cannot see the
+          // public username (the channel resolves for others). A skip, not a warning.
+          const hidden = containsToken(text, 'USERNAME_NOT_OCCUPIED') || /No user has ".*" as username/.test(text);
+          const code = engageErrorCode(raw);
+          // Session/account failures still belong to the existing retirement path below.
+          if (!hidden && MAINTENANCE_DEAD_CODES.some((token) => containsToken(text, token))) {
+            this.logger.warn(engageLine(outcome, user.mobile, `error:${code}`));
+            throw engagementError;
+          }
+          if (hidden) this.logger.log(engageLine(outcome, user.mobile, 'username_hidden'));
+          else this.logger.warn(`${engageLine(outcome, user.mobile, `error:${code}`)} detail=${parseError(engagementError, 'ClientChannelEngagement', false).message}`);
         }
-        if (hidden) this.logger.log(engageLine(outcome, user.mobile, 'username_hidden'));
-        else this.logger.warn(`${engageLine(outcome, user.mobile, `error:${code}`)} detail=${parseError(engagementError, 'ClientChannelEngagement', false).message}`);
       }
     } catch (error) {
       const details = parseError(

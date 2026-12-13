@@ -243,7 +243,29 @@ describe('AccountMaintenanceService raw-user selection and retry state', () => {
     await service.processEligibleUsers(400, 0);
 
     const stored: any = await model.collection.findOne({});
+    expect(stored.maintenanceAt).toBeInstanceOf(Date);
     expect(stored.maintenanceFailures).toBe(0);
     expect(stored.maintenanceRetryAt).toBeNull();
+  });
+
+  it('selects recent confirmed users without maintenanceAt once, skips unconfirmed, and does not re-select after maintenanceAt is written', async () => {
+    const recent = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000);
+    await seed([
+      { mobile: '919999990011', tgId: '811', createdAt: recent, updatedAt: recent, sessionConfirmed: true },
+      { mobile: '919999990012', tgId: '812', createdAt: recent, updatedAt: recent, sessionConfirmed: false },
+    ]);
+    const getClient = jest.spyOn(connectionManager, 'getClient').mockImplementation(async (mobile) => makeManager(mobile) as any);
+    jest.spyOn(connectionManager, 'unregisterClient').mockResolvedValue(undefined as any);
+    const { service } = createService();
+
+    const first = await service.processEligibleUsers(400, 0);
+    expect(first.processed).toBe(1);
+    expect(getClient).toHaveBeenCalledWith('919999990011', expect.anything());
+
+    const stored: any = await model.collection.findOne({ mobile: '919999990011' });
+    expect(stored.maintenanceAt).toBeInstanceOf(Date);
+
+    // Second sweep must not re-select the now-maintained recent user or the unconfirmed user
+    expect(await (service as any).findEligibleUsers(400, 0)).toHaveLength(0);
   });
 });

@@ -56,9 +56,14 @@ describe('AccountMaintenanceService lifecycle ownership', () => {
     expect(sort).toEqual({ mobile: 1, updatedAt: -1, _id: 1 });
     expect([fetch, skip]).toEqual([2000, 0]);
     expect(query.expired).toBe(false);
-    expect(query.updatedAt.$lt).toBeInstanceOf(Date);
     expect(query.mobile).toEqual({ $nin: ['10000000001', '10000000002'] });
-    expect(query.$or).toHaveLength(3);
+    expect(query.$or).toHaveLength(4);
+    expect(query.$or[0]).toEqual({
+      createdAt: { $gt: expect.any(Date) },
+      sessionConfirmed: true,
+      maintenanceAt: { $exists: false },
+    });
+    expect(query.$or[1].updatedAt.$lt).toBeInstanceOf(Date);
     expect(JSON.stringify(query)).not.toContain('$in');
   });
 
@@ -193,22 +198,59 @@ describe('AccountMaintenanceService lifecycle ownership', () => {
       expect(connectionManager.unregisterClient).toHaveBeenCalledWith('10000000009');
     });
 
+    const oldCreatedAt = new Date(Date.now() - 40 * 24 * 60 * 60 * 1000);
+
     it('engages after discovery and still disconnects', async () => {
       const manager = makeManager();
       const { service, persist } = setup(manager);
       const engage = (service as any).clientChannelsService.engageRandomChannel;
-      await (service as any).updateUser({ mobile: '10000000009', tgId: '99' });
+      await (service as any).updateUser({ mobile: '10000000009', tgId: '99', createdAt: oldCreatedAt });
       expect(engage).toHaveBeenCalledWith(manager.client, '99', expect.objectContaining({ reason: 'pending' }));
       expect(persist.mock.invocationCallOrder[0]).toBeLessThan(engage.mock.invocationCallOrder[0]);
       expect(connectionManager.unregisterClient).toHaveBeenCalledWith('10000000009');
+    });
+
+    it('skips engageRandomChannel unless both createdAt and lastActive are older than 30 days', async () => {
+      const recentDate = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000);
+      const recentDay = recentDate.toISOString().split('T')[0];
+      const oldDay = oldCreatedAt.toISOString().split('T')[0];
+
+      // 1. Both recent -> skip
+      const m1 = makeManager({ getLastForeignActiveDate: jest.fn().mockResolvedValue(recentDay) });
+      const { service: s1, usersService: u1 } = setup(m1);
+      const log1 = jest.spyOn((s1 as any).logger, 'log').mockImplementation(() => undefined);
+      await (s1 as any).updateUser({ mobile: '10000000009', tgId: '99', createdAt: recentDate, lastActive: recentDay });
+      expect(u1.updateByFilter).toHaveBeenCalledTimes(1);
+      expect((s1 as any).clientChannelsService.engageRandomChannel).not.toHaveBeenCalled();
+      expect(log1.mock.calls.map(([m]) => String(m))).toContain(
+        'client-channel engage channel=- acct=0009 joined=false reaction=none reason=account_too_recent post=- confirmed=- comment=off',
+      );
+
+      // 2. Old createdAt, recent lastActive -> skip
+      const m2 = makeManager({ getLastForeignActiveDate: jest.fn().mockResolvedValue(recentDay) });
+      const { service: s2 } = setup(m2);
+      await (s2 as any).updateUser({ mobile: '10000000009', tgId: '99', createdAt: oldCreatedAt, lastActive: recentDay });
+      expect((s2 as any).clientChannelsService.engageRandomChannel).not.toHaveBeenCalled();
+
+      // 3. Recent createdAt, old lastActive -> skip
+      const m3 = makeManager({ getLastForeignActiveDate: jest.fn().mockResolvedValue(oldDay) });
+      const { service: s3 } = setup(m3);
+      await (s3 as any).updateUser({ mobile: '10000000009', tgId: '99', createdAt: recentDate, lastActive: oldDay });
+      expect((s3 as any).clientChannelsService.engageRandomChannel).not.toHaveBeenCalled();
+
+      // 4. Both > 30 days -> engage
+      const m4 = makeManager({ getLastForeignActiveDate: jest.fn().mockResolvedValue(oldDay) });
+      const { service: s4 } = setup(m4);
+      await (s4 as any).updateUser({ mobile: '10000000009', tgId: '99', createdAt: oldCreatedAt, lastActive: oldDay });
+      expect((s4 as any).clientChannelsService.engageRandomChannel).toHaveBeenCalledTimes(1);
     });
 
     it('a channel failure still disconnects and allows the next user to refresh', async () => {
       const { service, usersService } = setup(makeManager());
       const engage = (service as any).clientChannelsService.engageRandomChannel;
       engage.mockRejectedValueOnce(new Error('FLOOD_WAIT_300'));
-      await (service as any).updateUser({ mobile: '10000000009', tgId: '99' });
-      await (service as any).updateUser({ mobile: '10000000010', tgId: '100' });
+      await (service as any).updateUser({ mobile: '10000000009', tgId: '99', createdAt: oldCreatedAt });
+      await (service as any).updateUser({ mobile: '10000000010', tgId: '100', createdAt: oldCreatedAt });
       expect(usersService.updateByFilter).toHaveBeenCalledTimes(2);
       expect(engage).toHaveBeenCalledTimes(2);
       expect(usersService.delete).not.toHaveBeenCalled();
@@ -224,12 +266,12 @@ describe('AccountMaintenanceService lifecycle ownership', () => {
       engage.mockImplementationOnce(async (_c: unknown, _id: string, o: any) => Object.assign(o, {
         channel: 'divya_vc_1', joined: true, reaction: '🔥', reason: 'reacted', post: 3, confirmed: true,
       }));
-      await (service as any).updateUser({ mobile: '10000000009', tgId: '99' });
+      await (service as any).updateUser({ mobile: '10000000009', tgId: '99', createdAt: oldCreatedAt });
       engage.mockImplementationOnce(async (_c: unknown, _id: string, o: any) => {
         o.channel = 'keerthi_vc_1';
         throw new Error('No user has "keerthi_vc_1" as username');
       });
-      await (service as any).updateUser({ mobile: '10000000010', tgId: '100' });
+      await (service as any).updateUser({ mobile: '10000000010', tgId: '100', createdAt: oldCreatedAt });
       const lines = log.mock.calls.map(([m]) => String(m)).filter((m) => m.startsWith('client-channel engage'));
       expect(lines).toEqual([
         'client-channel engage channel=divya_vc_1 acct=0009 joined=true reaction=🔥 reason=reacted post=3 confirmed=yes comment=off',
@@ -242,14 +284,14 @@ describe('AccountMaintenanceService lifecycle ownership', () => {
       const { service } = setup(makeManager());
       const warn = jest.spyOn((service as any).logger, 'warn').mockImplementation(() => undefined);
       (service as any).clientChannelsService.engageRandomChannel.mockRejectedValueOnce(Object.assign(new Error('x'), { errorMessage: 'CHANNELS_TOO_MUCH' }));
-      await (service as any).updateUser({ mobile: '10000000009', tgId: '99' });
+      await (service as any).updateUser({ mobile: '10000000009', tgId: '99', createdAt: oldCreatedAt });
       expect(warn.mock.calls.map(([m]) => String(m)).find((m) => m.startsWith('client-channel engage'))).toMatch(/reason=error:CHANNELS_TOO_MUCH /);
     });
 
     it('a session failure during engagement still follows session retirement', async () => {
       const { service, usersService } = setup(makeManager());
       (service as any).clientChannelsService.engageRandomChannel.mockRejectedValue(new Error('AUTH_KEY_UNREGISTERED'));
-      await (service as any).updateUser({ mobile: '10000000009', tgId: '99' });
+      await (service as any).updateUser({ mobile: '10000000009', tgId: '99', createdAt: oldCreatedAt });
       expect(usersService.delete).toHaveBeenCalled();
       expect(connectionManager.unregisterClient).toHaveBeenCalledWith('10000000009');
     });
@@ -335,6 +377,85 @@ describe('AccountMaintenanceService lifecycle ownership', () => {
       await (service as any).updateUser({ mobile: '10000000009', tgId: '99' });
 
       expect(usersService.delete).toHaveBeenCalledWith('99', expect.stringContaining('AUTH_KEY_UNREGISTERED'), { failedSession: 'users-session-B' });
+    });
+  });
+
+  describe('updateConfirmedUser (immediate post-confirmation updateUser)', () => {
+    it('registers on TgSignupService and runs updateUser for a confirmed non-pool user', async () => {
+      let registered: ((s: string) => Promise<void> | void) | undefined;
+      const tgSignupService = {
+        setOnSessionConfirmed: jest.fn((fn: (s: string) => Promise<void> | void) => {
+          registered = fn;
+        }),
+      };
+      const usersService = {
+        executeQuery: jest.fn().mockResolvedValue([{ mobile: '919999000910', tgId: '910', session: 'sess-910' }]),
+      };
+      const bufferClientService = {
+        findAll: jest.fn().mockResolvedValue([]),
+        channelOwnerExclusion: jest.fn().mockResolvedValue([]),
+      };
+      const promoteClientService = {
+        findAll: jest.fn().mockResolvedValue([]),
+      };
+      const service = new AccountMaintenanceService(
+        usersService as any,
+        {} as any,
+        {} as any,
+        bufferClientService as any,
+        promoteClientService as any,
+        {} as any,
+        tgSignupService as any,
+      );
+      const updateSpy = jest.spyOn(service as any, 'updateUser').mockResolvedValue(undefined);
+
+      expect(tgSignupService.setOnSessionConfirmed).toHaveBeenCalledTimes(1);
+      await registered!('sess-910');
+
+      expect(usersService.executeQuery).toHaveBeenCalledWith(
+        { session: 'sess-910', expired: false },
+        { updatedAt: -1, _id: 1 },
+        1,
+        0,
+      );
+      expect(updateSpy).toHaveBeenCalledWith(expect.objectContaining({ mobile: '919999000910', tgId: '910' }));
+    });
+
+    it('skips pool mobiles, channel owners, and fails closed when owner exclusion throws', async () => {
+      const usersService = {
+        executeQuery: jest.fn().mockResolvedValue([{ mobile: '919999000911', tgId: '911', session: 'sess-911' }]),
+      };
+      const bufferClientService = {
+        findAll: jest.fn().mockResolvedValue([{ mobile: '919999000911' }]),
+        channelOwnerExclusion: jest.fn().mockResolvedValue([]),
+      };
+      const promoteClientService = {
+        findAll: jest.fn().mockResolvedValue([]),
+      };
+      const service = new AccountMaintenanceService(
+        usersService as any,
+        {} as any,
+        {} as any,
+        bufferClientService as any,
+        promoteClientService as any,
+        {} as any,
+      );
+      const updateSpy = jest.spyOn(service as any, 'updateUser').mockResolvedValue(undefined);
+
+      // Pool mobile skipped
+      expect(await service.updateConfirmedUser('sess-911')).toBe(false);
+      expect(updateSpy).not.toHaveBeenCalled();
+
+      // Channel owner skipped
+      bufferClientService.findAll.mockResolvedValue([]);
+      bufferClientService.channelOwnerExclusion.mockResolvedValue(['919999000911']);
+      expect(await service.updateConfirmedUser('sess-911')).toBe(false);
+      expect(updateSpy).not.toHaveBeenCalled();
+
+      // Owner lookup failure fails closed
+      bufferClientService.channelOwnerExclusion.mockRejectedValue(new Error('db down'));
+      expect(await service.updateConfirmedUser('sess-911')).toBe(false);
+      expect(updateSpy).not.toHaveBeenCalled();
     });
   });
 });

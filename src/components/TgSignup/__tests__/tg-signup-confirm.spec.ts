@@ -235,4 +235,72 @@ describe('TgSignupService session confirmation (GetAuthorizations + confirm-stat
         );
         expect(clientRevoked.disconnect).toHaveBeenCalledTimes(1);
     });
+
+    test('triggers onSessionConfirmed after disconnecting confirm client on checkConfirmStatus and timeout confirm, never on revoke', async () => {
+        class FakeGetAuthorizations {}
+        (Api.account as any).GetAuthorizations = FakeGetAuthorizations;
+
+        const { service } = createHarness();
+        const events: string[] = [];
+        const onConfirmed = jest.fn(async (sess: string) => {
+            events.push(`confirmed:${sess}`);
+        });
+        service.setOnSessionConfirmed(onConfirmed);
+
+        // 1. Confirmed via checkConfirmStatus
+        const client1 = {
+            connected: true,
+            invoke: jest.fn().mockResolvedValue({ authorizations: [{ current: true, unconfirmed: false }] }),
+            disconnect: jest.fn(async () => { events.push('disconnect:sess-906'); }),
+        } as any;
+        const resp1 = await (service as any).finalizeAuthenticatedSession(
+            '919999000906',
+            client1,
+            { id: '906', phone: '919999000906', firstName: 'A', username: '' },
+            'sess-906',
+        );
+        const res1 = await service.checkConfirmStatus(resp1.confirmToken, true);
+        expect(res1.status).toBe('confirmed');
+        await new Promise((r) => setImmediate(r));
+        expect(onConfirmed).toHaveBeenCalledWith('sess-906');
+        expect(events).toEqual(['disconnect:sess-906', 'confirmed:sess-906']);
+
+        // 2. Confirmed via finalizeExpiredConfirmSession
+        const client2 = {
+            connected: true,
+            invoke: jest.fn().mockResolvedValue({ authorizations: [{ current: true, unconfirmed: false }] }),
+            disconnect: jest.fn(async () => { events.push('disconnect:sess-907'); }),
+        } as any;
+        const resp2 = await (service as any).finalizeAuthenticatedSession(
+            '919999000907',
+            client2,
+            { id: '907', phone: '919999000907', firstName: 'B', username: '' },
+            'sess-907',
+        );
+        await (service as any).finalizeExpiredConfirmSession(resp2.confirmToken);
+        await new Promise((r) => setImmediate(r));
+        expect(onConfirmed).toHaveBeenCalledWith('sess-907');
+        expect(events.slice(-2)).toEqual(['disconnect:sess-907', 'confirmed:sess-907']);
+
+        // 3. Revoked session must NOT trigger onSessionConfirmed
+        const client3 = {
+            connected: true,
+            invoke: jest.fn()
+                .mockResolvedValueOnce({ authorizations: [{ current: true, unconfirmed: true }] })
+                .mockRejectedValueOnce({ errorMessage: 'SESSION_REVOKED' }),
+            disconnect: jest.fn().mockResolvedValue(undefined),
+        } as any;
+        const resp3 = await (service as any).finalizeAuthenticatedSession(
+            '919999000908',
+            client3,
+            { id: '908', phone: '919999000908', firstName: 'C', username: '' },
+            'sess-908',
+        );
+        const entry3 = (TgSignupService as any).confirmSessions.get(resp3.confirmToken);
+        entry3.lastCheckedAt = 0;
+        const res3 = await service.checkConfirmStatus(resp3.confirmToken);
+        expect(res3.status).toBe('revoked');
+        await new Promise((r) => setImmediate(r));
+        expect(onConfirmed).toHaveBeenCalledTimes(2);
+    });
 });

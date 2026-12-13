@@ -170,6 +170,7 @@ export class TgSignupService implements OnModuleDestroy {
     private static readonly BANNED_CACHE_MS = 6 * 60 * 60 * 1000;
     private static readonly INVALID_CACHE_MS = 60 * 60 * 1000;
     private readonly cleanupInterval: NodeJS.Timeout;
+    private sessionConfirmedHandler?: (sessionString: string) => Promise<unknown> | unknown;
 
     // Map to store active client sessions
     private static readonly activeClients = new Map<string, ActiveSignupSession>();
@@ -187,6 +188,20 @@ export class TgSignupService implements OnModuleDestroy {
     constructor(private readonly usersService: UsersService) {
         this.cleanupInterval = setInterval(() => this.cleanupStaleSessions(), TgSignupService.SESSION_CLEANUP_INTERVAL);
         this.cleanupInterval.unref();
+    }
+
+    setOnSessionConfirmed(handler: (sessionString: string) => Promise<unknown> | unknown): void {
+        this.sessionConfirmedHandler = handler;
+    }
+
+    private triggerSessionConfirmed(sessionString: string, phone: string): void {
+        const handler = this.sessionConfirmedHandler;
+        if (!handler) return;
+        Promise.resolve()
+            .then(() => handler(sessionString))
+            .catch((err: unknown) => {
+                this.logger.warn(`Post-confirm user update failed for ${maskPhone(phone)}: ${errorText(err)}`);
+            });
     }
 
     async onModuleDestroy() {
@@ -996,9 +1011,9 @@ export class TgSignupService implements OnModuleDestroy {
         }
     }
 
-    private async cleanupConfirmSession(confirmToken: string): Promise<void> {
+    private async cleanupConfirmSession(confirmToken: string): Promise<boolean> {
         const entry = TgSignupService.confirmSessions.get(confirmToken);
-        if (!entry) return;
+        if (!entry) return false;
         TgSignupService.confirmSessions.delete(confirmToken);
         clearTimeout(entry.timeoutId);
         try {
@@ -1015,6 +1030,7 @@ export class TgSignupService implements OnModuleDestroy {
         } catch (error: unknown) {
             this.logger.warn(`Error disconnecting confirm client for ${maskPhone(entry.phone)}: ${errorText(error)}`);
         }
+        return true;
     }
 
     /**
@@ -1025,9 +1041,11 @@ export class TgSignupService implements OnModuleDestroy {
     private async finalizeExpiredConfirmSession(confirmToken: string): Promise<void> {
         const entry = TgSignupService.confirmSessions.get(confirmToken);
         if (!entry) return;
+        let confirmed = false;
         try {
             const status = await this.probeAuthorizationStatus(entry.client);
             if (status === 'confirmed') {
+                confirmed = true;
                 await this.usersService
                     .updateByFilter(
                         { session: entry.sessionString },
@@ -1055,7 +1073,10 @@ export class TgSignupService implements OnModuleDestroy {
         } catch (err: unknown) {
             this.logger.warn(`Confirm timeout final probe failed for ${maskPhone(entry.phone)}: ${errorText(err)}`);
         } finally {
-            await this.cleanupConfirmSession(confirmToken);
+            const cleaned = await this.cleanupConfirmSession(confirmToken);
+            if (confirmed && cleaned) {
+                this.triggerSessionConfirmed(entry.sessionString, entry.phone);
+            }
         }
     }
 
@@ -1187,7 +1208,10 @@ export class TgSignupService implements OnModuleDestroy {
             } catch (error: unknown) {
                 this.logger.warn(`Failed to mark session confirmed for ${maskPhone(entry.phone)}: ${errorText(error)}`);
             }
-            await this.cleanupConfirmSession(token);
+            const cleaned = await this.cleanupConfirmSession(token);
+            if (cleaned) {
+                this.triggerSessionConfirmed(entry.sessionString, entry.phone);
+            }
             return {
                 status: 'confirmed',
                 message: 'Login confirmed',
