@@ -43,15 +43,28 @@ describe('payment telemetry cards (client line first, no IP)', () => {
     expect(render(`${head}{"a":"1","b":""}`)).toBe('<b>keerthi2</b>\n<table bordered striped compact><tr><th colspan="2">Form</th></tr><tr><td><b>a</b></td><td><code>1</code></td></tr></table>');
   });
 
-  test('event codes read as plain words', () => {
+  test('strips IPv4 and IPv6 from colon-delimited analytics.ts headers', () => {
+    expect(render('keerthi2:2409:40d0:2403:852f:8000::\n\nPayButton')).toBe('<b>keerthi2</b><br/><br/><b>Tapped Pay</b><br/>');
+    expect(render('ramya2:122.161.48.9\n\nChatIncomingCallPromptAccepted:ramya2')).toBe('<b>ramya2</b><br/><br/><b>Incoming call prompt · accepted</b><br/>');
+  });
+
+  test('event codes read as clean, scannable labels', () => {
     const title = (body: string) => telemetryToRich(`${head}${body}`).title;
-    expect(title('PayButton')).toBe('Payment site · tapped Pay');
-    expect(title('LOGIN TAB')).toBe('Payment site · opened Login');
-    expect(title('ChatOpened:keerthi2')).toBe('Payment site · opened the chat');
-    expect(title('UPI ID Copied : abc@ybl')).toBe('Payment site · copied UPI abc@ybl');
-    expect(title('PaymentOption_gpay')).toBe('Payment site · chose gpay');
-    expect(title('SomethingNew')).toBe('Payment site · SomethingNew');
-    expect(render(`${head}PayButton`)).toBe('<b>keerthi2</b><br/><br/><b>Payment site · tapped Pay</b><br/>');
+    expect(title('PayButton')).toBe('Tapped Pay');
+    expect(title('LOGIN TAB')).toBe('Opened Login');
+    expect(title('ChatOpened:keerthi2')).toBe('Opened chat');
+    expect(title('UPI ID Copied : abc@ybl')).toBe('Copied UPI · abc@ybl');
+    expect(title('PaymentOption_gpay')).toBe('Selected gpay');
+    expect(title('ChatIncomingCallPromptShown:keerthi2')).toBe('Incoming call prompt · shown');
+    expect(title('ChatIncomingCallPromptAccepted:keerthi2')).toBe('Incoming call prompt · accepted');
+    expect(title('ChatIncomingCallPromptDeclined:keerthi2')).toBe('Incoming call prompt · declined');
+    expect(title('ChatVideoCallEnded:keerthi2:outgoing:completed:42s')).toBe('Video call ended · outgoing · completed (42s)');
+    expect(title('SignInGateOpened:call2:keerthi2')).toBe('Sign-in gate · 2nd call');
+    expect(title('RecoveryCallShown:no')).toBe('Recovery call (no) · ringing');
+    expect(title('RecoveryCallAccepted:no')).toBe('Recovery call (no) · accepted');
+    expect(title('RecoveryCallRetryTapped:no:18s')).toBe('Recovery call (no) · tapped Retry (18s)');
+    expect(title('SomethingNew')).toBe('SomethingNew');
+    expect(render(`${head}PayButton`)).toBe('<b>keerthi2</b><br/><br/><b>Tapped Pay</b><br/>');
   });
 
   test('the response does not wait for the Telegram send (it never resolves here)', async () => {

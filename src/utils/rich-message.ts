@@ -333,24 +333,52 @@ function signupCard(form: Record<string, unknown>): Pick<RichNotificationInput, 
     };
 }
 
-/** Payment-site event codes (analytics.ts sendUpdate) in plain words. */
+const SIGNIN_GATE_LABELS: Record<string, string> = {
+    call2: '2nd call',
+    chat_return: 'returning chat',
+    chat_engaged: '6th message',
+    phone_unlock: 'phone unlock',
+};
+
+/** Payment-site event codes (analytics.ts sendUpdate) in plain, scannable words. */
 const TELEMETRY_EVENTS: [RegExp, (m: RegExpExecArray) => string][] = [
-    [/^PayButton$/i, () => 'tapped Pay'],
-    [/^QRButton$/i, () => 'opened the QR code'],
-    [/^Whats?ap?pBtn$/i, () => 'tapped WhatsApp'],
-    [/^LOGIN TAB$/i, () => 'opened Login'],
-    [/^Register TAB$/i, () => 'opened Register'],
-    [/^eyeIcon$/i, () => 'showed the password'],
-    [/^ChatOpened(?::.*)?$/i, () => 'opened the chat'],
-    [/^UPI ID Copied\s*:\s*(.+)$/i, (m) => `copied UPI ${m[1].trim()}`],
-    [/^PaymentOption_(.+)$/i, (m) => `chose ${m[1].trim()}`],
-    [/^Payment initiated\s*:\s*(.+)$/i, (m) => `started payment: ${m[1].trim()}`],
+    [/^PayButton$/i, () => 'Tapped Pay'],
+    [/^ChatPayButton$/i, () => 'Chat · tapped Pay'],
+    [/^QRButton$/i, () => 'Opened QR code'],
+    [/^ChatQRButton$/i, () => 'Chat · opened QR code'],
+    [/^Whats?ap?pBtn$/i, () => 'Tapped WhatsApp'],
+    [/^LOGIN TAB$/i, () => 'Opened Login'],
+    [/^Register TAB$/i, () => 'Opened Register'],
+    [/^eyeIcon$/i, () => 'Tapped phone unlock'],
+    [/^ProfileTypingPillClicked$/i, () => 'Tapped typing indicator'],
+    [/^NotificationBannerClicked$/i, () => 'Tapped notification banner'],
+    [/^NotificationOpenBtnClicked$/i, () => 'Tapped notification open'],
+    [/^TelegramChoiceModalOpened$/i, () => 'Opened Telegram choice modal'],
+    [/^TelegramChoice_AutoChatInBrowser$/i, () => 'Auto-opened browser chat (5s)'],
+    [/^TelegramChoice_ChatInBrowser$/i, () => 'Chose browser chat'],
+    [/^TelegramChoice_OpenTelegramApp$/i, () => 'Chose Telegram app'],
+    [/^ChatOpened(?::.*)?$/i, () => 'Opened chat'],
+    [/^ChatVideoCallClicked(?::.*)?$/i, () => 'Started video call'],
+    [/^ChatVideoCallEnded:[^:]+:([^:]+):([^:]+):(.+)$/i, (m) => `Video call ended · ${m[1]} · ${m[2]} (${m[3]})`],
+    [/^ChatIncomingCallPromptShown(?::.*)?$/i, () => 'Incoming call prompt · shown'],
+    [/^ChatIncomingCallPromptAccepted(?::.*)?$/i, () => 'Incoming call prompt · accepted'],
+    [/^ChatIncomingCallPromptDeclined(?::.*)?$/i, () => 'Incoming call prompt · declined'],
+    [/^SignInGateOpened:([^:]+)(?::.*)?$/i, (m) => `Sign-in gate · ${SIGNIN_GATE_LABELS[m[1].toLowerCase()] ?? m[1]}`],
+    [/^RecoveryCallShown:([^:]+)$/i, (m) => `Recovery call (${m[1]}) · ringing`],
+    [/^RecoveryCallAccepted:([^:]+)$/i, (m) => `Recovery call (${m[1]}) · accepted`],
+    [/^RecoveryCallDeclined:([^:]+)$/i, (m) => `Recovery call (${m[1]}) · declined`],
+    [/^RecoveryCallEnded:([^:]+):(.+)$/i, (m) => `Recovery call (${m[1]}) · ended (${m[2]})`],
+    [/^RecoveryCallRetryTapped:([^:]+):(.+)$/i, (m) => `Recovery call (${m[1]}) · tapped Retry (${m[2]})`],
+    [/^UPI ID Copied\s*:\s*(.+)$/i, (m) => `Copied UPI · ${m[1].trim()}`],
+    [/^PaymentOption_(.+)$/i, (m) => `Selected ${m[1].trim()}`],
+    [/^Payment initiated\s*:\s*(.+)$/i, (m) => `Started payment · ${m[1].trim()}`],
+    [/^Payment failed\s*:\s*(.+)$/i, (m) => `Payment failed · ${m[1].trim()}`],
 ];
 
 function telemetryEvent(body: string): string | undefined {
     for (const [re, words] of TELEMETRY_EVENTS) {
         const m = re.exec(body);
-        if (m) return `Payment site · ${words(m)}`;
+        if (m) return words(m);
     }
     return undefined;
 }
@@ -359,7 +387,8 @@ export function telemetryToRich(text: string): RichNotificationInput {
     const plain = String(text ?? '').replace(/<br\s*\/?>/gi, '\n').replace(HTML_TAG, '').replace(/&(lt|gt|quot|#39|amp);/g, (m) => ENTITIES[m] ?? m);
     const lines = plain.split('\n');
     const first = lines.findIndex((l) => l.trim());
-    const source = first < 0 ? '' : lines[first].trim().split(' · ')[0].trim();
+    // Strip IP whether formatted as "client · 2409:..." (legacy) or "client:2409:..." (analytics.ts).
+    const source = first < 0 ? '' : lines[first].trim().split(/\s*·\s*|:/)[0].trim();
     const base = { houseStyle: true, ...(source ? { source } : {}) };
     const body = first < 0 ? '' : lines.slice(first + 1).join('\n').trim();
     if (!body) return { ...base, title: 'Telemetry' };
@@ -375,7 +404,7 @@ export function telemetryToRich(text: string): RichNotificationInput {
     } catch { /* not JSON */ }
     const event = !body.includes('\n') ? telemetryEvent(body) : undefined;
     if (event) return { ...base, title: event };
-    if (!body.includes('\n') && body.length <= 60 && !TELEMETRY_LABEL.test(body)) return { ...base, title: `Payment site · ${body}` };
+    if (!body.includes('\n') && body.length <= 60 && !TELEMETRY_LABEL.test(body)) return { ...base, title: body };
     // No title line: the client name and the quoted message say it all (owner, 2026-10-18).
     return { ...base, title: '', quote: body.slice(0, 3000), quoteLabel: '' };
 }
