@@ -40,6 +40,18 @@ export class PushSubscriptionRecord {
   lastSentLocalDate: string;
 
   @Prop({ default: 0 })
+  sentCountToday?: number;
+
+  @Prop({ default: '' , trim: true })
+  region?: string;
+
+  @Prop({ default: 'en', trim: true, lowercase: true })
+  language?: string;
+
+  @Prop({ type: Number, default: null })
+  activeHour?: number | null;
+
+  @Prop({ default: 0 })
   consecutiveFailures: number;
 }
 

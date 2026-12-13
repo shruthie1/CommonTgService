@@ -12,6 +12,7 @@ import {
   getLocalTimeParts,
   isSubscriptionDue,
   pickIndianReminderMessage,
+  resolveLanguageFromRegion,
 } from '../push-messages';
 
 function toBase64Url(buf: Buffer): string {
@@ -55,54 +56,95 @@ describe('Web Push crypto & reminder scheduling', () => {
     expect(frame[21]).toBe(0x04);
   });
 
-  test('enforces waking hours (10:00-22:59 local), 6h activity gap, and max 1 notification per client per local day', () => {
-    // 2026-12-12 08:00 UTC = 13:30 IST (waking), 03:00 America/New_York (sleeping)
-    const nowMs = Date.UTC(2026, 11, 12, 8, 0, 0);
-    const eightHoursAgo = nowMs - 8 * 60 * 60 * 1000;
-    const twoHoursAgo = nowMs - 2 * 60 * 60 * 1000;
+  test('enforces morning (07:30), evening (18:30), personalized activeHour slots, 6h gap, and max 2 pushes/day', () => {
+    // 2026-12-12 02:00 UTC = 07:30 IST (morning slot)
+    const morningIst = Date.UTC(2026, 11, 12, 2, 0, 0);
+    // 2026-12-12 08:00 UTC = 13:30 IST (afternoon — only due if user activeHour=13), 03:00 NY (sleeping)
+    const afternoonIst = Date.UTC(2026, 11, 12, 8, 0, 0);
+    // 2026-12-12 13:00 UTC = 18:30 IST (evening slot)
+    const eveningIst = Date.UTC(2026, 11, 12, 13, 0, 0);
 
-    // Eligible in IST
-    const istDue = isSubscriptionDue(
-      { timezone: 'Asia/Kolkata', lastActiveAt: eightHoursAgo, lastSentAt: 0, lastSentLocalDate: '' },
-      nowMs,
+    const eightHoursAgo = eveningIst - 8 * 60 * 60 * 1000;
+    const twoHoursAgo = eveningIst - 2 * 60 * 60 * 1000;
+
+    // Morning 07:30 IST is due
+    expect(
+      isSubscriptionDue(
+        { timezone: 'Asia/Kolkata', lastActiveAt: morningIst - 8 * 3600_000, lastSentAt: 0, lastSentLocalDate: '' },
+        morningIst,
+      ).due,
+    ).toBe(true);
+
+    // Afternoon 13:30 IST is due for an afternoon-active user (activeHour=13)
+    const afternoonUser = isSubscriptionDue(
+      { timezone: 'Asia/Kolkata', activeHour: 13, lastActiveAt: afternoonIst - 8 * 3600_000, lastSentAt: 0, lastSentLocalDate: '' },
+      afternoonIst,
     );
-    expect(istDue.due).toBe(true);
-    expect(istDue.local.hour).toBe(13);
-    expect(istDue.local.localDate).toBe('2026-12-12');
+    expect(afternoonUser.due).toBe(true);
+    expect(afternoonUser.local.hour).toBe(13);
+
+    // Afternoon 13:30 IST is NOT due for a morning-only user (activeHour=9)
+    expect(
+      isSubscriptionDue(
+        { timezone: 'Asia/Kolkata', activeHour: 9, lastActiveAt: afternoonIst - 8 * 3600_000, lastSentAt: 0, lastSentLocalDate: '' },
+        afternoonIst,
+      ).due,
+    ).toBe(false);
 
     // Blocked in sleeping timezone (03:00 New York)
-    const nySleeping = isSubscriptionDue(
-      { timezone: 'America/New_York', lastActiveAt: eightHoursAgo, lastSentAt: 0, lastSentLocalDate: '' },
-      nowMs,
-    );
-    expect(nySleeping.due).toBe(false);
+    expect(
+      isSubscriptionDue(
+        { timezone: 'America/New_York', lastActiveAt: afternoonIst - 8 * 3600_000, lastSentAt: 0, lastSentLocalDate: '' },
+        afternoonIst,
+      ).due,
+    ).toBe(false);
 
-    // Blocked when already sent today for this client
-    const alreadySentToday = isSubscriptionDue(
-      { timezone: 'Asia/Kolkata', lastActiveAt: eightHoursAgo, lastSentAt: eightHoursAgo, lastSentLocalDate: '2026-12-12' },
-      nowMs,
-    );
-    expect(alreadySentToday.due).toBe(false);
+    // 2nd push on same day IS allowed in evening after 6h gap when sentCountToday=1
+    expect(
+      isSubscriptionDue(
+        { timezone: 'Asia/Kolkata', lastActiveAt: eightHoursAgo, lastSentAt: eightHoursAgo, lastSentLocalDate: '2026-12-12', sentCountToday: 1 },
+        eveningIst,
+      ).due,
+    ).toBe(true);
+
+    // 3rd push on same day is BLOCKED when sentCountToday=2
+    expect(
+      isSubscriptionDue(
+        { timezone: 'Asia/Kolkata', lastActiveAt: eightHoursAgo, lastSentAt: eightHoursAgo, lastSentLocalDate: '2026-12-12', sentCountToday: 2 },
+        eveningIst,
+      ).due,
+    ).toBe(false);
 
     // Blocked when user was active < 6h ago
-    const recentlyActive = isSubscriptionDue(
-      { timezone: 'Asia/Kolkata', lastActiveAt: twoHoursAgo, lastSentAt: 0, lastSentLocalDate: '' },
-      nowMs,
-    );
-    expect(recentlyActive.due).toBe(false);
+    expect(
+      isSubscriptionDue(
+        { timezone: 'Asia/Kolkata', lastActiveAt: twoHoursAgo, lastSentAt: 0, lastSentLocalDate: '' },
+        eveningIst,
+      ).due,
+    ).toBe(false);
   });
 
-  test('falls back to Asia/Kolkata on invalid timezone and picks casual Indian-style copy', () => {
+  test('maps Indian states to local languages and picks localized time-of-day copy', () => {
     const nowMs = Date.UTC(2026, 11, 12, 14, 0, 0); // 19:30 IST
     const local = getLocalTimeParts('Invalid/Zone', nowMs);
     expect(local.hour).toBe(19);
 
-    const dayMsg = pickIndianReminderMessage(13, () => 0);
-    const eveMsg = pickIndianReminderMessage(18, () => 0);
-    const nightMsg = pickIndianReminderMessage(21, () => 0);
-    expect(dayMsg.length).toBeGreaterThan(5);
-    expect(eveMsg.length).toBeGreaterThan(5);
-    expect(nightMsg.length).toBeGreaterThan(5);
+    expect(resolveLanguageFromRegion('Telangana')).toBe('te');
+    expect(resolveLanguageFromRegion('Andhra Pradesh')).toBe('te');
+    expect(resolveLanguageFromRegion('Tamil Nadu')).toBe('ta');
+    expect(resolveLanguageFromRegion('Karnataka')).toBe('kn');
+    expect(resolveLanguageFromRegion('Kerala')).toBe('ml');
+    expect(resolveLanguageFromRegion('Maharashtra')).toBe('hi');
+    expect(resolveLanguageFromRegion('Delhi')).toBe('hi');
+    expect(resolveLanguageFromRegion('')).toBe('en');
+    expect(resolveLanguageFromRegion('California')).toBe('en');
+
+    expect(pickIndianReminderMessage(7, 'en', () => 0)).toContain('woke up');
+    expect(pickIndianReminderMessage(7, 'te', () => 0)).toContain('lechava');
+    expect(pickIndianReminderMessage(13, 'ta', () => 0)).toContain('aacha');
+    expect(pickIndianReminderMessage(19, 'kn', () => 0)).toContain('mugitha');
+    expect(pickIndianReminderMessage(22, 'ml', () => 0)).toContain('urangiyille');
+    expect(pickIndianReminderMessage(8, 'hi', () => 0)).toContain('uth gaye');
   });
 
   test('blocks non-push / internal SSRF endpoints and malformed keys', () => {
@@ -124,7 +166,7 @@ describe('Web Push crypto & reminder scheduling', () => {
     process.env.VAPID_PRIVATE_KEY = toBase64Url(key.getPrivateKey());
 
     try {
-      const now = Date.UTC(2026, 11, 12, 8, 0, 0); // 13:30 IST, 03:00 NY
+      const now = Date.UTC(2026, 11, 12, 13, 0, 0); // 18:30 IST (evening slot), 03:00 Honolulu (sleeping)
       const validKeys = {
         p256dh: toBase64Url(key.getPublicKey()),
         auth: toBase64Url(randomBytes(16)),
@@ -148,7 +190,7 @@ describe('Web Push crypto & reminder scheduling', () => {
           endpoint: 'https://fcm.googleapis.com/fcm/send/sleeping',
           clientId: 'shruthi1',
           clientName: 'Shruthi',
-          timezone: 'America/New_York',
+          timezone: 'Pacific/Honolulu',
           chatUrl: '/chat',
           lastActiveAt: now - 86_400_000,
           lastSentAt: 0,
@@ -287,7 +329,7 @@ describe('Web Push crypto & reminder scheduling', () => {
     process.env.VAPID_PRIVATE_KEY = toBase64Url(key.getPrivateKey());
 
     try {
-      const now = Date.UTC(2026, 11, 12, 8, 0, 0); // 13:30 IST
+      const now = Date.UTC(2026, 11, 12, 13, 0, 0); // 18:30 IST (evening slot)
       const validKeys = {
         p256dh: toBase64Url(key.getPublicKey()),
         auth: toBase64Url(randomBytes(16)),

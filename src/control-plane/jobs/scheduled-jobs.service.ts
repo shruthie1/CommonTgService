@@ -115,7 +115,7 @@ export class ScheduledJobsService implements OnModuleInit, OnModuleDestroy {
       await this.channelPosts?.runDuePosts();
     });
 
-    this.register('cms-web-push-reminders', '15 * * * *', async () => {
+    this.register('cms-web-push-reminders', '*/30 * * * *', async () => {
       await this.webPushService?.dispatchDueReminders();
     });
 

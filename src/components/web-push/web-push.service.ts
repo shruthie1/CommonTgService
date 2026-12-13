@@ -15,14 +15,18 @@ import {
   isValidPushKeys,
 } from './web-push-crypto';
 import {
+  getLocalTimeParts,
   isSubscriptionDue,
   pickIndianReminderMessage,
+  resolveLanguageFromRegion,
 } from './push-messages';
 
 export interface SubscribePayload {
   clientId: string;
   clientName?: string;
   timezone?: string;
+  region?: string;
+  language?: string;
   chatUrl?: string;
   subscription: {
     endpoint: string;
@@ -130,21 +134,33 @@ export class WebPushService {
     const clientName = (body.clientName || clientId).trim();
     const timezone = (body.timezone || 'Asia/Kolkata').trim();
     const chatUrl = (body.chatUrl || '/chat').trim();
+    const region = (body.region || '').trim();
+    const now = Date.now();
+    const activeHour = getLocalTimeParts(timezone, now).hour;
+    const setFields: Record<string, unknown> = {
+      clientName,
+      keys: { p256dh, auth },
+      timezone,
+      chatUrl,
+      lastActiveAt: now,
+      activeHour,
+      consecutiveFailures: 0,
+    };
+    if (region) {
+      setFields.region = region;
+      setFields.language = resolveLanguageFromRegion(region, body.language);
+    } else if (body.language) {
+      setFields.language = resolveLanguageFromRegion('', body.language);
+    }
 
     await this.pushModel.updateOne(
       { endpoint, clientId },
       {
-        $set: {
-          clientName,
-          keys: { p256dh, auth },
-          timezone,
-          chatUrl,
-          lastActiveAt: Date.now(),
-          consecutiveFailures: 0,
-        },
+        $set: setFields,
         $setOnInsert: {
           lastSentAt: 0,
           lastSentLocalDate: '',
+          sentCountToday: 0,
         },
       },
       { upsert: true },
@@ -253,12 +269,15 @@ export class WebPushService {
 
           inFlight += 1;
           try {
-            const body = pickIndianReminderMessage(local.hour);
+            const lang = resolveLanguageFromRegion(sub.region, sub.language);
+            const body = pickIndianReminderMessage(local.hour, lang);
+            const baseAvatar = String(sub.clientId || '').toLowerCase().replace(/\d+$/g, '');
             const result = await this.sendOne(
               sub,
               {
                 title: sub.clientName || sub.clientId,
                 body,
+                icon: baseAvatar ? `/avatars/${baseAvatar}.jpg` : undefined,
                 url: sub.chatUrl || '/chat',
                 tag: `chat-${sub.clientId}`,
               },
@@ -267,12 +286,17 @@ export class WebPushService {
 
             if (result.ok) {
               sent += 1;
+              const prevToday =
+                sub.lastSentLocalDate === local.localDate
+                  ? (typeof sub.sentCountToday === 'number' && sub.sentCountToday > 0 ? sub.sentCountToday : 1)
+                  : 0;
               await this.pushModel.updateOne(
                 { _id: sub._id },
                 {
                   $set: {
                     lastSentAt: nowMs,
                     lastSentLocalDate: local.localDate,
+                    sentCountToday: prevToday + 1,
                     consecutiveFailures: 0,
                   },
                 },
