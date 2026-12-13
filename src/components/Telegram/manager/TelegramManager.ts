@@ -521,6 +521,10 @@ import { Dialog } from 'telegram/tl/custom/dialog';
             return authOps.hasPassword(this.ctx);
         }
 
+        async setAuthorizationTTL(days = 365): Promise<boolean> {
+            return authOps.setAuthorizationTTL(this.ctx, days);
+        }
+
         async set2fa(): Promise<{ email: string; hint: string; newPassword: string } | void> {
             return authOps.set2fa(this.ctx);
         }

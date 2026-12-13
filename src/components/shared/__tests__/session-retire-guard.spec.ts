@@ -217,7 +217,10 @@ describe('(iii) expireAccount: the users side and the cascade', () => {
         const { svc, updateMany, buffer, promote } = makeUsers([{ _id: 'a', session: USERS }, { _id: 'b', session: POOL }]);
         await svc.expireAccount('919000000010', 'Permanent connection error: AUTH_KEY_UNREGISTERED', undefined, { failedSession: USERS });
         expect(updateMany).toHaveBeenCalledTimes(1);
-        expect(updateMany).toHaveBeenCalledWith({ _id: { $in: ['a'] } }, { $set: { expired: true } });
+        expect(updateMany).toHaveBeenCalledWith(
+            { _id: { $in: ['a'] }, expired: { $ne: true } },
+            { $set: expect.objectContaining({ expired: true, expiredAt: expect.any(Date), expiredCategory: 'revoked', expiredReason: expect.stringContaining('AUTH_KEY_UNREGISTERED') }) },
+        );
         expect(buffer.markAsInactive).toHaveBeenCalledWith('919000000010', expect.any(String), undefined, { failedSession: USERS });
         expect(promote.markAsInactive).toHaveBeenCalledWith('919000000010', expect.any(String), undefined, { failedSession: USERS });
     });
@@ -232,7 +235,10 @@ describe('(iii) expireAccount: the users side and the cascade', () => {
     it('account-wide: every doc, as before', async () => {
         const { svc, updateMany } = makeUsers([]);
         await svc.expireAccount('919000000012', 'USER_DEACTIVATED_BAN', undefined, { failedSession: USERS });
-        expect(updateMany).toHaveBeenCalledWith({ mobile: '919000000012' }, { $set: { expired: true } });
+        expect(updateMany).toHaveBeenCalledWith(
+            { mobile: '919000000012', expired: { $ne: true } },
+            { $set: expect.objectContaining({ expired: true, expiredAt: expect.any(Date), expiredCategory: 'banned_or_deleted', expiredReason: 'USER_DEACTIVATED_BAN' }) },
+        );
     });
 
     it('delete passes its reason through (account maintenance error text)', async () => {

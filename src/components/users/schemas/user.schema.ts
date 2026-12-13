@@ -52,6 +52,18 @@ export class User {
   @Prop({ required: false, type: Boolean, default: false })
   expired: boolean = false;
 
+  @ApiProperty({ description: 'Timestamp when this session was first marked expired', required: false })
+  @Prop({ required: false, type: Date })
+  expiredAt?: Date | null;
+
+  @ApiProperty({ description: 'Exact error/reason recorded when this session first expired', required: false })
+  @Prop({ required: false, type: String })
+  expiredReason?: string | null;
+
+  @ApiProperty({ description: 'Normalized expiry bucket (revoked | banned_or_deleted | duplicated | operator | other)', required: false })
+  @Prop({ required: false, type: String, index: true })
+  expiredCategory?: string | null;
+
   @Prop({ required: false })
   password: string = null;
 

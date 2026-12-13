@@ -158,6 +158,7 @@ describe('AccountMaintenanceService lifecycle ownership', () => {
         hasPassword: jest.fn().mockResolvedValue(true),
         getCallLogStats: jest.fn().mockResolvedValue(null),
         setOnlineStatus: jest.fn().mockResolvedValue(undefined),
+        setAuthorizationTTL: jest.fn().mockResolvedValue(true),
         client: { sendMessage: jest.fn().mockResolvedValue(undefined) },
         ...overrides,
       };
@@ -189,6 +190,32 @@ describe('AccountMaintenanceService lifecycle ownership', () => {
         { tgId: '99' },
         expect.objectContaining({ lastActive: '2026-10-19', totalChats: 7, contacts: 4, twoFA: true, msgs: 3 }),
       );
+    });
+
+    it('sets the 365-day authorization TTL only for accounts created 30+ days ago', async () => {
+      const day = 24 * 60 * 60 * 1000;
+      const old = makeManager({ setAuthorizationTTL: jest.fn().mockResolvedValue(true) });
+      const young = makeManager({ setAuthorizationTTL: jest.fn().mockResolvedValue(true) });
+      const failing = makeManager({ setAuthorizationTTL: jest.fn().mockRejectedValue(new Error('boom')) });
+      const missing = makeManager({ setAuthorizationTTL: jest.fn().mockResolvedValue(true) });
+
+      let s = setup(old);
+      await (s.service as any).updateUser({ mobile: '10000000009', tgId: '99', createdAt: new Date(Date.now() - 31 * day) });
+      expect(old.setAuthorizationTTL).toHaveBeenCalledWith(365);
+
+      s = setup(young);
+      await (s.service as any).updateUser({ mobile: '10000000009', tgId: '99', createdAt: new Date(Date.now() - 5 * day) });
+      expect(young.setAuthorizationTTL).not.toHaveBeenCalled();
+
+      s = setup(missing);
+      await (s.service as any).updateUser({ mobile: '10000000009', tgId: '99' });
+      expect(missing.setAuthorizationTTL).not.toHaveBeenCalled();
+
+      s = setup(failing);
+      await (s.service as any).updateUser({ mobile: '10000000009', tgId: '99', createdAt: new Date(Date.now() - 40 * day) });
+      expect(failing.setAuthorizationTTL).toHaveBeenCalledTimes(1);
+      expect(s.persist).toHaveBeenCalled();
+      expect(s.usersService.delete).not.toHaveBeenCalled();
     });
 
     it('writes full dialog counts, the contact-list size and Saved Messages photo/video totals', async () => {

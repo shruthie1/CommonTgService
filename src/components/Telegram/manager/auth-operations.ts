@@ -167,6 +167,31 @@ export async function hasPassword(ctx: TgContext): Promise<boolean> {
     }
 }
 
+/**
+ * Sets Telegram's inactive-session auto-termination TTL (clamped to Telegram's [7, 365] day range).
+ * Intended for business-owned pool accounts (e.g. bufferClients / promoteClients).
+ */
+export async function setAuthorizationTTL(ctx: TgContext, days = 365): Promise<boolean> {
+    if (!ctx.client) throw new Error('Client is not initialized');
+    const authorizationTtlDays = Math.min(365, Math.max(7, Math.round(Number(days) || 365)));
+    try {
+        // Read first: when Telegram already holds this TTL, skip the write.
+        try {
+            const current = await ctx.client.invoke(new Api.account.GetAuthorizations());
+            if (current?.authorizationTtlDays === authorizationTtlDays) return true;
+        } catch (readError) {
+            ctx.logger.warn(ctx.phoneNumber, 'Could not read current authorization TTL, setting it anyway:', readError);
+        }
+        const result = await ctx.client.invoke(
+            new Api.account.SetAuthorizationTTL({ authorizationTtlDays }),
+        );
+        return Boolean(result ?? true);
+    } catch (error) {
+        ctx.logger.error(ctx.phoneNumber, `Error setting authorization TTL (${authorizationTtlDays}d):`, error);
+        return false;
+    }
+}
+
 export async function set2fa(ctx: TgContext): Promise<{ email: string; hint: string; newPassword: string } | void> {
     if (!(await hasPassword(ctx))) {
         ctx.logger.info(ctx.phoneNumber, 'Password Does not exist, Setting 2FA');

@@ -123,10 +123,11 @@ export class UsersService {
     //    reason (ban, deactivated, deleted, cutover) expires every doc. A session-scoped reason
     //    (AUTH_KEY_UNREGISTERED, SESSION_REVOKED, ...) kills one key only: expire just the docs holding
     //    that key. Unknown key: expire nothing (fail closed; the next connect gives the evidence).
+    const firstExpiryMeta = this.buildFirstExpirySet(reason, !!ev?.operator);
     try {
       if (expireAll) {
         await this.userModel
-          .updateMany({ mobile: canonicalMobile }, { $set: { expired: true } })
+          .updateMany({ mobile: canonicalMobile, expired: { $ne: true } }, { $set: firstExpiryMeta })
           .exec();
       } else if (ev?.failedSession) {
         const docs = await this.userModel.find({ mobile: canonicalMobile }).select('_id session').lean().exec();
@@ -134,7 +135,9 @@ export class UsersService {
           .filter((d) => sameSessionKey(d.session, ev.failedSession))
           .map((d) => d._id);
         if (ids.length) {
-          await this.userModel.updateMany({ _id: { $in: ids } }, { $set: { expired: true } }).exec();
+          await this.userModel
+            .updateMany({ _id: { $in: ids }, expired: { $ne: true } }, { $set: firstExpiryMeta })
+            .exec();
         }
         this.logger.warn(`retire-guard kind=users_session_only mobile=${maskMobile(canonicalMobile)} expired=${ids.length} of=${docs.length}`);
       } else {
@@ -196,6 +199,38 @@ export class UsersService {
     return acquireCmsPoolLease((this.userModel as unknown as { db?: LeaseDb })?.db, mobile, { logger: this.logger });
   }
 
+  private buildFirstExpirySet(reason: string, isOperator = false): {
+    expired: true;
+    expiredAt: Date;
+    expiredReason: string;
+    expiredCategory: string;
+  } {
+    const cleanReason = String(reason || 'unknown').split('\n')[0].trim().slice(0, 200) || 'unknown';
+    const upper = cleanReason.toUpperCase();
+    let expiredCategory = 'other';
+    if (isOperator || upper.includes('USER DELETED') || upper.includes('CUTOVER') || upper.includes('OPERATOR')) {
+      expiredCategory = 'operator';
+    } else if (upper.includes('USER_DEACTIVATED') || upper.includes('PHONE_NUMBER_BANNED') || upper.includes('BANNED')) {
+      expiredCategory = 'banned_or_deleted';
+    } else if (upper.includes('AUTH_KEY_DUPLICATED')) {
+      expiredCategory = 'duplicated';
+    } else if (
+      upper.includes('AUTH_KEY_UNREGISTERED') ||
+      upper.includes('SESSION_REVOKED') ||
+      upper.includes('AUTH_KEY_INVALID') ||
+      upper.includes('SESSION_EXPIRED') ||
+      upper.includes('REVOKED')
+    ) {
+      expiredCategory = 'revoked';
+    }
+    return {
+      expired: true,
+      expiredAt: new Date(),
+      expiredReason: cleanReason,
+      expiredCategory,
+    };
+  }
+
   /**
    * Expire only the users docs of `mobile` that hold `session`. No pool cascade, whatever the reason (owner 2026-11-30:
    * a pool mobile's dead backup never touches the pool row). Returns the number of docs expired.
@@ -207,7 +242,11 @@ export class UsersService {
     const ids = (docs as unknown as Array<{ _id: Types.ObjectId; session?: string }>)
       .filter((d) => sameSessionKey(d.session, session))
       .map((d) => d._id);
-    if (ids.length) await this.userModel.updateMany({ _id: { $in: ids } }, { $set: { expired: true } }).exec();
+    if (ids.length) {
+      await this.userModel
+        .updateMany({ _id: { $in: ids }, expired: { $ne: true } }, { $set: this.buildFirstExpirySet(reason) })
+        .exec();
+    }
     this.logger.warn(`users-session kind=row_expired mobile=${maskMobile(canonicalMobile)} expired=${ids.length} of=${docs.length} reason=${reason.split('\n')[0].slice(0, 120)}`);
     return ids.length;
   }

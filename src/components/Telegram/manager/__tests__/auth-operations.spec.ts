@@ -25,6 +25,7 @@ import {
     getLastActiveTime,
     getLastForeignActiveDate,
     hasPassword,
+    setAuthorizationTTL,
     createNewSession,
     waitForOtp,
     getSessionInfo,
@@ -552,5 +553,51 @@ describe('terminateSession', () => {
         const ctx = makeCtx({ invoke: jest.fn().mockResolvedValue(undefined) });
         await terminateSession(ctx, { hash: '123', type: 'web' });
         expect(ctx.client.invoke.mock.calls[0][0]).toBeInstanceOf(Api.account.ResetWebAuthorization);
+    });
+});
+
+describe('setAuthorizationTTL', () => {
+    const ttlInvoke = (current: number | Error, setResult: unknown = true) =>
+        jest.fn().mockImplementation(async (req: unknown) => {
+            if (req instanceof Api.account.GetAuthorizations) {
+                if (current instanceof Error) throw current;
+                return { authorizationTtlDays: current, authorizations: [] };
+            }
+            if (setResult instanceof Error) throw setResult;
+            return setResult;
+        });
+    const setCalls = (invoke: jest.Mock) =>
+        invoke.mock.calls.map((c) => c[0]).filter((r) => r instanceof Api.account.SetAuthorizationTTL);
+
+    test('throws without client', async () => {
+        await expect(setAuthorizationTTL(makeCtx(null))).rejects.toThrow('Client is not initialized');
+    });
+    test('invokes SetAuthorizationTTL with clamped [7, 365] days when the current TTL differs', async () => {
+        const invoke = ttlInvoke(180);
+        const ctx = makeCtx({ invoke });
+
+        expect(await setAuthorizationTTL(ctx)).toBe(true);
+        expect(setCalls(invoke)[0].authorizationTtlDays).toBe(365);
+
+        await setAuthorizationTTL(ctx, 730);
+        expect(setCalls(invoke)[1].authorizationTtlDays).toBe(365);
+
+        await setAuthorizationTTL(ctx, 2);
+        expect(setCalls(invoke)[2].authorizationTtlDays).toBe(7);
+    });
+    test('skips the write when the current TTL already matches', async () => {
+        const invoke = ttlInvoke(365);
+        expect(await setAuthorizationTTL(makeCtx({ invoke }))).toBe(true);
+        expect(setCalls(invoke)).toHaveLength(0);
+    });
+    test('sets the TTL anyway when the read fails', async () => {
+        const invoke = ttlInvoke(new Error('FLOOD'));
+        expect(await setAuthorizationTTL(makeCtx({ invoke }), 365)).toBe(true);
+        expect(setCalls(invoke)).toHaveLength(1);
+    });
+    test('returns false and logs on RPC failure', async () => {
+        const ctx = makeCtx({ invoke: ttlInvoke(30, new Error('TTL_DAYS_INVALID')) });
+        expect(await setAuthorizationTTL(ctx, 365)).toBe(false);
+        expect(ctx.logger.error).toHaveBeenCalled();
     });
 });

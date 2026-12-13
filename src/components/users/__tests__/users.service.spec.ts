@@ -100,6 +100,35 @@ describe('UsersService', () => {
         expect(telegramService.createNewSession).not.toHaveBeenCalled();
         expect(unregisterSpy).toHaveBeenCalledWith('91999990001');
     });
+
+    test('expireSessionRow records first-expiry reason/category/timestamp and filters expired !== true', async () => {
+        const updateMany = jest.fn().mockReturnValue({ exec: jest.fn().mockResolvedValue({ modifiedCount: 1 }) });
+        const find = jest.fn().mockReturnValue({
+            select: () => ({
+                lean: () => ({
+                    exec: jest.fn().mockResolvedValue([{ _id: 'doc-1', session: 'sess-abc' }]),
+                }),
+            }),
+        });
+        const service = new UsersService(
+            { find, updateMany } as any,
+            {} as any,
+            {} as any,
+            {} as any,
+            {} as any,
+            {} as any,
+        );
+
+        await service.expireSessionRow('91999990001', 'sess-abc', '401: AUTH_KEY_UNREGISTERED\nstack');
+
+        expect(updateMany).toHaveBeenCalledTimes(1);
+        const [filter, update] = updateMany.mock.calls[0];
+        expect(filter).toEqual({ _id: { $in: ['doc-1'] }, expired: { $ne: true } });
+        expect(update.$set.expired).toBe(true);
+        expect(update.$set.expiredCategory).toBe('revoked');
+        expect(update.$set.expiredReason).toBe('401: AUTH_KEY_UNREGISTERED');
+        expect(update.$set.expiredAt).toBeInstanceOf(Date);
+    });
 });
 
 // ─── Real-Mongo backed coverage ──────────────────────────────────────────────
