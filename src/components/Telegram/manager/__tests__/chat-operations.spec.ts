@@ -428,38 +428,34 @@ describe('chat-operations', () => {
                 throw new Error('unexpected request');
             });
         }
-        test('batches total counters and reuses movie history total, preserving exact sender counts (six reads to four)', async () => {
-            // Forwarded headers and a limited window cannot define own/other counts.
+        test('batches total counters and reuses movie history total without invalid fromUser media searches (two reads)', async () => {
+            // Telegram rejects messages.Search(peer='me', fromId='me', filter=Photos/Video)
+            // with 400 INPUT_FILTER_INVALID, so getSelfMSgsInfo must not issue fromUser searches.
             const history: any = [ { text: 'a 1080p movie', fwdFrom: {} }, { text: 'hello' } ];
             history.total = 5000;
-            const getMessages = jest.fn(async (_peer, options) => {
-                if (options.fromUser) return Object.assign([], { total: options.filter instanceof Api.InputMessagesFilterPhotos ? 3 : 2 });
-                return history;
-            });
+            const getMessages = jest.fn(async (_peer: any, _options: any) => history);
             const invoke = selfCounters(10, 6);
             const r = await getSelfMSgsInfo(makeCtx({ getMessages, invoke }), 500);
             expect(invoke).toHaveBeenCalledTimes(1);
-            expect(getMessages).toHaveBeenCalledTimes(3);
+            expect(getMessages).toHaveBeenCalledTimes(1);
             expect(getMessages.mock.calls.map(c => c[1])).toEqual([
-                expect.objectContaining({ fromUser: 'me', limit: 1 }),
-                expect.objectContaining({ fromUser: 'me', limit: 1 }),
                 { limit: 500 },
             ]);
             expect(r).toEqual({ total: 5000, photoCount: 10, videoCount: 6, movieCount: 1,
-                ownPhotoCount: 3, otherPhotoCount: 7, ownVideoCount: 2, otherVideoCount: 4, analyzedMessages: 2 });
+                ownPhotoCount: 0, otherPhotoCount: 10, ownVideoCount: 0, otherVideoCount: 6, analyzedMessages: 2 });
         });
-        test('inexact counters fall back to exact searches; old forwards outside the window retain own/other totals', async () => {
+        test('inexact counters fall back to exact searches without fromUser', async () => {
             const invoke = jest.fn().mockResolvedValue([
                 new Api.messages.SearchCounter({ filter: new Api.InputMessagesFilterPhotos(), count: 999, inexact: true }),
                 new Api.messages.SearchCounter({ filter: new Api.InputMessagesFilterVideo(), count: 6 }),
             ]);
             const getMessages = jest.fn(async (_peer, opts) => Object.assign([], {
-                total: opts.fromUser ? (opts.filter instanceof Api.InputMessagesFilterPhotos ? 7 : 4) : opts.filter ? 10 : 1000,
+                total: opts.filter ? 10 : 1000,
             }));
             const result = await getSelfMSgsInfo(makeCtx({ invoke, getMessages }));
-            expect(result).toMatchObject({ total: 1000, photoCount: 10, videoCount: 6, ownPhotoCount: 7, ownVideoCount: 4, otherPhotoCount: 3, otherVideoCount: 2 });
+            expect(result).toMatchObject({ total: 1000, photoCount: 10, videoCount: 6, ownPhotoCount: 0, ownVideoCount: 0, otherPhotoCount: 10, otherVideoCount: 6 });
             expect(invoke).toHaveBeenCalledTimes(1);
-            expect(getMessages).toHaveBeenCalledTimes(4);
+            expect(getMessages).toHaveBeenCalledTimes(2);
         });
         test('rethrows on error', async () => {
             const getMessages = jest.fn().mockImplementation(() => { throw new Error('boom'); });

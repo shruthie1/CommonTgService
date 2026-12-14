@@ -307,13 +307,9 @@ export async function getSelfMSgsInfo(ctx: TgContext, limit: number = 500): Prom
             else if (counter.filter instanceof Api.InputMessagesFilterVideo) videoCount = counter.count;
         }
 
-        // Sender-filtered searches are the exact existing definition of "own".
-        // Forward headers (especially in a truncated window) are not equivalent.
-        const [ownPhotos, ownVideos, history] = await Promise.all([
-            retryStatsRequest(() => ctx.client.getMessages('me', { filter: new Api.InputMessagesFilterPhotos(), limit: 1, fromUser: 'me' })),
-            retryStatsRequest(() => ctx.client.getMessages('me', { filter: new Api.InputMessagesFilterVideo(), limit: 1, fromUser: 'me' })),
-            retryStatsRequest(() => ctx.client.getMessages('me', { limit: maxLimit })),
-        ]);
+        // Telegram rejects messages.Search with fromId + media filters on Saved Messages
+        // (peer: 'me') with 400 INPUT_FILTER_INVALID, so only fetch history here.
+        const history = await retryStatsRequest(() => ctx.client.getMessages('me', { limit: maxLimit }));
         // Telegram marks approximate counters explicitly. Fall back to the old exact
         // search when necessary; never store an approximate count as an optimization.
         for (const counter of counters) {
@@ -322,8 +318,8 @@ export async function getSelfMSgsInfo(ctx: TgContext, limit: number = 500): Prom
             if (counter.filter instanceof Api.InputMessagesFilterPhotos) photoCount = exact.total ?? 0;
             if (counter.filter instanceof Api.InputMessagesFilterVideo) videoCount = exact.total ?? 0;
         }
-        const ownPhotoCount = ownPhotos.total ?? 0;
-        const ownVideoCount = ownVideos.total ?? 0;
+        const ownPhotoCount = 0;
+        const ownVideoCount = 0;
         let movieCount = 0;
         for (const message of history) {
             if (message?.text && contains(message.text.toLowerCase(), movieKeywords)) movieCount++;
