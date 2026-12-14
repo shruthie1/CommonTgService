@@ -585,7 +585,14 @@ export class UsersService {
    */
   private coerceDateOperands(query: any): any {
     if (!query || typeof query !== 'object') return query;
-    const DATE_FIELDS = new Set(['createdAt', 'updatedAt']);
+    const DATE_FIELDS = new Set([
+      'createdAt',
+      'updatedAt',
+      'expiredAt',
+      'sessionConfirmedAt',
+      'maintenanceAt',
+      'maintenanceRetryAt',
+    ]);
     const RANGE_OPS = new Set(['$gte', '$lte', '$gt', '$lt', '$eq', '$ne']);
     const toDate = (v: any): any => {
       if (typeof v !== 'string') return v;
@@ -1625,7 +1632,7 @@ export class UsersService {
       { $sort: { _computedSort: sortOrder } },
       { $skip: skip },
       { $limit: limit },
-      { $project: { _computedSort: 0 } },
+      { $project: { _computedSort: 0, session: 0, password: 0 } },
     );
 
     return this.userModel.aggregate(pipeline).allowDiskUse(true).exec();
@@ -1640,6 +1647,7 @@ export class UsersService {
    * and voice (rare, strong "lovers" signals) outweigh broad activity like msgs.
    */
   private static readonly COMPOSITE_SIGNALS: Record<string, { expr: any; defaultWeight: number; label: string }> = {
+    bestScore: { expr: { $ifNull: ['$relationships.bestScore', 0] }, defaultWeight: 1.5, label: 'Best Chat Score' },
     relScore: { expr: { $ifNull: ['$relationships.score', 0] }, defaultWeight: 1, label: 'Relationship Score' },
     intimate: { expr: { $reduce: { input: { $ifNull: ['$relationships.top', []] }, initialValue: 0, in: { $add: ['$$value', { $ifNull: ['$$this.intimateMessageCount', 0] }] } } }, defaultWeight: 3, label: 'Intimate Messages' },
     voice: { expr: { $reduce: { input: { $ifNull: ['$relationships.top', []] }, initialValue: 0, in: { $add: ['$$value', { $ifNull: ['$$this.voiceCount', 0] }] } } }, defaultWeight: 2.5, label: 'Voice Messages' },
@@ -1732,6 +1740,31 @@ export class UsersService {
     } catch (error: any) {
       throw new InternalServerErrorException(error.message);
     }
+  }
+
+  async executeQueryPaginated(
+    query: QueryFilter<UserDocument>,
+    sort?: Record<string, 1 | -1>,
+    page: number = 1,
+    limit: number = 20,
+  ): Promise<{ users: User[]; total: number; page: number; limit: number; totalPages: number }> {
+    if (!query) {
+      throw new BadRequestException('Query is invalid.');
+    }
+    const safePage = Math.max(1, Math.floor(Number(page) || 1));
+    const safeLimit = Math.min(Math.max(1, Math.floor(Number(limit) || 20)), 200);
+    const skip = (safePage - 1) * safeLimit;
+    const [users, total] = await Promise.all([
+      this.executeQuery(query, sort, safeLimit, skip, { session: 0, password: 0 }),
+      this.countDocuments(query),
+    ]);
+    return {
+      users,
+      total,
+      page: safePage,
+      limit: safeLimit,
+      totalPages: Math.max(1, Math.ceil(total / safeLimit)),
+    };
   }
 
 }

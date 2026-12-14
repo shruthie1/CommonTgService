@@ -358,7 +358,7 @@ export class UsersController {
   @Post('composite-rank')
   @ApiOperation({
     summary: 'Rank users by a weighted composite of multiple stat signals',
-    description: 'composite = Σ weight·ln(1+value) over the selected signals, sorted descending. With one signal it is equivalent to sorting by that field. Optional query pre-filters (e.g. createdAt range, starred). Signals: relScore, intimate, voice, media, calls, videoCalls, callPartners, msgs, contacts.',
+    description: 'composite = Σ weight·ln(1+value) over the selected signals, sorted descending. With one signal it is equivalent to sorting by that field. Optional query pre-filters (e.g. createdAt range, starred). Signals: bestScore, relScore, intimate, voice, media, calls, videoCalls, meaningfulCalls, callPartners, msgs, contacts.',
   })
   @ApiBody({
     schema: {
@@ -470,5 +470,44 @@ export class UsersController {
   async executeQuery(@Body() requestBody: ExecuteUserQueryDto): Promise<any> {
     const { query, sort, limit, skip } = requestBody;
     return this.usersService.executeQuery(query, sort, limit, skip);
+  }
+
+  @Post('count')
+  @ApiOperation({ summary: 'Count users matching a MongoDB query under default list scoping' })
+  @ApiBody({
+    schema: {
+      type: 'object',
+      properties: { query: { type: 'object', additionalProperties: true } },
+    },
+  })
+  @ApiOkResponse({ schema: { type: 'object', properties: { total: { type: 'number' } } } })
+  async countQuery(@Body() requestBody: { query?: Record<string, unknown> }): Promise<{ total: number }> {
+    const total = await this.usersService.countDocuments((requestBody?.query || {}) as any);
+    return { total };
+  }
+
+  @Post('query/paginated')
+  @ApiOperation({ summary: 'Execute custom MongoDB query with real total and totalPages' })
+  @ApiBody({
+    schema: {
+      type: 'object',
+      properties: {
+        query: { type: 'object', additionalProperties: true },
+        sort: { type: 'object', additionalProperties: true },
+        page: { type: 'number', default: 1 },
+        limit: { type: 'number', default: 20 },
+      },
+    },
+  })
+  async executeQueryPaginated(
+    @Body() requestBody: {
+      query?: Record<string, unknown>;
+      sort?: Record<string, 1 | -1>;
+      page?: number;
+      limit?: number;
+    },
+  ) {
+    const { query = {}, sort, page = 1, limit = 20 } = requestBody || {};
+    return this.usersService.executeQueryPaginated(query as any, sort, page, limit);
   }
 }

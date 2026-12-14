@@ -1245,10 +1245,11 @@ export class TelegramController {
             limit,
             offsetDate,
             folderId,
-            archived: archived === true,
+            archived: archived === true || String(archived) === 'true',
             peerType: peerType as 'all' | 'user' | 'group' | 'channel' | undefined,
-            ignorePinned: ignorePinned === true,
-            includePhotos });
+            ignorePinned: ignorePinned === true || String(ignorePinned) === 'true',
+            includePhotos: includePhotos !== undefined ? (includePhotos === true || String(includePhotos) === 'true') : undefined,
+        });
     }
 
     @Get('last-active/:mobile')
