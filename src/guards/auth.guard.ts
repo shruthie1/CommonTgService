@@ -39,6 +39,7 @@ const ORIGIN_ONLY_PATHS: RegExp[] = [
     /^\/folders(?:$|[/?])/i,
     /^\/tgsignup(?:$|[/?])/i,
     /^\/push(?:$|[/?])/i,
+    /^\/web-chat(?:$|[/?])/i,
 ];
 
 /**
