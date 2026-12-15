@@ -7,12 +7,20 @@ const head = '<b>keerthi2</b> · <code>2409:40d0:2403:852f:8000::</code>\n\n';
 const render = (text: string) => { const input = telemetryToRich(text); return formatRichMessageHtml(input, { prefix: input.source }); };
 
 async function send(message: string) {
+  jest.useFakeTimers();
   const botsService = { sendMessageByCategory: jest.fn().mockResolvedValue(true), sendHtmlByCategory: jest.fn() };
   const service = Object.assign(Object.create(AppService.prototype), { botsService });
-  const resp = await service.sendPaymentTelemetry(message);
-  const [category, input] = botsService.sendMessageByCategory.mock.calls[0];
-  expect(botsService.sendHtmlByCategory).not.toHaveBeenCalled();
-  return { resp, category, input };
+  try {
+    const resp = await service.sendPaymentTelemetry(message);
+    jest.advanceTimersByTime(12_000);
+    await Promise.resolve();
+    const [category, input] = botsService.sendMessageByCategory.mock.calls[0];
+    expect(botsService.sendHtmlByCategory).not.toHaveBeenCalled();
+    return { resp, category, input };
+  } finally {
+    service.onModuleDestroy();
+    jest.useRealTimers();
+  }
 }
 
 describe('payment telemetry cards (client line first, no IP)', () => {
@@ -71,8 +79,9 @@ describe('payment telemetry cards (client line first, no IP)', () => {
     const botsService = { sendMessageByCategory: jest.fn(() => new Promise(() => undefined)) };
     const service = Object.assign(Object.create(AppService.prototype), { botsService });
     const timeout = new Promise((resolve) => setTimeout(() => resolve('blocked'), 200));
-    await expect(Promise.race([service.sendPaymentTelemetry(`${head}PayButton`), timeout])).resolves.toEqual({ ok: true });
+    await expect(Promise.race([service.sendPaymentTelemetry(`${head}Payment initiated : 100`), timeout])).resolves.toEqual({ ok: true });
     expect(botsService.sendMessageByCategory).toHaveBeenCalledTimes(1);
+    service.onModuleDestroy();
   });
 
   test('a failed or rejected send is logged, never thrown into the request', async () => {
@@ -80,7 +89,8 @@ describe('payment telemetry cards (client line first, no IP)', () => {
     for (const outcome of [async () => false, async () => { throw new Error('tg down'); }]) {
       const botsService = { sendMessageByCategory: jest.fn(outcome) };
       const service = Object.assign(Object.create(AppService.prototype), { botsService, logger: { warn } });
-      expect(await service.sendPaymentTelemetry(`${head}PayButton`)).toEqual({ ok: true });
+      expect(await service.sendPaymentTelemetry(`${head}Payment failed : timeout`)).toEqual({ ok: true });
+      service.onModuleDestroy();
     }
     await new Promise((resolve) => setImmediate(resolve));
     expect(warn).toHaveBeenCalledTimes(2);
@@ -93,5 +103,126 @@ describe('payment telemetry cards (client line first, no IP)', () => {
     const service = Object.assign(Object.create(AppService.prototype), { botsService });
     expect(await service.sendPaymentTelemetry('   ')).toEqual({ ok: false });
     expect(botsService.sendMessageByCategory).not.toHaveBeenCalled();
+    service.onModuleDestroy();
+  });
+
+  test('batches multiple UI events into 1 bot call after 12s timer and clears timer on destroy', async () => {
+    jest.useFakeTimers();
+    const botsService = { sendMessageByCategory: jest.fn().mockResolvedValue(true) };
+    const service = Object.assign(Object.create(AppService.prototype), { botsService });
+    try {
+      await service.sendPaymentTelemetry(`${head}PayButton`);
+      await service.sendPaymentTelemetry(`${head}LOGIN TAB`);
+      await service.sendPaymentTelemetry(`${head}ChatOpened:keerthi2`);
+      expect(botsService.sendMessageByCategory).not.toHaveBeenCalled();
+
+      jest.advanceTimersByTime(12_000);
+      await Promise.resolve();
+
+      expect(botsService.sendMessageByCategory).toHaveBeenCalledTimes(1);
+      const [category, input] = botsService.sendMessageByCategory.mock.calls[0];
+      expect(category).toBe('WEB_TELEMETRY');
+      expect(input.title).toBe('Web Telemetry (3 events)');
+      expect(input.quote).toContain('• [keerthi2] Tapped Pay');
+      expect(input.quote).toContain('• [keerthi2] Opened Login');
+      expect(input.quote).toContain('• [keerthi2] Opened chat');
+      expect(input.quote.length).toBeLessThanOrEqual(3500);
+      expect(input.quote).not.toContain('2409');
+
+      // Pending timer is cleared on destroy without firing.
+      await service.sendPaymentTelemetry(`${head}PayButton`);
+      service.onModuleDestroy();
+      jest.advanceTimersByTime(15_000);
+      await Promise.resolve();
+      expect(botsService.sendMessageByCategory).toHaveBeenCalledTimes(1);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test('flushes immediately when 10 UI events accumulate', async () => {
+    jest.useFakeTimers();
+    const botsService = { sendMessageByCategory: jest.fn().mockResolvedValue(true) };
+    const service = Object.assign(Object.create(AppService.prototype), { botsService });
+    try {
+      for (let i = 0; i < 9; i++) {
+        await service.sendPaymentTelemetry(`${head}PayButton`);
+      }
+      expect(botsService.sendMessageByCategory).not.toHaveBeenCalled();
+
+      await service.sendPaymentTelemetry(`${head}LOGIN TAB`);
+      await Promise.resolve();
+      expect(botsService.sendMessageByCategory).toHaveBeenCalledTimes(1);
+      expect(botsService.sendMessageByCategory.mock.calls[0][1].title).toBe('Web Telemetry (10 events)');
+    } finally {
+      service.onModuleDestroy();
+      jest.useRealTimers();
+    }
+  });
+
+  test('flushes immediately (0ms) for critical payment, signup, call, and retry-failure events', async () => {
+    jest.useFakeTimers();
+    const criticalMessages = [
+      `${head}Payment initiated : 199`,
+      `${head}Payment failed : network`,
+      `${head}${JSON.stringify({ phoneNumber: '9876543210', phoneCountryCode: '+91' })}`,
+      `${head}RecoveryCallShown:no`,
+      `${head}ChatVideoCallClicked:keerthi2`,
+      `${head}All 3 retries failed for order`,
+    ];
+    try {
+      for (const msg of criticalMessages) {
+        const botsService = { sendMessageByCategory: jest.fn().mockResolvedValue(true) };
+        const service = Object.assign(Object.create(AppService.prototype), { botsService });
+        await service.sendPaymentTelemetry(msg);
+        await Promise.resolve();
+        expect(botsService.sendMessageByCategory).toHaveBeenCalledTimes(1);
+        service.onModuleDestroy();
+      }
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test('serializes flushes (max concurrency = 1) and bounds queue to 100 items dropping oldest', async () => {
+    let active = 0;
+    let maxActive = 0;
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<boolean>((resolve) => { releaseFirst = () => resolve(true); });
+    let callCount = 0;
+    const botsService = {
+      sendMessageByCategory: jest.fn(async () => {
+        active++;
+        maxActive = Math.max(maxActive, active);
+        try {
+          if (++callCount === 1) return await firstGate;
+          return true;
+        } finally {
+          active--;
+        }
+      }),
+    };
+    const service = Object.assign(Object.create(AppService.prototype), { botsService });
+
+    // Start first in-flight flush immediately via critical message.
+    await service.sendPaymentTelemetry(`${head}Payment initiated : first`);
+    expect(botsService.sendMessageByCategory).toHaveBeenCalledTimes(1);
+
+    // Enqueue 105 more messages while first flush is in flight -> queue capped at 100 (oldest 5 dropped).
+    for (let i = 1; i <= 105; i++) {
+      await service.sendPaymentTelemetry(`${head}Event_${i}`);
+    }
+    expect((service as any).webTelemetryQueue.length).toBe(100);
+    expect((service as any).webTelemetryQueue[0]).toContain('Event_6');
+    expect((service as any).webTelemetryQueue[99]).toContain('Event_105');
+    // Still only 1 in-flight call.
+    expect(botsService.sendMessageByCategory).toHaveBeenCalledTimes(1);
+
+    releaseFirst();
+    await (service as any).webTelemetryFlushPromise;
+    expect(maxActive).toBe(1);
+    // 1 initial + 10 batches of 10 = 11 calls total
+    expect(botsService.sendMessageByCategory).toHaveBeenCalledTimes(11);
+    service.onModuleDestroy();
   });
 });

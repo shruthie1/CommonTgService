@@ -46,7 +46,7 @@ import {
 } from './components/shared/channel-supply';
 import { mergeByClient, NoticeDigestFlusher, pushDigestEntries } from './utils/notice-digest';
 import { RedisClient } from './utils/redisClient';
-import { telemetryToRich, textToRichInput } from './utils/rich-message';
+import { telemetryToRich, textToRichInput, type RichNotificationInput } from './utils/rich-message';
 import { RuntimeConfigService } from './control-plane/config/runtime-config.service';
 import { AccountMaintenanceService } from './control-plane/maintenance/account-maintenance.service';
 
@@ -90,6 +90,14 @@ export class AppService implements OnModuleInit, OnModuleDestroy {
   private digestTimers: NodeJS.Timeout[] = [];
   private readonly scheduledJobs: Array<{ cancel: () => unknown }> = [];
   private refresTime: number = 0;
+
+  private static readonly WEB_TELEMETRY_MAX_QUEUE = 100;
+  private static readonly WEB_TELEMETRY_BATCH_SIZE = 10;
+  private static readonly WEB_TELEMETRY_FLUSH_MS = 12_000;
+  private static readonly WEB_TELEMETRY_CRITICAL_RE = /Payment initiated|Payment failed|phoneNumber|RecoveryCall|ChatVideoCall|All \d+ retries failed/i;
+  private webTelemetryQueue?: string[];
+  private webTelemetryTimer?: NodeJS.Timeout | null;
+  private webTelemetryFlushPromise?: Promise<void> | null;
 
   constructor(
     private usersService: UsersService,
@@ -590,16 +598,114 @@ export class AppService implements OnModuleInit, OnModuleDestroy {
     const normalized = String(message ?? '').trim();
     if (!normalized) return { ok: false };
     const bounded = normalized.slice(0, 3500);
-    // HTML posted by the payment site, as a card headed by the site user (no IP).
-    // Fire-and-forget: the site ignores the body and serialises its posts, so waiting on Telegram
-    // (p95 1 s, max 30 s) only stalled its queue. ok=true means accepted; a failed send is logged.
-    void Promise.resolve()
-      .then(() => this.botsService.sendMessageByCategory(ChannelCategory.WEB_TELEMETRY, telemetryToRich(bounded)))
-      .then(
-        (sent) => { if (!sent) this.logger.warn('webTelemetry: send returned falsy (message dropped)'); },
-        (error) => this.logger.warn(`webTelemetry: send failed (message dropped): ${error?.message ?? error}`),
-      );
+    const queue = (this.webTelemetryQueue ??= []);
+    if (queue.length >= AppService.WEB_TELEMETRY_MAX_QUEUE) {
+      queue.shift();
+    }
+    queue.push(bounded);
+
+    const isCritical = AppService.WEB_TELEMETRY_CRITICAL_RE.test(bounded);
+    if (isCritical || queue.length >= AppService.WEB_TELEMETRY_BATCH_SIZE) {
+      this.clearWebTelemetryTimer();
+      this.triggerWebTelemetryFlush();
+    } else if (!this.webTelemetryTimer) {
+      const timer = setTimeout(() => {
+        this.webTelemetryTimer = null;
+        this.triggerWebTelemetryFlush();
+      }, AppService.WEB_TELEMETRY_FLUSH_MS);
+      timer.unref?.();
+      this.webTelemetryTimer = timer;
+    }
     return { ok: true };
+  }
+
+  private clearWebTelemetryTimer(): void {
+    if (this.webTelemetryTimer) {
+      clearTimeout(this.webTelemetryTimer);
+      this.webTelemetryTimer = null;
+    }
+  }
+
+  private triggerWebTelemetryFlush(): void {
+    if (this.webTelemetryFlushPromise) return;
+    this.webTelemetryFlushPromise = this.drainWebTelemetryQueue().finally(() => {
+      this.webTelemetryFlushPromise = null;
+      const remaining = this.webTelemetryQueue?.length ?? 0;
+      if (remaining >= AppService.WEB_TELEMETRY_BATCH_SIZE) {
+        this.clearWebTelemetryTimer();
+        this.triggerWebTelemetryFlush();
+      } else if (remaining > 0 && !this.webTelemetryTimer) {
+        const timer = setTimeout(() => {
+          this.webTelemetryTimer = null;
+          this.triggerWebTelemetryFlush();
+        }, AppService.WEB_TELEMETRY_FLUSH_MS);
+        timer.unref?.();
+        this.webTelemetryTimer = timer;
+      }
+    });
+  }
+
+  private async drainWebTelemetryQueue(): Promise<void> {
+    const queue = this.webTelemetryQueue;
+    while (queue && queue.length > 0) {
+      const batch = queue.splice(0, AppService.WEB_TELEMETRY_BATCH_SIZE);
+      const payload = batch.length === 1
+        ? telemetryToRich(batch[0])
+        : this.combineWebTelemetryBatch(batch);
+      try {
+        const sent = await this.botsService.sendMessageByCategory(
+          ChannelCategory.WEB_TELEMETRY,
+          payload,
+        );
+        if (!sent) {
+          this.logger?.warn('webTelemetry: send returned falsy (message dropped)');
+        }
+      } catch (error: any) {
+        this.logger?.warn(`webTelemetry: send failed (message dropped): ${error?.message ?? error}`);
+      }
+    }
+  }
+
+  private combineWebTelemetryBatch(items: string[]): RichNotificationInput {
+    const lines: string[] = [];
+    let totalLen = 0;
+    const maxChars = 3400;
+    let omitted = 0;
+
+    for (let i = 0; i < items.length; i++) {
+      const rich = telemetryToRich(items[i]);
+      const who = rich.source ? `[${rich.source}] ` : '';
+      let summary = '';
+      if (rich.title && rich.fields?.length) {
+        const fieldText = rich.fields.map((f) => `${f.label}=${f.value}`).join(', ');
+        summary = `${rich.title}: ${fieldText}`;
+      } else if (rich.title) {
+        summary = rich.title;
+      } else if (rich.quote) {
+        summary = rich.quote.replace(/\s+/g, ' ').trim();
+      } else {
+        summary = 'Telemetry';
+      }
+      const bullet = `• ${who}${summary}`.slice(0, 350);
+      const addedLen = bullet.length + (lines.length > 0 ? 1 : 0);
+      if (totalLen + addedLen > maxChars) {
+        omitted = items.length - i;
+        break;
+      }
+      lines.push(bullet);
+      totalLen += addedLen;
+    }
+
+    if (omitted > 0) {
+      lines.push(`• … (+${omitted} more)`);
+    }
+
+    return {
+      houseStyle: true,
+      title: `Web Telemetry (${items.length} events)`,
+      quote: lines.join('\n').slice(0, 3500),
+      quoteLabel: '',
+    };
   }
 
   async findAllMasked(query: object) {
@@ -1433,8 +1539,9 @@ export class AppService implements OnModuleInit, OnModuleDestroy {
     if (this.joinChannelIntervalId) {
       clearInterval(this.joinChannelIntervalId);
     }
-    for (const timer of this.digestTimers) clearTimeout(timer);
-    for (const job of this.scheduledJobs) job.cancel();
+    this.clearWebTelemetryTimer();
+    for (const timer of this.digestTimers ?? []) clearTimeout(timer);
+    for (const job of this.scheduledJobs ?? []) job.cancel();
     RedisClient.stopPing();
   }
 }

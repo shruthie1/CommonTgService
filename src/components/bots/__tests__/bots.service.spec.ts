@@ -2019,15 +2019,84 @@ describe('BotsService - Bot API rich messages', () => {
     expect(mockedAxios.post).toHaveBeenCalledTimes(1);
   });
 
-  test('429 on sendRichMessage does not fall back classically; category failover moves to the next bot', async () => {
+  test('429 on sendRichMessage does not fall back classically and cools down the category using retry_after', async () => {
     await seedBot({ category: ChannelCategory.UNAUTH_CALLS, lastUsed: new Date(1000) });
     await seedBot({ category: ChannelCategory.UNAUTH_CALLS, lastUsed: new Date(2000) });
-    mockedAxios.post
-      .mockRejectedValueOnce(httpError(429, 'Too Many Requests: retry after 5'))
-      .mockResolvedValueOnce(axiosOk({ ok: true }));
-    expect(await service.sendMessageByCategory(ChannelCategory.UNAUTH_CALLS, { title: 'hi' })).toBe(true);
-    expect(mockedAxios.post).toHaveBeenCalledTimes(2);
-    expect(mockedAxios.post.mock.calls.map(urlOf).every(u => u.endsWith('/sendRichMessage'))).toBe(true);
+    const rateLimitErr = Object.assign(new Error('Too Many Requests: retry after 8'), {
+      response: { status: 429, data: { ok: false, description: 'Too Many Requests: retry after 8', parameters: { retry_after: 8 } } },
+    });
+    const nowSpy = jest.spyOn(Date, 'now').mockReturnValue(1_000_000);
+    try {
+      mockedAxios.post.mockRejectedValueOnce(rateLimitErr);
+      expect(await service.sendMessageByCategory(ChannelCategory.UNAUTH_CALLS, { title: 'hi' })).toBe(false);
+      // Stopped hammering remaining bots in the same channel and did not fall back classically.
+      expect(mockedAxios.post).toHaveBeenCalledTimes(1);
+      expect(urlOf(mockedAxios.post.mock.calls[0])).toMatch(/\/sendRichMessage$/);
+      expect((service as any).categoryCooldownUntil.get(ChannelCategory.UNAUTH_CALLS)).toBe(1_008_000);
+
+      // During cooldown: returns false cleanly with zero HTTP calls.
+      nowSpy.mockReturnValue(1_007_000);
+      expect(await service.sendMessageByCategory(ChannelCategory.UNAUTH_CALLS, { title: 'during cooldown' })).toBe(false);
+      expect(mockedAxios.post).toHaveBeenCalledTimes(1);
+
+      // After cooldown expires: sends resume normally.
+      nowSpy.mockReturnValue(1_008_001);
+      mockedAxios.post.mockResolvedValueOnce(axiosOk({ ok: true }));
+      expect(await service.sendMessageByCategory(ChannelCategory.UNAUTH_CALLS, { title: 'after cooldown' })).toBe(true);
+      expect(mockedAxios.post).toHaveBeenCalledTimes(2);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  test('429 clamps retry_after to 2..60s (default 5s when missing)', async () => {
+    const bot = await seedBot({ category: ChannelCategory.WEB_TELEMETRY });
+    const nowSpy = jest.spyOn(Date, 'now').mockReturnValue(2_000_000);
+    try {
+      // Missing parameters.retry_after -> default 5s
+      mockedAxios.post.mockRejectedValueOnce(httpError(429, 'Too Many Requests'));
+      expect(await service.sendMessageByBotId(bot._id.toString(), { title: 'default' })).toBe(false);
+      expect((service as any).categoryCooldownUntil.get(ChannelCategory.WEB_TELEMETRY)).toBe(2_005_000);
+
+      // Very large retry_after -> clamped to 60s
+      (service as any).categoryCooldownUntil.clear();
+      mockedAxios.post.mockRejectedValueOnce(Object.assign(new Error('Too Many Requests'), {
+        response: { status: 429, data: { ok: false, parameters: { retry_after: 300 } } },
+      }));
+      expect(await service.sendMessageByBotId(bot._id.toString(), { title: 'max' })).toBe(false);
+      expect((service as any).categoryCooldownUntil.get(ChannelCategory.WEB_TELEMETRY)).toBe(2_060_000);
+
+      // Tiny retry_after -> clamped to 2s
+      (service as any).categoryCooldownUntil.clear();
+      mockedAxios.post.mockRejectedValueOnce(Object.assign(new Error('Too Many Requests'), {
+        response: { status: 429, data: { ok: false, parameters: { retry_after: 1 } } },
+      }));
+      expect(await service.sendMessageByBotId(bot._id.toString(), { title: 'min' })).toBe(false);
+      expect((service as any).categoryCooldownUntil.get(ChannelCategory.WEB_TELEMETRY)).toBe(2_002_000);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  test('send failures pass sendErr=false to parseError to prevent recursive sendBotNotice amplification', async () => {
+    const bot = await seedBot({ category: ChannelCategory.WEB_TELEMETRY });
+    const parseErrorSpy = jest.spyOn(require('../../../utils/parseError'), 'parseError');
+    try {
+      const timeoutErr = Object.assign(new Error('timeout of 15000ms exceeded'), { code: 'ECONNABORTED' });
+      mockedAxios.post.mockRejectedValue(timeoutErr);
+
+      expect(await service.sendMessageByBotId(bot._id.toString(), { title: 'hi' })).toBe(false);
+      expect(await service.sendHtmlByBotId(bot._id.toString(), '<b>hi</b>')).toBe(false);
+      expect(await service.sendPhotoByBotId(bot._id.toString(), 'http://x/p.jpg')).toBe(false);
+      expect(await service.sendMediaGroupByBotId(bot._id.toString(), [{ type: 'photo', media: 'http://x/p.jpg' }])).toBe(false);
+
+      expect(parseErrorSpy.mock.calls.length).toBeGreaterThanOrEqual(4);
+      for (const call of parseErrorSpy.mock.calls) {
+        expect(call[2]).toBe(false);
+      }
+    } finally {
+      parseErrorSpy.mockRestore();
+    }
   });
 
   test('allowServiceName=false drops the clientId prefix but is still a rich message', async () => {

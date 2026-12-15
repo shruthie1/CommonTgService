@@ -193,6 +193,8 @@ export class BotsService implements OnModuleInit, OnModuleDestroy {
     private reachSweepJob: schedule.Job | null = null;
     // Accounts whose last admin action (join / promote) failed: skipped until `until`, then tried again.
     private readonly adminActionBlocks = new Map<string, { reason: string; until: number }>();
+    // Per-category Telegram HTTP 429 cooldown timestamps (epoch ms) so we respect retry_after and stop hammering bots in the same channel.
+    private categoryCooldownUntil = new Map<string, number>();
     // Accounts tried per admin repair before giving up for the run (try-and-fail, next account on failure).
     private readonly maxRepairAdminTries = 2;
     private flushTimer: ReturnType<typeof setInterval> | null = null;
@@ -592,11 +594,41 @@ export class BotsService implements OnModuleInit, OnModuleDestroy {
         this.cache.set(`category:${bot.category}`, updatedBots);
     }
 
+    private isCategoryInCooldown(category: string): boolean {
+        const until = this.categoryCooldownUntil.get(category);
+        if (!until) return false;
+        if (Date.now() < until) return true;
+        this.categoryCooldownUntil.delete(category);
+        return false;
+    }
+
+    /**
+     * Record a per-category cooldown when Telegram returns HTTP 429 so failover stops hammering
+     * remaining bots in the same channel until retry_after elapses.
+     */
+    private noteRateLimit(bot: BotDocument, error: unknown): boolean {
+        const err = error as { response?: { status?: number; data?: { parameters?: { retry_after?: unknown } } } };
+        if (Number(err?.response?.status) !== 429) return false;
+        const rawRetry = Number(err?.response?.data?.parameters?.retry_after);
+        const retryAfterSec = Number.isFinite(rawRetry) && rawRetry > 0
+            ? Math.min(60, Math.max(2, Math.ceil(rawRetry)))
+            : 5;
+        const until = Date.now() + retryAfterSec * 1000;
+        if (until > (this.categoryCooldownUntil.get(bot.category) ?? 0)) {
+            this.categoryCooldownUntil.set(bot.category, until);
+        }
+        console.warn(`[BotRateLimit] HTTP 429 for @${bot.username} (${bot.category}); cooling down category for ${retryAfterSec}s`);
+        return true;
+    }
+
     private async sendByCategoryWithFailover<T extends any[]>(
         category: ChannelCategory,
         sender: (botId: string, ...args: T) => Promise<boolean>,
         ...args: T
     ): Promise<boolean> {
+        if (this.isCategoryInCooldown(category)) {
+            return false;
+        }
         let availableBots = this.cache.get<BotDocument[]>(`category:${category}`);
         if (!availableBots || availableBots.length === 0) {
             console.warn(`Cache miss for category: ${category}`);
@@ -633,6 +665,9 @@ export class BotsService implements OnModuleInit, OnModuleDestroy {
                 pendingStats[bot._id.toString()].lastUsed = new Date();
                 this.cache.set('pendingStats', pendingStats);
                 return true;
+            }
+            if (this.isCategoryInCooldown(category)) {
+                return false;
             }
             console.warn(`Sending via bot ${bot.username} for category ${category} failed. Trying next available bot.`);
         }
@@ -792,7 +827,8 @@ export class BotsService implements OnModuleInit, OnModuleDestroy {
             return true;
         } catch (error) {
             if (this.noteUnreachableSend(bot, error)) return false;
-            parseError(error, `Failed to execute sendMessage (html) for bot ${bot.username}`);
+            if (this.noteRateLimit(bot, error)) return false;
+            parseError(error, `Failed to execute sendMessage (html) for bot ${bot.username}`, false);
             return false;
         }
     }
@@ -913,11 +949,12 @@ export class BotsService implements OnModuleInit, OnModuleDestroy {
             return response.data?.ok === true;
         } catch (error) {
             if (this.noteUnreachableSend(bot, error)) return false;
+            if (this.noteRateLimit(bot, error)) return false;
             const status = Number((error as { response?: { status?: number } })?.response?.status);
             // Only a refused payload (400/404) is resent classically with the same bot; rate limits (429)
-            // return false so category failover moves on, and network errors stay a single attempt.
+            // trigger a category cooldown above, and network errors stay a single attempt.
             if (status !== 400 && status !== 404) {
-                parseError(error, `Failed to execute sendRichMessage for bot ${bot.username}`);
+                parseError(error, `Failed to execute sendRichMessage for bot ${bot.username}`, false);
                 return false;
             }
             console.warn(`[BotRich] sendRichMessage refused for bot ${bot.username} (${status}); falling back to sendMessage`);
@@ -934,7 +971,8 @@ export class BotsService implements OnModuleInit, OnModuleDestroy {
             return response.data?.ok === true;
         } catch (error) {
             if (this.noteUnreachableSend(bot, error)) return false;
-            parseError(error, `Failed to execute sendMessage for bot ${bot.username}`);
+            if (this.noteRateLimit(bot, error)) return false;
+            parseError(error, `Failed to execute sendMessage for bot ${bot.username}`, false);
             return false;
         }
     }
@@ -978,7 +1016,8 @@ export class BotsService implements OnModuleInit, OnModuleDestroy {
             return response.data?.ok === true;
         } catch (error) {
             if (this.noteUnreachableSend(bot, error)) return false;
-            parseError(error, `Failed to execute ${method} for bot ${bot.username}`);
+            if (this.noteRateLimit(bot, error)) return false;
+            parseError(error, `Failed to execute ${method} for bot ${bot.username}`, false);
             return false;
         }
     }
@@ -1041,7 +1080,8 @@ export class BotsService implements OnModuleInit, OnModuleDestroy {
             return response.data?.ok === true;
         } catch (error) {
             if (this.noteUnreachableSend(bot, error)) return false;
-            parseError(error, `Failed to execute sendMediaGroup for bot ${bot.username}`);
+            if (this.noteRateLimit(bot, error)) return false;
+            parseError(error, `Failed to execute sendMediaGroup for bot ${bot.username}`, false);
             return false;
         }
     }
@@ -1058,7 +1098,7 @@ export class BotsService implements OnModuleInit, OnModuleDestroy {
             return res.data?.ok ? res.data.result.username : '';
         } catch (error) {
             console.error('Error fetching bot username with provided token:', error);
-            parseError(error, 'Failed fetching bot username:');
+            parseError(error, 'Failed fetching bot username:', false);
             return '';
         }
     }
