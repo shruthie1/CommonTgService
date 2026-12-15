@@ -52,6 +52,7 @@ describe('WebChatService', () => {
         totalPaid: 0,
         highestPaid: 0,
         callCredits: 0,
+        watchedVideos: [],
         linkedMobile: undefined,
       });
     });
@@ -77,6 +78,7 @@ describe('WebChatService', () => {
         totalPaid: 150,
         highestPaid: 100,
         callCredits: 2,
+        watchedVideos: [],
         linkedMobile: '9876543210',
       });
     });
@@ -124,6 +126,7 @@ describe('WebChatService', () => {
             callCredits: 0,
             paidUtrs: [],
             paidImageHashes: [],
+            watchedVideos: [],
           },
         },
         { upsert: true, returnDocument: 'after', lean: true },
@@ -183,10 +186,36 @@ describe('WebChatService', () => {
         callCredits: 0,
         paidUtrs: [],
         paidImageHashes: [],
+        watchedVideos: [],
       });
       expect(result.callCredits).toBe(1);
       expect(result.totalPaid).toBe(100);
       expect(result.highestPaid).toBe(100);
+    });
+
+    it('merges sanitized positive-integer watchedVideos via $addToSet without touching financial fields', async () => {
+      webChatUserModel.findOneAndUpdate.mockReturnValue(
+        createQueryChain({
+          webUserId: 'web-1',
+          clientId: 'arpitha1',
+          stage: 'paid',
+          totalPaid: 50,
+          highestPaid: 50,
+          callCredits: 0,
+          watchedVideos: [1, 2],
+        }),
+      );
+
+      const result = await service.upsertState({
+        webUserId: 'web-1',
+        clientId: 'Arpitha1',
+        watchedVideos: [1, 2, -5, 0, 1, 2.5, NaN],
+      });
+
+      const [, update] = webChatUserModel.findOneAndUpdate.mock.calls[0];
+      expect(update.$addToSet).toEqual({ watchedVideos: { $each: [1, 2] } });
+      expect(update.$setOnInsert).not.toHaveProperty('watchedVideos');
+      expect(result.watchedVideos).toEqual([1, 2]);
     });
 
     it('rejects empty webUserId or clientId', async () => {

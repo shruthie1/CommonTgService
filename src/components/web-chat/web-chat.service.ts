@@ -10,6 +10,7 @@ export interface WebChatStateDto {
   totalPaid: number;
   highestPaid: number;
   callCredits: number;
+  watchedVideos: number[];
   linkedMobile?: string;
 }
 
@@ -18,6 +19,7 @@ export interface UpsertWebChatStateDto {
   clientId: string;
   stage?: string;
   linkedMobile?: string;
+  watchedVideos?: number[];
 }
 
 export interface ConsumeWebChatCreditDto {
@@ -53,6 +55,7 @@ export class WebChatService {
       totalPaid: doc?.totalPaid ?? 0,
       highestPaid: doc?.highestPaid ?? 0,
       callCredits: doc?.callCredits ?? 0,
+      watchedVideos: Array.isArray(doc?.watchedVideos) ? doc.watchedVideos : [],
       linkedMobile: doc?.linkedMobile,
     };
   }
@@ -84,13 +87,30 @@ export class WebChatService {
       setFields.linkedMobile = dto.linkedMobile.trim();
     }
 
+    const cleanWatched = Array.isArray(dto.watchedVideos)
+      ? Array.from(
+          new Set(
+            dto.watchedVideos
+              .map((v) => Number(v))
+              .filter((n) => Number.isInteger(n) && n > 0),
+          ),
+        ).slice(0, 50)
+      : [];
+
+    const updateDoc: Record<string, unknown> = {
+      $set: setFields,
+      $setOnInsert: setOnInsertFields,
+    };
+    if (cleanWatched.length > 0) {
+      updateDoc.$addToSet = { watchedVideos: { $each: cleanWatched } };
+    } else {
+      setOnInsertFields.watchedVideos = [];
+    }
+
     const updated = await this.webChatUserModel
       .findOneAndUpdate(
         { webUserId: normalizedWebUserId, clientId: normalizedClientId },
-        {
-          $set: setFields,
-          $setOnInsert: setOnInsertFields,
-        },
+        updateDoc,
         { upsert: true, returnDocument: 'after', lean: true },
       )
       .exec();
@@ -102,6 +122,7 @@ export class WebChatService {
       totalPaid: updated?.totalPaid ?? 0,
       highestPaid: updated?.highestPaid ?? 0,
       callCredits: updated?.callCredits ?? 0,
+      watchedVideos: Array.isArray(updated?.watchedVideos) ? updated.watchedVideos : [],
       linkedMobile: updated?.linkedMobile,
     };
   }

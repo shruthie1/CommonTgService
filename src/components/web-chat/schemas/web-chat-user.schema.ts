@@ -27,6 +27,9 @@ export class WebChatUser {
   @Prop({ default: 0 })
   callCredits: number;
 
+  @Prop({ type: [Number], default: [] })
+  watchedVideos: number[];
+
   @Prop({ trim: true })
   linkedMobile?: string;
 
