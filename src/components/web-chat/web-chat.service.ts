@@ -1,7 +1,12 @@
-import { BadRequestException, Injectable } from '@nestjs/common';
+import { BadRequestException, Injectable, Optional } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
+import { PaymentProofsService } from '../payment-proofs/payment-proofs.service';
 import { WebChatUser, WebChatUserDocument } from './schemas/web-chat-user.schema';
+
+export function webChatIdOf(webUserId: string): string {
+  return `web_${webUserId.replace(/[^a-zA-Z0-9_]/g, '_').slice(0, 48)}`;
+}
 
 export interface WebChatStateDto {
   webUserId: string;
@@ -11,6 +16,7 @@ export interface WebChatStateDto {
   highestPaid: number;
   callCredits: number;
   watchedVideos: number[];
+  blocked: boolean;
   linkedMobile?: string;
 }
 
@@ -32,11 +38,34 @@ export interface ConsumeWebChatCreditResult {
   callCredits: number;
 }
 
+export interface OperatorWebChatActionDto {
+  webUserId: string;
+  clientId: string;
+  operator: string;
+  reason: string;
+}
+
+export interface OperatorUncreditWebChatDto extends OperatorWebChatActionDto {
+  credits?: number;
+  amount?: number;
+  block?: boolean;
+}
+
+export interface OperatorWebChatActionResult {
+  ok: boolean;
+  webUserId: string;
+  clientId: string;
+  blocked: boolean;
+  callCredits: number;
+  totalPaid: number;
+}
+
 @Injectable()
 export class WebChatService {
   constructor(
     @InjectModel(WebChatUser.name)
     private readonly webChatUserModel: Model<WebChatUserDocument>,
+    @Optional() private readonly paymentProofs?: PaymentProofsService,
   ) {}
 
   async getState(webUserId: string, clientId: string): Promise<WebChatStateDto> {
@@ -56,6 +85,7 @@ export class WebChatService {
       highestPaid: doc?.highestPaid ?? 0,
       callCredits: doc?.callCredits ?? 0,
       watchedVideos: Array.isArray(doc?.watchedVideos) ? doc.watchedVideos : [],
+      blocked: Boolean(doc?.blocked),
       linkedMobile: doc?.linkedMobile,
     };
   }
@@ -65,6 +95,7 @@ export class WebChatService {
     const normalizedClientId = this.requireNonEmpty(dto?.clientId, 'clientId').toLowerCase();
 
     const setFields: Record<string, unknown> = {
+      webChatId: webChatIdOf(normalizedWebUserId),
       lastSeenAt: new Date(),
     };
     const setOnInsertFields: Record<string, unknown> = {
@@ -123,6 +154,7 @@ export class WebChatService {
       highestPaid: updated?.highestPaid ?? 0,
       callCredits: updated?.callCredits ?? 0,
       watchedVideos: Array.isArray(updated?.watchedVideos) ? updated.watchedVideos : [],
+      blocked: Boolean(updated?.blocked),
       linkedMobile: updated?.linkedMobile,
     };
   }
@@ -136,6 +168,7 @@ export class WebChatService {
         {
           webUserId: normalizedWebUserId,
           clientId: normalizedClientId,
+          blocked: { $ne: true },
           callCredits: { $gt: 0 },
         },
         {
@@ -149,6 +182,181 @@ export class WebChatService {
     return {
       ok: Boolean(updated),
       callCredits: updated?.callCredits ?? 0,
+    };
+  }
+
+  async blockUser(dto: OperatorWebChatActionDto): Promise<OperatorWebChatActionResult> {
+    const webUserId = this.requireNonEmpty(dto?.webUserId, 'webUserId');
+    const clientId = this.requireNonEmpty(dto?.clientId, 'clientId').toLowerCase();
+    const operator = this.requireNonEmpty(dto?.operator, 'operator').slice(0, 64);
+    const reason = this.requireNonEmpty(dto?.reason, 'reason').slice(0, 200);
+    const now = new Date();
+
+    const webChatId = webChatIdOf(webUserId);
+    const updated = await this.webChatUserModel
+      .findOneAndUpdate(
+        { webUserId, clientId },
+        {
+          $set: {
+            webChatId,
+            blocked: true,
+            blockedReason: reason,
+            blockedAt: now,
+            blockedBy: operator,
+            lastSeenAt: now,
+          },
+          $setOnInsert: {
+            webUserId,
+            clientId,
+            stage: 'blocked',
+            totalPaid: 0,
+            highestPaid: 0,
+            callCredits: 0,
+            paidUtrs: [],
+            paidImageHashes: [],
+            watchedVideos: [],
+          },
+          $push: {
+            auditLog: {
+              $each: [{ action: 'block', at: now, operator, reason }],
+              $slice: -20,
+            },
+          },
+        },
+        { upsert: true, returnDocument: 'after', lean: true },
+      )
+      .exec();
+
+    await this.paymentProofs?.chatChanged(webChatId);
+
+    return {
+      ok: true,
+      webUserId,
+      clientId,
+      blocked: Boolean(updated?.blocked ?? true),
+      callCredits: updated?.callCredits ?? 0,
+      totalPaid: updated?.totalPaid ?? 0,
+    };
+  }
+
+  async unblockUser(dto: OperatorWebChatActionDto): Promise<OperatorWebChatActionResult> {
+    const webUserId = this.requireNonEmpty(dto?.webUserId, 'webUserId');
+    const clientId = this.requireNonEmpty(dto?.clientId, 'clientId').toLowerCase();
+    const operator = this.requireNonEmpty(dto?.operator, 'operator').slice(0, 64);
+    const reason = this.requireNonEmpty(dto?.reason, 'reason').slice(0, 200);
+    const now = new Date();
+
+    const webChatId = webChatIdOf(webUserId);
+    const updated = await this.webChatUserModel
+      .findOneAndUpdate(
+        { webUserId, clientId },
+        {
+          $set: {
+            webChatId,
+            blocked: false,
+            fakeAttempts: 0,
+            unblockedAt: now,
+            unblockedBy: operator,
+            lastSeenAt: now,
+          },
+          $unset: {
+            blockedReason: '',
+            blockedAt: '',
+            blockedBy: '',
+          },
+          $push: {
+            auditLog: {
+              $each: [{ action: 'unblock', at: now, operator, reason }],
+              $slice: -20,
+            },
+          },
+        },
+        { returnDocument: 'after', lean: true },
+      )
+      .exec();
+
+    if (updated) await this.paymentProofs?.chatChanged(webChatId);
+
+    return {
+      ok: Boolean(updated),
+      webUserId,
+      clientId,
+      blocked: Boolean(updated?.blocked ?? false),
+      callCredits: updated?.callCredits ?? 0,
+      totalPaid: updated?.totalPaid ?? 0,
+    };
+  }
+
+  async uncreditUser(dto: OperatorUncreditWebChatDto): Promise<OperatorWebChatActionResult> {
+    const webUserId = this.requireNonEmpty(dto?.webUserId, 'webUserId');
+    const clientId = this.requireNonEmpty(dto?.clientId, 'clientId').toLowerCase();
+    const operator = this.requireNonEmpty(dto?.operator, 'operator').slice(0, 64);
+    const reason = this.requireNonEmpty(dto?.reason, 'reason').slice(0, 200);
+    const creditsToRevoke = dto?.credits === undefined ? 1 : Math.max(0, Math.trunc(Number(dto.credits) || 0));
+    const amountToRevoke = dto?.amount === undefined ? 0 : Math.max(0, Math.round(Number(dto.amount) || 0));
+    const shouldBlock = Boolean(dto?.block);
+    const now = new Date();
+
+    const webChatId = webChatIdOf(webUserId);
+    const auditEntry = {
+      action: 'uncredit',
+      at: now,
+      operator,
+      reason,
+      deltaCredits: -creditsToRevoke,
+      deltaAmount: -amountToRevoke,
+    };
+    const pipelineSet: Record<string, unknown> = {
+      webChatId,
+      callCredits: {
+        $max: [0, { $subtract: [{ $ifNull: ['$callCredits', 0] }, creditsToRevoke] }],
+      },
+      totalPaid: {
+        $max: [0, { $subtract: [{ $ifNull: ['$totalPaid', 0] }, amountToRevoke] }],
+      },
+      lastSeenAt: now,
+      auditLog: {
+        $slice: [
+          { $concatArrays: [{ $ifNull: ['$auditLog', []] }, [auditEntry]] },
+          -20,
+        ],
+      },
+    };
+    if (shouldBlock) {
+      pipelineSet.blocked = true;
+      pipelineSet.blockedReason = reason;
+      pipelineSet.blockedAt = now;
+      pipelineSet.blockedBy = operator;
+    }
+
+    const updated = await this.webChatUserModel
+      .findOneAndUpdate(
+        { webUserId, clientId },
+        [{ $set: pipelineSet }] as any,
+        { returnDocument: 'after', lean: true },
+      )
+      .exec();
+
+    if (!updated) {
+      return {
+        ok: false,
+        webUserId,
+        clientId,
+        blocked: false,
+        callCredits: 0,
+        totalPaid: 0,
+      };
+    }
+
+    await this.paymentProofs?.chatChanged(webChatId);
+
+    return {
+      ok: true,
+      webUserId,
+      clientId,
+      blocked: Boolean(updated.blocked ?? shouldBlock),
+      callCredits: updated.callCredits ?? 0,
+      totalPaid: updated.totalPaid ?? 0,
     };
   }
 

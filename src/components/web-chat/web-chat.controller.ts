@@ -2,6 +2,8 @@ import { Body, Controller, Get, Post, Query } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import {
   ConsumeWebChatCreditDto,
+  OperatorUncreditWebChatDto,
+  OperatorWebChatActionDto,
   UpsertWebChatStateDto,
   WebChatService,
 } from './web-chat.service';
@@ -30,5 +32,23 @@ export class WebChatController {
   @ApiOperation({ summary: 'Atomically consume one call credit for a web-chat user' })
   consumeCredit(@Body() body: ConsumeWebChatCreditDto) {
     return this.webChatService.consumeCredit(body);
+  }
+
+  @Post('block')
+  @ApiOperation({ summary: 'Operator: block a web-chat user with auditable reason (API key required)' })
+  blockUser(@Body() body: OperatorWebChatActionDto) {
+    return this.webChatService.blockUser(body);
+  }
+
+  @Post('unblock')
+  @ApiOperation({ summary: 'Operator: unblock a web-chat user with auditable reason (API key required)' })
+  unblockUser(@Body() body: OperatorWebChatActionDto) {
+    return this.webChatService.unblockUser(body);
+  }
+
+  @Post('uncredit')
+  @ApiOperation({ summary: 'Operator: revoke web-chat credits/amount with auditable recovery (API key required)' })
+  uncreditUser(@Body() body: OperatorUncreditWebChatDto) {
+    return this.webChatService.uncreditUser(body);
   }
 }

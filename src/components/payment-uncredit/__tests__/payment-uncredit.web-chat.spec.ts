@@ -1,0 +1,137 @@
+import { ConflictException } from '@nestjs/common';
+import { PaymentUncreditService } from '../payment-uncredit.service';
+
+describe('PaymentUncreditService — web_* proof support', () => {
+  const makeHarness = (webUserDoc: Record<string, any> | null, proofDoc: Record<string, any>) => {
+    let storedProof = { ...proofDoc };
+    let storedWebUser = webUserDoc ? { ...webUserDoc } : null;
+
+    const proofsCol = {
+      find: jest.fn(() => ({ toArray: async () => [storedProof] })),
+      updateOne: jest.fn(async (_filter: any, update: any) => {
+        if (update.$set) {
+          for (const [k, v] of Object.entries(update.$set)) {
+            if (k.startsWith('uncredited.')) {
+              const parts = k.split('.');
+              let cur: any = storedProof;
+              for (let i = 0; i < parts.length - 1; i++) {
+                cur[parts[i]] = cur[parts[i]] ?? {};
+                cur = cur[parts[i]];
+              }
+              cur[parts[parts.length - 1]] = v;
+            } else {
+              (storedProof as any)[k] = v;
+            }
+          }
+        }
+        if (update.$unset) {
+          for (const k of Object.keys(update.$unset)) {
+            if (k === 'uncredited') delete (storedProof as any).uncredited;
+            if (k.startsWith('uncredited.undo.')) {
+              const sub = k.replace('uncredited.undo.', '');
+              if (storedProof.uncredited?.undo) delete storedProof.uncredited.undo[sub];
+            }
+          }
+        }
+        return { matchedCount: 1, modifiedCount: 1 };
+      }),
+    };
+
+    const webUsersCol = {
+      findOne: jest.fn(async (filter: any) => {
+        if (!storedWebUser) return null;
+        if (filter.blocked === true && !storedWebUser.blocked) return null;
+        if (filter.webChatId && storedWebUser.webChatId !== filter.webChatId) return null;
+        return { ...storedWebUser };
+      }),
+      updateOne: jest.fn(async (_filter: any, update: any) => {
+        if (!storedWebUser) return { matchedCount: 0, modifiedCount: 0 };
+        if (update.$set) Object.assign(storedWebUser, update.$set);
+        if (update.$inc) {
+          for (const [k, v] of Object.entries(update.$inc)) {
+            storedWebUser[k] = (Number(storedWebUser[k]) || 0) + Number(v);
+          }
+        }
+        return { matchedCount: 1, modifiedCount: 1 };
+      }),
+    };
+
+    const userDataModel: any = {
+      collection: { findOne: jest.fn(async () => null) },
+      db: { collection: jest.fn((name: string) => (name === 'webChatUsers' ? webUsersCol : null)) },
+    };
+    const pg: any = {
+      isEnabled: jest.fn(() => false),
+      query: jest.fn(),
+    };
+    const paymentProofs: any = {
+      chatChanged: jest.fn(async () => undefined),
+      proofsChanged: jest.fn(async () => undefined),
+    };
+
+    const service = new PaymentUncreditService(
+      { collection: proofsCol } as any,
+      userDataModel,
+      pg,
+      paymentProofs,
+    );
+
+    return { service, pg, webUsersCol, paymentProofs, getWebUser: () => storedWebUser, getProof: () => storedProof };
+  };
+
+  it('uncredits and recredits a web_* proof via webChatUsers without calling Postgres', async () => {
+    const now = Date.now();
+    const h = makeHarness(
+      { _id: 'w1', webChatId: 'web_u_1234', clientId: 'arpitha1', totalPaid: 150, callCredits: 2, blocked: false },
+      {
+        _id: 'p1',
+        proofId: 'arpitha1-web_u_1234-9001',
+        chatId: 'web_u_1234',
+        clientId: 'arpitha1',
+        profile: 'arpitha1',
+        telegramMsgId: 9001,
+        amount: 150,
+        creditAmount: 150,
+        servedAt: new Date(now - 60_000),
+        createdAt: new Date(now - 60_000),
+        verdict: { outcome: 'credited' },
+      },
+    );
+
+    const res = await h.service.uncredit('arpitha1-web_u_1234-9001', { reason: 'fake', by: 'ops' }, now);
+    expect(res.changed).toBe(true);
+    expect(h.pg.query).not.toHaveBeenCalled();
+    expect(h.getWebUser()).toMatchObject({ totalPaid: 0, callCredits: 0 });
+    expect(h.paymentProofs.chatChanged).toHaveBeenCalledWith('web_u_1234');
+
+    const rec = await h.service.recredit('arpitha1-web_u_1234-9001', { by: 'ops' }, now + 1000);
+    expect(rec.changed).toBe(true);
+    expect(h.pg.query).not.toHaveBeenCalled();
+    expect(h.getWebUser()).toMatchObject({ totalPaid: 150, callCredits: 2 });
+  });
+
+  it('refuses uncredit when the webChatUsers row is already blocked', async () => {
+    const now = Date.now();
+    const h = makeHarness(
+      { _id: 'w1', webChatId: 'web_u_1234', clientId: 'arpitha1', totalPaid: 50, callCredits: 1, blocked: true },
+      {
+        _id: 'p1',
+        proofId: 'arpitha1-web_u_1234-9001',
+        chatId: 'web_u_1234',
+        clientId: 'arpitha1',
+        profile: 'arpitha1',
+        telegramMsgId: 9001,
+        amount: 50,
+        creditAmount: 50,
+        servedAt: new Date(now - 60_000),
+        createdAt: new Date(now - 60_000),
+        verdict: { outcome: 'credited' },
+      },
+    );
+
+    await expect(
+      h.service.uncredit('arpitha1-web_u_1234-9001', { reason: 'fake', by: 'ops' }, now),
+    ).rejects.toThrow(ConflictException);
+    expect(h.pg.query).not.toHaveBeenCalled();
+  });
+});

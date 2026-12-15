@@ -53,6 +53,7 @@ describe('WebChatService', () => {
         highestPaid: 0,
         callCredits: 0,
         watchedVideos: [],
+        blocked: false,
         linkedMobile: undefined,
       });
     });
@@ -79,6 +80,7 @@ describe('WebChatService', () => {
         highestPaid: 100,
         callCredits: 2,
         watchedVideos: [],
+        blocked: false,
         linkedMobile: '9876543210',
       });
     });
@@ -114,6 +116,7 @@ describe('WebChatService', () => {
         { webUserId: 'web-1', clientId: 'shruthi1' },
         {
           $set: {
+            webChatId: 'web_web_1',
             lastSeenAt: expect.any(Date),
             stage: 'payment_pending',
             linkedMobile: '9876543210',
@@ -142,7 +145,7 @@ describe('WebChatService', () => {
       });
 
       const [, update] = webChatUserModel.findOneAndUpdate.mock.calls[0];
-      expect(update.$set).toEqual({ lastSeenAt: expect.any(Date) });
+      expect(update.$set).toEqual({ webChatId: 'web_web_1', lastSeenAt: expect.any(Date) });
       expect(update.$setOnInsert.stage).toBe('chat');
     });
 
@@ -248,6 +251,7 @@ describe('WebChatService', () => {
         {
           webUserId: 'web-1',
           clientId: 'shruthi1',
+          blocked: { $ne: true },
           callCredits: { $gt: 0 },
         },
         {
@@ -276,6 +280,108 @@ describe('WebChatService', () => {
       await expect(
         service.consumeCredit({ webUserId: 'web-1', clientId: '' }),
       ).rejects.toThrow(BadRequestException);
+    });
+  });
+
+  describe('operator block / unblock / uncredit', () => {
+    it('blocks a user with auditable operator entry', async () => {
+      webChatUserModel.findOneAndUpdate.mockReturnValue(
+        createQueryChain({
+          webUserId: 'web-1',
+          clientId: 'arpitha1',
+          blocked: true,
+          callCredits: 0,
+          totalPaid: 50,
+        }),
+      );
+
+      const res = await service.blockUser({
+        webUserId: 'web-1',
+        clientId: 'Arpitha1',
+        operator: 'ops-1',
+        reason: 'Confirmed fake UTR',
+      });
+
+      expect(res).toEqual({
+        ok: true,
+        webUserId: 'web-1',
+        clientId: 'arpitha1',
+        blocked: true,
+        callCredits: 0,
+        totalPaid: 50,
+      });
+      const [, update] = webChatUserModel.findOneAndUpdate.mock.calls[0];
+      expect(update.$set.blocked).toBe(true);
+      expect(update.$set.blockedBy).toBe('ops-1');
+      expect(update.$push.auditLog.$each[0].action).toBe('block');
+    });
+
+    it('unblocks a user and resets fakeAttempts with audit entry', async () => {
+      webChatUserModel.findOneAndUpdate.mockReturnValue(
+        createQueryChain({
+          webUserId: 'web-1',
+          clientId: 'arpitha1',
+          blocked: false,
+          callCredits: 1,
+          totalPaid: 50,
+        }),
+      );
+
+      const res = await service.unblockUser({
+        webUserId: 'web-1',
+        clientId: 'arpitha1',
+        operator: 'ops-1',
+        reason: 'False positive verified',
+      });
+
+      expect(res.ok).toBe(true);
+      expect(res.blocked).toBe(false);
+      const [, update] = webChatUserModel.findOneAndUpdate.mock.calls[0];
+      expect(update.$set.blocked).toBe(false);
+      expect(update.$set.fakeAttempts).toBe(0);
+      expect(update.$push.auditLog.$each[0].action).toBe('unblock');
+    });
+
+    it('uncredits atomically clamped at >= 0 with audit entry and optional block', async () => {
+      webChatUserModel.findOneAndUpdate.mockReturnValue(
+        createQueryChain({
+          webUserId: 'web-1',
+          clientId: 'arpitha1',
+          webChatId: 'web_web_1',
+          blocked: true,
+          callCredits: 0,
+          totalPaid: 0,
+        }),
+      );
+
+      const res = await service.uncreditUser({
+        webUserId: 'web-1',
+        clientId: 'arpitha1',
+        operator: 'ops-1',
+        reason: 'Fraudulent receipt revoked',
+        credits: 5,
+        amount: 200,
+        block: true,
+      });
+
+      expect(res).toEqual({
+        ok: true,
+        webUserId: 'web-1',
+        clientId: 'arpitha1',
+        blocked: true,
+        callCredits: 0,
+        totalPaid: 0,
+      });
+      const [, pipeline] = webChatUserModel.findOneAndUpdate.mock.calls[0];
+      expect(Array.isArray(pipeline)).toBe(true);
+      expect(pipeline[0].$set.webChatId).toBe('web_web_1');
+      expect(pipeline[0].$set.callCredits).toEqual({
+        $max: [0, { $subtract: [{ $ifNull: ['$callCredits', 0] }, 5] }],
+      });
+      expect(pipeline[0].$set.totalPaid).toEqual({
+        $max: [0, { $subtract: [{ $ifNull: ['$totalPaid', 0] }, 200] }],
+      });
+      expect(pipeline[0].$set.blocked).toBe(true);
     });
   });
 });

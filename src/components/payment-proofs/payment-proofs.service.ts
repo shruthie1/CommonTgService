@@ -174,7 +174,7 @@ export class PaymentProofsService {
         }
         let chat: string | undefined;
         if (q.chat !== undefined && q.chat !== '') {
-            if (!/^-?\d{1,20}$/.test(String(q.chat))) throw new BadRequestException('chat must be a chatId');
+            if (!/^(?:-?\d{1,20}|web_[A-Za-z0-9_]{1,64})$/.test(String(q.chat))) throw new BadRequestException('chat must be a chatId');
             chat = String(q.chat);
         }
         const state = (q.state === undefined || q.state === '' ? 'all' : String(q.state)) as ProofState;
@@ -336,7 +336,13 @@ export class PaymentProofsService {
         if (truncated) rows.length = MAX_WINDOW_ROWS;
         // Every marked chat is in the "Fake & muted" view, also with no proof left in the window (23 chats on
         // 2026-11-07; the distinct read took 95 ms).
-        const markedIds = (await this.userDataModel.distinct('chatId', { fakePaymentAt: { $ne: null } }).exec()).map(String);
+        const tgMarkedIds = (await this.userDataModel.distinct('chatId', { fakePaymentAt: { $ne: null } }).exec()).map(String);
+        let webMarkedIds: string[] = [];
+        if (typeof this.userDataModel.db?.collection === 'function') {
+            const rawWeb = await this.userDataModel.db.collection('webChatUsers').distinct('webChatId', { blocked: true, webChatId: { $exists: true, $ne: null } });
+            webMarkedIds = Array.isArray(rawWeb) ? rawWeb.filter((v): v is string => typeof v === 'string' && v.length > 0) : [];
+        }
+        const markedIds = [...tgMarkedIds, ...webMarkedIds];
         const chats = await this.chatInfo([...new Set([...rows.map((row) => String(row.chatId)), ...markedIds])]);
         return this.derive({ loadedAt: now, rows, truncated, chats });
     }
@@ -439,6 +445,41 @@ export class PaymentProofsService {
                     if (!e.fakePaymentAt || at < e.fakePaymentAt) e.fakePaymentAt = at;
                 }
             }
+            const webIds = chunk.filter((id) => /^web_[A-Za-z0-9_]{1,64}$/.test(id));
+            if (webIds.length > 0 && typeof this.proofModel.db?.collection === 'function') {
+                const webDocs = await this.proofModel.db.collection('webChatUsers')
+                    .find(
+                        { webChatId: { $in: webIds } },
+                        { projection: { webChatId: 1, clientId: 1, blocked: 1, blockedAt: 1, blockedBy: 1, blockedReason: 1, updatedAt: 1, totalPaid: 1, highestPaid: 1 } },
+                    )
+                    .toArray();
+                for (const w of webDocs) {
+                    const key = String(w.webChatId || '');
+                    if (!key) continue;
+                    const profile = String(w.clientId || 'web');
+                    const blockedAt = w.blocked ? (w.blockedAt ?? w.updatedAt ?? new Date()) : null;
+                    const synthetic: ChatUser = {
+                        chatId: key,
+                        profile,
+                        clientId: profile,
+                        username: null,
+                        name: `Web · ****${key.slice(-4)}`,
+                        canReply: w.blocked ? 0 : 1,
+                        payAmount: Number(w.totalPaid) || 0,
+                        fakePaymentAt: blockedAt,
+                        fakePaymentBy: w.blockedBy ? String(w.blockedBy) : null,
+                        fakePaymentReason: w.blockedReason ? String(w.blockedReason) : null,
+                    };
+                    let e = out.get(key);
+                    if (!e) { e = { rows: new Map(), marked: false, fakePaymentAt: null }; out.set(key, e); }
+                    e.rows.set(profile, synthetic);
+                    if (blockedAt) {
+                        e.marked = true;
+                        const at = new Date(blockedAt as Date);
+                        if (!e.fakePaymentAt || at < e.fakePaymentAt) e.fakePaymentAt = at;
+                    }
+                }
+            }
         }
         return out;
     }
@@ -497,7 +538,7 @@ export class PaymentProofsService {
      */
     async stampChat(chatId: string, body: { decision?: unknown; proofIds?: unknown }, now = new Date()): Promise<{ chatId: string; decision: ReviewDecision; stamped: number }> {
         const id = String(chatId ?? '').trim();
-        if (!/^-?\d{1,20}$/.test(id)) throw new BadRequestException('chatId must be a chatId');
+        if (!/^(?:-?\d{1,20}|web_[A-Za-z0-9_]{1,64})$/.test(id)) throw new BadRequestException('chatId must be a chatId');
         const decision = body?.decision as ReviewDecision;
         if (!REVIEW_DECISIONS.includes(decision) || decision === 'past') throw new BadRequestException('decision must be fine|fake|unblocked');
         const ids = body?.proofIds;

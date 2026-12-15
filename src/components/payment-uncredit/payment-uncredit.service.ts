@@ -48,6 +48,13 @@ export interface PgUndo { status: PgVoid['status']; linked: boolean; paymentId: 
 export type Stats2Result = 'unset' | 'lowered' | 'unchanged' | 'missing';
 export interface Stats2Undo { result: Stats2Result; docId?: unknown; day?: string | null; prev?: { dailyPaidCountedAt: unknown; dailyRevenueCounted: unknown }; after?: number }
 
+export interface WebUserUndo {
+    status: 'applied' | 'missing' | 'unchanged';
+    docId?: unknown;
+    deltaPaid: number;
+    deltaCredits: number;
+}
+
 export interface UncreditJournal {
     state: 'pending' | 'done' | 'failed';
     at: Date;
@@ -55,7 +62,7 @@ export interface UncreditJournal {
     reason: UncreditReason;
     note: string;
     amount: number;
-    undo: { pg?: PgUndo; stats2?: Stats2Undo; userData?: UserDataUndo; review?: unknown };
+    undo: { pg?: PgUndo; stats2?: Stats2Undo; userData?: UserDataUndo; webUser?: WebUserUndo; review?: unknown };
 }
 
 type ProofRow = {
@@ -104,6 +111,12 @@ export class PaymentUncreditService {
     private get proofs() { return this.proofModel.collection; }
     private get users() { return this.userDataModel.collection; }
     private get stats2() { return this.userDataModel.db.collection('stats2'); }
+    private get webUsers() {
+        return typeof this.userDataModel.db?.collection === 'function'
+            ? this.userDataModel.db.collection('webChatUsers')
+            : null;
+    }
+    private isWebChatId(chatId: string): boolean { return /^web_[A-Za-z0-9_]{1,64}$/.test(chatId); }
 
     private async pgCall<T>(sql: string, params: unknown[]): Promise<{ row?: T; error?: string; kind?: string }> {
         let failure: AnalyticsPgError | undefined;
@@ -165,6 +178,10 @@ export class PaymentUncreditService {
     }
 
     private async chatMarked(chatId: string): Promise<boolean> {
+        if (this.isWebChatId(chatId)) {
+            const col = this.webUsers;
+            return col ? !!(await col.findOne({ webChatId: chatId, blocked: true }, { projection: { _id: 1 } })) : false;
+        }
         return !!(await this.users.findOne({ chatId, fakePaymentAt: { $ne: null } }, { projection: { _id: 1 } }));
     }
 
@@ -185,11 +202,12 @@ export class PaymentUncreditService {
         if (proof.uncredited?.state === 'pending' && nowMs - new Date(proof.uncredited.at).getTime() < PENDING_STALE_MS) {
             throw new ConflictException({ code: 'uncredit_in_progress', message: 'another Uncredit of this payment is running' });
         }
-        if (!this.pg.isEnabled()) throw new ServiceUnavailableException('analytics Postgres is not configured (ANALYTICS_DB_URL)');
+        const isWeb = this.isWebChatId(proof.chatId);
+        if (!isWeb && !this.pg.isEnabled()) throw new ServiceUnavailableException('analytics Postgres is not configured (ANALYTICS_DB_URL)');
         if (await this.chatMarked(proof.chatId)) {
             throw new ConflictException({ code: 'fake_marked', message: 'the chat is marked fake: no payment of it counts already' });
         }
-        const user = await this.users.findOne({ chatId: proof.chatId, profile: proof.profile }) as Record<string, any> | null;
+        const user = isWeb ? null : await this.users.findOne({ chatId: proof.chatId, profile: proof.profile }) as Record<string, any> | null;
         const live = user ? liveCall(user.callProgress, nowMs) : null;
         if (live && !force) {
             throw new ConflictException({
@@ -215,51 +233,67 @@ export class PaymentUncreditService {
         let failedAt: StepError['step'] | null = null;
         let failure = '';
         try {
-            // 3. Postgres (one statement, atomic).
-            if (!journal.undo.pg) {
-                const voidReason = note ? `${reason}: ${note}` : reason;
-                const pg = await this.pgCall<PgVoid>(
-                    `SELECT status, payment_id::text AS payment_id, amount, day::text AS day, payers_taken, payers_mobile
-                       FROM payment_void($1, $2, $3, $4, $5::integer, $6::timestamptz, $7, $8)`,
-                    [proofId, proof.chatId, proof.clientId, proof.profile, A, new Date(proof.servedAt).toISOString(), voidReason, by],
-                );
-                if (!pg.row) throw new StepError('postgres', pg.error ?? 'no row');
-                // One greppable line per void result (owner 2026-11-19), the unlinked fallback included: voided / already
-                // (linked by proof id or matched), ambiguous, no_row, fake_marked. Chat masked to the last 4.
-                this.logger.warn(`[payment-void] ${pg.row.status} client ${proof.clientId} chat ****${String(proof.chatId).slice(-4)} msg ${proof.telegramMsgId} ₹${A} payment ${pg.row.payment_id ?? '-'} payers_taken=${!!pg.row.payers_taken}`);
-                if (pg.row.status === 'fake_marked') {
-                    await this.release(proof._id, journal);
-                    throw new ConflictException({ code: 'fake_marked', message: 'the chat is marked fake in Postgres: no payment of it counts already' });
+            if (isWeb) {
+                if (!journal.undo.pg) {
+                    journal.undo.pg = { status: 'no_row', linked: false, paymentId: null, day: null, payersTaken: false };
+                    await this.setJournal(proof._id, { 'uncredited.undo.pg': journal.undo.pg });
                 }
-                if (pg.row.status === 'ambiguous') {
-                    await this.release(proof._id, journal);
-                    throw new ConflictException({ code: 'ambiguous_match', message: 'more than one revenue row matches this payment (same chat, amount and minute): not uncredited; fix it by hand' });
+                if (!journal.undo.stats2) {
+                    journal.undo.stats2 = { result: 'unchanged' };
+                    await this.setJournal(proof._id, { 'uncredited.undo.stats2': journal.undo.stats2 });
                 }
-                if (pg.row.status === 'already' && !resumed) {
-                    // Postgres holds a void for this proof that no journal of ours knows of (a manual void): going on
-                    // would take the userData credit a second time.
-                    await this.release(proof._id, journal);
-                    throw new ConflictException({ code: 'already_voided', message: 'the revenue row of this payment is already voided outside tg-chats: not changed' });
+                if (!journal.undo.webUser) {
+                    journal.undo.webUser = await this.webUserVoid(proof, A, by, note ? `${reason}: ${note}` : reason, new Date(nowMs))
+                        .catch((e) => { throw new StepError('userData', (e as Error).message); });
+                    await this.setJournal(proof._id, { 'uncredited.undo.webUser': journal.undo.webUser });
                 }
-                if (pg.row.status === 'no_row' && nowMs - new Date(proof.servedAt).getTime() < PG_ROW_GRACE_MS) {
-                    await this.release(proof._id, journal);
-                    throw new ConflictException({ code: 'pg_row_pending', message: 'the payment is not in Postgres yet (sink flush); try again in a few minutes' });
+            } else {
+                // 3. Postgres (one statement, atomic).
+                if (!journal.undo.pg) {
+                    const voidReason = note ? `${reason}: ${note}` : reason;
+                    const pg = await this.pgCall<PgVoid>(
+                        `SELECT status, payment_id::text AS payment_id, amount, day::text AS day, payers_taken, payers_mobile
+                           FROM payment_void($1, $2, $3, $4, $5::integer, $6::timestamptz, $7, $8)`,
+                        [proofId, proof.chatId, proof.clientId, proof.profile, A, new Date(proof.servedAt).toISOString(), voidReason, by],
+                    );
+                    if (!pg.row) throw new StepError('postgres', pg.error ?? 'no row');
+                    // One greppable line per void result (owner 2026-11-19), the unlinked fallback included: voided / already
+                    // (linked by proof id or matched), ambiguous, no_row, fake_marked. Chat masked to the last 4.
+                    this.logger.warn(`[payment-void] ${pg.row.status} client ${proof.clientId} chat ****${String(proof.chatId).slice(-4)} msg ${proof.telegramMsgId} ₹${A} payment ${pg.row.payment_id ?? '-'} payers_taken=${!!pg.row.payers_taken}`);
+                    if (pg.row.status === 'fake_marked') {
+                        await this.release(proof._id, journal);
+                        throw new ConflictException({ code: 'fake_marked', message: 'the chat is marked fake in Postgres: no payment of it counts already' });
+                    }
+                    if (pg.row.status === 'ambiguous') {
+                        await this.release(proof._id, journal);
+                        throw new ConflictException({ code: 'ambiguous_match', message: 'more than one revenue row matches this payment (same chat, amount and minute): not uncredited; fix it by hand' });
+                    }
+                    if (pg.row.status === 'already' && !resumed) {
+                        // Postgres holds a void for this proof that no journal of ours knows of (a manual void): going on
+                        // would take the userData credit a second time.
+                        await this.release(proof._id, journal);
+                        throw new ConflictException({ code: 'already_voided', message: 'the revenue row of this payment is already voided outside tg-chats: not changed' });
+                    }
+                    if (pg.row.status === 'no_row' && nowMs - new Date(proof.servedAt).getTime() < PG_ROW_GRACE_MS) {
+                        await this.release(proof._id, journal);
+                        throw new ConflictException({ code: 'pg_row_pending', message: 'the payment is not in Postgres yet (sink flush); try again in a few minutes' });
+                    }
+                    journal.undo.pg = {
+                        status: pg.row.status, linked: pg.row.status !== 'no_row', paymentId: pg.row.payment_id,
+                        day: pg.row.day, payersTaken: !!pg.row.payers_taken,
+                    };
+                    await this.setJournal(proof._id, { 'uncredited.undo.pg': journal.undo.pg });
                 }
-                journal.undo.pg = {
-                    status: pg.row.status, linked: pg.row.status !== 'no_row', paymentId: pg.row.payment_id,
-                    day: pg.row.day, payersTaken: !!pg.row.payers_taken,
-                };
-                await this.setJournal(proof._id, { 'uncredited.undo.pg': journal.undo.pg });
-            }
-            // 4. stats2 day marker.
-            if (!journal.undo.stats2) {
-                journal.undo.stats2 = await this.stats2Void(proof, journal.undo.pg, A).catch((e) => { throw new StepError('stats2', (e as Error).message); });
-                await this.setJournal(proof._id, { 'uncredited.undo.stats2': journal.undo.stats2 });
-            }
-            // 5. userData (the proof's profile row only).
-            if (!journal.undo.userData) {
-                journal.undo.userData = await this.userDataVoid(proof, A, live && force).catch((e) => { throw new StepError('userData', (e as Error).message); });
-                await this.setJournal(proof._id, { 'uncredited.undo.userData': journal.undo.userData });
+                // 4. stats2 day marker.
+                if (!journal.undo.stats2) {
+                    journal.undo.stats2 = await this.stats2Void(proof, journal.undo.pg, A).catch((e) => { throw new StepError('stats2', (e as Error).message); });
+                    await this.setJournal(proof._id, { 'uncredited.undo.stats2': journal.undo.stats2 });
+                }
+                // 5. userData (the proof's profile row only).
+                if (!journal.undo.userData) {
+                    journal.undo.userData = await this.userDataVoid(proof, A, live && force).catch((e) => { throw new StepError('userData', (e as Error).message); });
+                    await this.setJournal(proof._id, { 'uncredited.undo.userData': journal.undo.userData });
+                }
             }
             // 6. proof: done + review stamp 'fake'.
             const done = await this.proofs.updateOne(
@@ -353,11 +387,42 @@ export class PaymentUncreditService {
     private answerOf(j: UncreditJournal) {
         const pg = j.undo.pg;
         const ud = j.undo.userData;
+        const wu = j.undo.webUser;
         return {
             postgres: { status: pg?.status ?? null, paymentId: pg?.paymentId ?? null, linked: !!pg?.linked, payersTaken: !!pg?.payersTaken, day: pg?.day ?? null },
             stats2: j.undo.stats2?.result ?? 'unchanged',
-            userData: { status: ud?.status ?? 'unchanged', set: ud?.after ?? {}, inc: ud?.inc ?? {} },
+            userData: wu
+                ? { status: wu.status, set: {}, inc: { totalPaid: -wu.deltaPaid, callCredits: -wu.deltaCredits } }
+                : { status: ud?.status ?? 'unchanged', set: ud?.after ?? {}, inc: ud?.inc ?? {} },
         };
+    }
+
+    private async webUserVoid(proof: ProofRow, A: number, by: string, reason: string, now: Date): Promise<WebUserUndo> {
+        const col = this.webUsers;
+        if (!col) return { status: 'missing', deltaPaid: 0, deltaCredits: 0 };
+        const clientId = String(proof.clientId || '').toLowerCase();
+        const doc = await col.findOne({ webChatId: proof.chatId, clientId }) as Record<string, any> | null;
+        if (!doc) return { status: 'missing', deltaPaid: 0, deltaCredits: 0 };
+        const curPaid = Math.max(0, Number(doc.totalPaid) || 0);
+        const curCredits = Math.max(0, Number(doc.callCredits) || 0);
+        const creditsToRevoke = A >= 100 ? 2 : 1;
+        const deltaPaid = Math.min(curPaid, A);
+        const deltaCredits = Math.min(curCredits, creditsToRevoke);
+        if (deltaPaid === 0 && deltaCredits === 0) return { status: 'unchanged', docId: doc._id, deltaPaid: 0, deltaCredits: 0 };
+        const r = await col.updateOne(
+            { _id: doc._id, totalPaid: doc.totalPaid, callCredits: doc.callCredits },
+            {
+                $set: { totalPaid: curPaid - deltaPaid, callCredits: curCredits - deltaCredits, lastSeenAt: now },
+                $push: {
+                    auditLog: {
+                        $each: [{ action: 'uncredit', at: now, operator: by, reason, deltaCredits: -deltaCredits, deltaAmount: -deltaPaid }],
+                        $slice: -20,
+                    },
+                },
+            } as any,
+        );
+        if (!r.matchedCount) throw new Error('webChatUsers changed during the uncredit');
+        return { status: 'applied', docId: doc._id, deltaPaid, deltaCredits };
     }
 
     /** Drop the claim (nothing of the uncredit remains). */
@@ -414,6 +479,30 @@ export class PaymentUncreditService {
      */
     private async undoSteps(id: unknown, journal: UncreditJournal, chatId: string, proofId: string) {
         const out: { userData?: { status: string; restored: string[]; skipped: string[] }; stats2?: string; postgres?: Record<string, unknown> } = {};
+        const wu = journal.undo.webUser;
+        if (wu) {
+            if (wu.status === 'applied' && wu.docId) {
+                const col = this.webUsers;
+                if (col) {
+                    const r = await col.updateOne(
+                        { _id: wu.docId as any },
+                        {
+                            $inc: { totalPaid: wu.deltaPaid, callCredits: wu.deltaCredits },
+                            $set: { lastSeenAt: new Date() },
+                        },
+                    );
+                    out.userData = r.matchedCount
+                        ? { status: 'restored', restored: ['totalPaid', 'callCredits'], skipped: [] }
+                        : { status: 'missing', restored: [], skipped: [] };
+                } else {
+                    out.userData = { status: 'missing', restored: [], skipped: [] };
+                }
+            } else {
+                out.userData = { status: wu.status, restored: [], skipped: [] };
+            }
+            await this.unsetJournal(id, ['uncredited.undo.webUser']);
+            delete journal.undo.webUser;
+        }
         const ud = journal.undo.userData;
         if (ud) {
             if (ud.status === 'applied') {

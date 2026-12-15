@@ -89,10 +89,10 @@ export function moneyCredited(p: { verdict?: { outcome?: string } | null; served
     return typeof p.creditAmount === 'number' && p.creditAmount > 0;
 }
 
-/** `<clientId>-<chatId>-<telegramMsgId>`; chatId may be negative (lazy clientId match keeps the sign on chatId). */
+/** `<clientId>-<chatId>-<telegramMsgId>`; supports numeric Telegram chatIds and `web_<id>` web-chat IDs. */
 export function parseProofId(proofId: unknown): { clientId: string; chatId: string; telegramMsgId: number } | null {
-    if (typeof proofId !== 'string' || proofId.length > 120) return null;
-    const m = /^([A-Za-z0-9_.]+?)-(-?\d{1,20})-(\d{1,12})$/.exec(proofId.trim());
+    if (typeof proofId !== 'string' || proofId.length > 160) return null;
+    const m = /^([A-Za-z0-9_.]+?)-((?:-?\d{1,20}|web_[A-Za-z0-9_]{1,64}))-(\d{1,12})$/.exec(proofId.trim());
     if (!m) return null;
     return { clientId: m[1], chatId: m[2], telegramMsgId: Number(m[3]) };
 }

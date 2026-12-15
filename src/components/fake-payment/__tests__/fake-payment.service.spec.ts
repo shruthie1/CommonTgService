@@ -311,4 +311,42 @@ describe('FakePaymentService', () => {
         expect(st2.postgres.error).toBe('down');
         expect(st2.marked).toBe(true);
     });
+
+    it('accepts numeric chatId passed as a JS number without failing string validation', async () => {
+        const res = await service.mark(1118622422 as unknown as string, { by: 'tg-chats', reason: 'numeric id test' });
+        expect(res.chatId).toBe('1118622422');
+        expect(res.marked).toBe(true);
+    });
+
+    it('supports web_<id> mark, status, and notFake against webChatUsers without Postgres errors', async () => {
+        const webCol = connection.collection('webChatUsers');
+        await webCol.insertOne({
+            webUserId: 'u-web-99',
+            webChatId: 'web_u_web_99',
+            clientId: 'arpitha1',
+            totalPaid: 50,
+            highestPaid: 50,
+            callCredits: 1,
+            blocked: false,
+            fakeAttempts: 1,
+        });
+
+        const marked = await service.mark('web_u_web_99', { by: 'tg-chats', reason: 'edited web receipt' });
+        expect(marked.marked).toBe(true);
+        expect(marked.mongo).toEqual({ rows: 1, newlyMarked: 1 });
+        expect(pg.calls).toHaveLength(0);
+
+        const st = await service.status('web_u_web_99');
+        expect(st.marked).toBe(true);
+        expect(st.mongo.markedRows).toBe(1);
+
+        const unblocked = await service.notFake('web_u_web_99', { by: 'tg-chats', reason: 'false positive' });
+        expect(unblocked.changed).toBe(true);
+        expect(unblocked.rowsUnmuted).toBe(1);
+
+        const afterDoc = await webCol.findOne({ webChatId: 'web_u_web_99' });
+        expect(afterDoc?.blocked).toBe(false);
+        expect(afterDoc?.fakeAttempts).toBe(0);
+        expect(afterDoc?.auditLog).toHaveLength(2);
+    });
 });

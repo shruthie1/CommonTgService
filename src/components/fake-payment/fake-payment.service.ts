@@ -40,6 +40,7 @@ import { FakePaymentHistoryEntry } from '../payment-proofs/payment-proofs.views'
  * CMS is one process that already holds both the userData model and the analytics Postgres pool.
  */
 export const CHAT_ID_RE = /^-?\d{3,20}$/;
+export const WEB_CHAT_ID_RE = /^web_[A-Za-z0-9_]{1,64}$/;
 const MAX_REASON = 300;
 const MAX_BY = 60;
 /** Who acted when the caller sends no name (tg-chats has no operator login; app-wide key). */
@@ -105,9 +106,19 @@ export class FakePaymentService {
     }
 
     private chatIdOrThrow(chatId: unknown): string {
-        const id = typeof chatId === 'string' ? chatId.trim() : '';
-        if (!CHAT_ID_RE.test(id)) throw new BadRequestException('chatId must be a numeric Telegram chat id');
+        const id = typeof chatId === 'number' && Number.isSafeInteger(chatId)
+            ? String(chatId)
+            : typeof chatId === 'string'
+                ? chatId.trim()
+                : '';
+        if (!CHAT_ID_RE.test(id) && !WEB_CHAT_ID_RE.test(id)) {
+            throw new BadRequestException('chatId must be a numeric Telegram chat id or web_<id>');
+        }
         return id;
+    }
+
+    private isWebChatId(chatId: string): boolean {
+        return WEB_CHAT_ID_RE.test(chatId);
     }
 
     private async rows(chatId: string): Promise<Row[]> {
@@ -151,6 +162,31 @@ export class FakePaymentService {
     /** Current mark state in both stores (read-only). Postgres trouble is reported in `postgres.error`, never thrown. */
     async status(rawChatId: string) {
         const chatId = this.chatIdOrThrow(rawChatId);
+        if (this.isWebChatId(chatId)) {
+            const webDocs = typeof this.userDataModel.db?.collection === 'function'
+                ? await this.userDataModel.db.collection('webChatUsers').find({ webChatId: chatId }).toArray()
+                : [];
+            const markedRows = webDocs.filter((d) => d.blocked === true);
+            return {
+                chatId,
+                marked: markedRows.length > 0,
+                mongo: {
+                    rows: webDocs.length,
+                    markedRows: markedRows.length,
+                    personas: webDocs.map((d) => ({
+                        profile: String(d.clientId ?? 'web'),
+                        clientId: d.clientId ? String(d.clientId) : null,
+                        payAmount: Number(d.totalPaid) || 0,
+                        canReply: d.blocked ? 0 : 1,
+                        cheatCount: Number(d.fakeAttempts) || 0,
+                        fakePaymentAt: d.blocked ? (d.blockedAt ?? d.updatedAt ?? null) : null,
+                        fakePaymentBy: d.blocked && d.blockedBy ? String(d.blockedBy) : null,
+                        fakePaymentReason: d.blocked && d.blockedReason ? String(d.blockedReason) : null,
+                    })),
+                },
+                postgres: { error: null, payments: null },
+            };
+        }
         const rows = await this.rows(chatId);
         const pay = await this.pgCall<{ payments: number; amount: number; fake_payments: number; owner_amount: number }>(
             `SELECT count(*)::int AS payments, coalesce(sum(o.amount), 0)::bigint AS amount,
@@ -209,6 +245,43 @@ export class FakePaymentService {
         const reason = clean(body.reason, MAX_REASON);
         if (!reason) throw new BadRequestException('reason is required');
         const proofIds = this.proofIdsOrThrow(chatId, body.proofIds);
+
+        if (this.isWebChatId(chatId)) {
+            const now = new Date();
+            let matched = 0;
+            let newlyMarked = 0;
+            if (typeof this.userDataModel.db?.collection === 'function') {
+                const col = this.userDataModel.db.collection('webChatUsers');
+                const existing = await col.find({ webChatId: chatId }, { projection: { _id: 1, blocked: 1 } }).toArray();
+                matched = existing.length;
+                newlyMarked = existing.filter((d) => d.blocked !== true).length;
+                await col.updateMany(
+                    { webChatId: chatId },
+                    {
+                        $set: {
+                            blocked: true,
+                            blockedBy: by,
+                            blockedReason: reason,
+                            blockedAt: now,
+                            lastSeenAt: now,
+                        },
+                        $push: {
+                            auditLog: {
+                                $each: [{ action: 'block', at: now, operator: by, reason }],
+                                $slice: -20,
+                            },
+                        },
+                    } as any,
+                );
+            }
+            await this.paymentProofs?.chatChanged(chatId);
+            return {
+                chatId,
+                marked: true,
+                mongo: { rows: matched, newlyMarked },
+                postgres: { markedNow: 0, payments: 0, amountMarked: 0, payerDays: 0, payerDaysSkipped: 0 },
+            };
+        }
 
         const rows = await this.rows(chatId);
         const now = new Date();
@@ -272,6 +345,40 @@ export class FakePaymentService {
         const by = clean(body.by, MAX_BY) || DEFAULT_BY;
         const reason = clean(body.reason, MAX_REASON);
         const now = new Date();
+
+        if (this.isWebChatId(chatId)) {
+            let rowsUnmarked = 0;
+            if (typeof this.userDataModel.db?.collection === 'function') {
+                const col = this.userDataModel.db.collection('webChatUsers');
+                const res = await col.updateMany(
+                    { webChatId: chatId, blocked: true },
+                    {
+                        $set: {
+                            blocked: false,
+                            fakeAttempts: 0,
+                            unblockedAt: now,
+                            unblockedBy: by,
+                            lastSeenAt: now,
+                        },
+                        $unset: { blockedReason: '', blockedAt: '', blockedBy: '' },
+                        $push: {
+                            auditLog: {
+                                $each: [{ action: 'unblock', at: now, operator: by, reason: reason || 'not fake' }],
+                                $slice: -20,
+                            },
+                        },
+                    } as any,
+                );
+                rowsUnmarked = res?.modifiedCount ?? 0;
+            }
+            await this.paymentProofs?.chatChanged(chatId);
+            return {
+                chatId,
+                marked: false,
+                mongo: { rowsUnmarked },
+                postgres: { unmarkedNow: 0, amountRestored: 0, payerDays: 0 },
+            };
+        }
 
         const rows = (await this.rows(chatId)).filter((r) => r.fakePaymentAt != null);
         const ops = rows.map((r) => {
@@ -342,6 +449,16 @@ export class FakePaymentService {
         const chatId = this.chatIdOrThrow(rawChatId);
         const by = clean(body.by, MAX_BY) || DEFAULT_BY;
         const reason = clean(body.reason, MAX_REASON);
+        if (this.isWebChatId(chatId)) {
+            const res = await this.unmark(chatId, { by, reason });
+            return {
+                ...res,
+                source: res.mongo.rowsUnmarked > 0 ? ('operator_mark' as const) : ('none' as const),
+                changed: res.mongo.rowsUnmarked > 0,
+                rowsUnmuted: res.mongo.rowsUnmarked,
+                asksClosed: [] as string[],
+            };
+        }
         const rows = await this.rows(chatId);
         if (rows.some((r) => r.fakePaymentAt != null)) {
             const res = await this.unmark(chatId, { by, reason });

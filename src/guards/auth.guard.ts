@@ -39,7 +39,10 @@ const ORIGIN_ONLY_PATHS: RegExp[] = [
     /^\/folders(?:$|[/?])/i,
     /^\/tgsignup(?:$|[/?])/i,
     /^\/push(?:$|[/?])/i,
-    /^\/web-chat(?:$|[/?])/i,
+    // Browser-facing web-chat state & credit consumption only; operator endpoints (/web-chat/block, /unblock, /uncredit, /user)
+    // intentionally require API key or allowlisted IP.
+    /^\/web-chat\/state(?:$|[/?])/i,
+    /^\/web-chat\/consume-credit(?:$|[/?])/i,
 ];
 
 /**
