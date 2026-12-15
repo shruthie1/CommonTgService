@@ -1,10 +1,8 @@
-import { Body, Controller, Get, Post, Query, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Post, Query } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
-import { SendRateLimitGuard } from '../../guards/send-rate-limit.guard';
 import {
   ConsumeWebChatCreditDto,
   UpsertWebChatStateDto,
-  VerifyWebChatPaymentDto,
   WebChatService,
 } from './web-chat.service';
 
@@ -26,13 +24,6 @@ export class WebChatController {
   @ApiOperation({ summary: 'Create or update anonymous web-chat user state' })
   upsertState(@Body() body: UpsertWebChatStateDto) {
     return this.webChatService.upsertState(body);
-  }
-
-  @Post('verify-payment')
-  @UseGuards(SendRateLimitGuard)
-  @ApiOperation({ summary: 'Verify a UPI payment screenshot for a web-chat user' })
-  verifyPayment(@Body() body: VerifyWebChatPaymentDto) {
-    return this.webChatService.verifyPayment(body);
   }
 
   @Post('consume-credit')

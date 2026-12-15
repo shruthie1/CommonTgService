@@ -2,7 +2,6 @@ import { setProcessListeners, setShutdownHandler } from './processListeners';
 setProcessListeners();
 import 'reflect-metadata';
 import { NestFactory } from '@nestjs/core';
-import * as express from 'express';
 import { AppModule } from './app.module';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { ValidationPipe } from '@nestjs/common';
@@ -15,9 +14,7 @@ import { configureMongooseDebug } from './mongoose-debug';
 
 async function bootstrap() {
   try {
-    const app = await NestFactory.create(AppModule, { bodyParser: false });
-    app.use(express.json({ limit: '6mb' }));
-    app.use(express.urlencoded({ extended: true, limit: '6mb' }));
+    const app = await NestFactory.create(AppModule);
     const config = new DocumentBuilder()
       .setTitle('NestJS and Express API')
       .setDescription('API documentation')
