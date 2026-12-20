@@ -9,6 +9,7 @@ import { maskDigitRuns } from '../../utils/redact-secrets';
 import { PaymentProofsService } from '../payment-proofs/payment-proofs.service';
 import { parseProofId } from '../payment-proofs/payment-proofs.classify';
 import { FakePaymentHistoryEntry } from '../payment-proofs/payment-proofs.views';
+import { isWebChatFake, isWebChatId, WEB_CHAT_ID_RE, WEB_CHAT_USERS } from './web-fake';
 
 /**
  * Operator fake-payment mark (owner decision 2026-11-02; tg-platform docs/design/2026-11-02-fake-payment-flag.md).
@@ -40,7 +41,7 @@ import { FakePaymentHistoryEntry } from '../payment-proofs/payment-proofs.views'
  * CMS is one process that already holds both the userData model and the analytics Postgres pool.
  */
 export const CHAT_ID_RE = /^-?\d{3,20}$/;
-export const WEB_CHAT_ID_RE = /^web_[A-Za-z0-9_]{1,64}$/;
+export { WEB_CHAT_ID_RE };
 const MAX_REASON = 300;
 const MAX_BY = 60;
 /** Who acted when the caller sends no name (tg-chats has no operator login; app-wide key). */
@@ -118,7 +119,7 @@ export class FakePaymentService {
     }
 
     private isWebChatId(chatId: string): boolean {
-        return WEB_CHAT_ID_RE.test(chatId);
+        return isWebChatId(chatId);
     }
 
     private async rows(chatId: string): Promise<Row[]> {
@@ -159,14 +160,58 @@ export class FakePaymentService {
         return { row: rows[0] };
     }
 
+    /** Postgres half of the mark (Telegram and web chats). Failure: error log, alert, HTTP 502 with what Mongo did. */
+    private async pgMarkOrThrow(chatId: string, by: string, reason: string, mongo: { rows: number; newlyMarked: number }) {
+        const pg = await this.pgCall<FakePaymentPgMark>('SELECT * FROM fake_payment_mark($1)', [chatId]);
+        if (!pg.row) {
+            this.logger.error(`fake-payment mark ${FakePaymentService.masked(chatId)}: Mongo marked ${mongo.newlyMarked}/${mongo.rows} rows, Postgres failed: ${maskDigitRuns(pg.error)}`);
+            this.notify('error', 'Fake payment mark: Postgres FAILED (repeat the mark)', chatId, by, reason, [
+                { label: 'Mongo rows marked', value: `${mongo.newlyMarked}/${mongo.rows}` },
+                { label: 'Postgres error', value: String(pg.error) },
+            ]);
+            throw new HttpException(
+                { message: 'Mongo marked; Postgres failed, revenue not yet excluded. Repeat the mark.', chatId, mongo, postgresError: pg.error },
+                HttpStatus.BAD_GATEWAY,
+            );
+        }
+        return {
+            markedNow: Number(pg.row.marked_now),
+            payments: Number(pg.row.payments),
+            amountMarked: Number(pg.row.amount_marked),
+            payerDays: Number(pg.row.payer_days),
+            payerDaysSkipped: Number(pg.row.payer_days_skipped),
+        };
+    }
+
+    /** Postgres half of the unmark (Telegram and web chats). Failure: error log, alert, HTTP 502 with what Mongo did. */
+    private async pgUnmarkOrThrow(chatId: string, by: string, reason: string, mongo: { rowsUnmarked: number }) {
+        const pg = await this.pgCall<FakePaymentPgUnmark>('SELECT * FROM fake_payment_unmark($1)', [chatId]);
+        if (!pg.row) {
+            this.logger.error(`fake-payment unmark ${FakePaymentService.masked(chatId)}: Mongo unmarked ${mongo.rowsUnmarked} rows, Postgres failed: ${maskDigitRuns(pg.error)}`);
+            this.notify('error', 'Fake payment unmark: Postgres FAILED (repeat the unmark)', chatId, by, reason, [
+                { label: 'Mongo rows unmarked', value: String(mongo.rowsUnmarked) },
+                { label: 'Postgres error', value: String(pg.error) },
+            ]);
+            throw new HttpException(
+                { message: 'Mongo unmarked; Postgres failed, revenue still excluded. Repeat the unmark.', chatId, mongo, postgresError: pg.error },
+                HttpStatus.BAD_GATEWAY,
+            );
+        }
+        return {
+            unmarkedNow: Number(pg.row.unmarked_now),
+            amountRestored: Number(pg.row.amount_restored),
+            payerDays: Number(pg.row.payer_days),
+        };
+    }
+
     /** Current mark state in both stores (read-only). Postgres trouble is reported in `postgres.error`, never thrown. */
     async status(rawChatId: string) {
         const chatId = this.chatIdOrThrow(rawChatId);
         if (this.isWebChatId(chatId)) {
             const webDocs = typeof this.userDataModel.db?.collection === 'function'
-                ? await this.userDataModel.db.collection('webChatUsers').find({ webChatId: chatId }).toArray()
+                ? await this.userDataModel.db.collection(WEB_CHAT_USERS).find({ webChatId: chatId }).toArray()
                 : [];
-            const markedRows = webDocs.filter((d) => d.blocked === true);
+            const markedRows = webDocs.filter((d) => isWebChatFake(d));
             return {
                 chatId,
                 marked: markedRows.length > 0,
@@ -251,7 +296,7 @@ export class FakePaymentService {
             let matched = 0;
             let newlyMarked = 0;
             if (typeof this.userDataModel.db?.collection === 'function') {
-                const col = this.userDataModel.db.collection('webChatUsers');
+                const col = this.userDataModel.db.collection(WEB_CHAT_USERS);
                 const existing = await col.find({ webChatId: chatId }, { projection: { _id: 1, blocked: 1 } }).toArray();
                 matched = existing.length;
                 newlyMarked = existing.filter((d) => d.blocked !== true).length;
@@ -275,12 +320,11 @@ export class FakePaymentService {
                 );
             }
             await this.paymentProofs?.chatChanged(chatId);
-            return {
-                chatId,
-                marked: true,
-                mongo: { rows: matched, newlyMarked },
-                postgres: { markedNow: 0, payments: 0, amountMarked: 0, payerDays: 0, payerDaysSkipped: 0 },
-            };
+            const mongo = { rows: matched, newlyMarked };
+            // Same Postgres mark as a Telegram chat: it takes effect once the web chat has payment_event rows.
+            const postgres = await this.pgMarkOrThrow(chatId, by, reason, mongo);
+            this.logger.warn(`fake-payment mark ${FakePaymentService.masked(chatId)} by ${by}: web ${newlyMarked}/${matched}, pg ${JSON.stringify(postgres)}`);
+            return { chatId, marked: true, mongo, postgres };
         }
 
         const rows = await this.rows(chatId);
@@ -310,25 +354,7 @@ export class FakePaymentService {
         await this.writeRows(chatId, ops);
         const mongo = { rows: rows.length, newlyMarked };
 
-        const pg = await this.pgCall<FakePaymentPgMark>('SELECT * FROM fake_payment_mark($1)', [chatId]);
-        if (!pg.row) {
-            this.logger.error(`fake-payment mark ${FakePaymentService.masked(chatId)}: Mongo marked ${newlyMarked}/${rows.length} rows, Postgres failed: ${maskDigitRuns(pg.error)}`);
-            this.notify('error', 'Fake payment mark: Postgres FAILED (repeat the mark)', chatId, by, reason, [
-                { label: 'Mongo rows marked', value: `${newlyMarked}/${rows.length}` },
-                { label: 'Postgres error', value: String(pg.error) },
-            ]);
-            throw new HttpException(
-                { message: 'Mongo marked; Postgres failed, revenue not yet excluded. Repeat the mark.', chatId, mongo, postgresError: pg.error },
-                HttpStatus.BAD_GATEWAY,
-            );
-        }
-        const postgres = {
-            markedNow: Number(pg.row.marked_now),
-            payments: Number(pg.row.payments),
-            amountMarked: Number(pg.row.amount_marked),
-            payerDays: Number(pg.row.payer_days),
-            payerDaysSkipped: Number(pg.row.payer_days_skipped),
-        };
+        const postgres = await this.pgMarkOrThrow(chatId, by, reason, mongo);
         this.logger.warn(`fake-payment mark ${FakePaymentService.masked(chatId)} by ${by}: mongo ${newlyMarked}/${rows.length}, pg ${JSON.stringify(postgres)}`);
         this.notify('warning', 'Payment marked fake', chatId, by, reason, [
             { label: 'Persona rows', value: `${newlyMarked} newly marked of ${rows.length}` },
@@ -349,7 +375,7 @@ export class FakePaymentService {
         if (this.isWebChatId(chatId)) {
             let rowsUnmarked = 0;
             if (typeof this.userDataModel.db?.collection === 'function') {
-                const col = this.userDataModel.db.collection('webChatUsers');
+                const col = this.userDataModel.db.collection(WEB_CHAT_USERS);
                 const res = await col.updateMany(
                     { webChatId: chatId, blocked: true },
                     {
@@ -372,12 +398,10 @@ export class FakePaymentService {
                 rowsUnmarked = res?.modifiedCount ?? 0;
             }
             await this.paymentProofs?.chatChanged(chatId);
-            return {
-                chatId,
-                marked: false,
-                mongo: { rowsUnmarked },
-                postgres: { unmarkedNow: 0, amountRestored: 0, payerDays: 0 },
-            };
+            const mongo = { rowsUnmarked };
+            const postgres = await this.pgUnmarkOrThrow(chatId, by, reason, mongo);
+            this.logger.warn(`fake-payment unmark ${FakePaymentService.masked(chatId)} by ${by}: web ${rowsUnmarked}, pg ${JSON.stringify(postgres)}`);
+            return { chatId, marked: false, mongo, postgres };
         }
 
         const rows = (await this.rows(chatId)).filter((r) => r.fakePaymentAt != null);
@@ -413,23 +437,7 @@ export class FakePaymentService {
         await this.writeRows(chatId, ops);
         const mongo = { rowsUnmarked: rows.length };
 
-        const pg = await this.pgCall<FakePaymentPgUnmark>('SELECT * FROM fake_payment_unmark($1)', [chatId]);
-        if (!pg.row) {
-            this.logger.error(`fake-payment unmark ${FakePaymentService.masked(chatId)}: Mongo unmarked ${rows.length} rows, Postgres failed: ${maskDigitRuns(pg.error)}`);
-            this.notify('error', 'Fake payment unmark: Postgres FAILED (repeat the unmark)', chatId, by, reason, [
-                { label: 'Mongo rows unmarked', value: String(rows.length) },
-                { label: 'Postgres error', value: String(pg.error) },
-            ]);
-            throw new HttpException(
-                { message: 'Mongo unmarked; Postgres failed, revenue still excluded. Repeat the unmark.', chatId, mongo, postgresError: pg.error },
-                HttpStatus.BAD_GATEWAY,
-            );
-        }
-        const postgres = {
-            unmarkedNow: Number(pg.row.unmarked_now),
-            amountRestored: Number(pg.row.amount_restored),
-            payerDays: Number(pg.row.payer_days),
-        };
+        const postgres = await this.pgUnmarkOrThrow(chatId, by, reason, mongo);
         this.logger.warn(`fake-payment unmark ${FakePaymentService.masked(chatId)} by ${by}: mongo ${rows.length}, pg ${JSON.stringify(postgres)}`);
         this.notify('info', 'Fake payment mark removed', chatId, by, reason, [
             { label: 'Persona rows restored', value: String(rows.length) },

@@ -19,7 +19,8 @@
  * sowmya2 on 2026-11-21) has its earlier name-only credits judged against its new ids.
  *
  * Owner revenue rules (skill user-stats): proofs voided by CMS Uncredit (uncredited.state 'done') are out; every
- * credit of a chat with fakePaymentAt on any userData row is out; any credit of ₹1,000 or more is out.
+ * credit of a chat with fakePaymentAt on any userData row (web chat: a blocked webChatUsers row, fake-payment/web-fake.ts)
+ * is out; any credit of ₹1,000 or more is out.
  *
  * Labels (owner 2026-11-23): an id can carry an explicit owner label (RL, RG, LS…) in the Mongo `upi-labels` collection
  * ({ upiId, label }; not the upi-ids doc, whose GET is a vcui/payment-local contract). Every id with the same label

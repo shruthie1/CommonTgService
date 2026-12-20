@@ -318,7 +318,7 @@ describe('FakePaymentService', () => {
         expect(res.marked).toBe(true);
     });
 
-    it('supports web_<id> mark, status, and notFake against webChatUsers without Postgres errors', async () => {
+    it('supports web_<id> mark, status, and notFake against webChatUsers, with the same Postgres mark/unmark', async () => {
         const webCol = connection.collection('webChatUsers');
         await webCol.insertOne({
             webUserId: 'u-web-99',
@@ -334,7 +334,9 @@ describe('FakePaymentService', () => {
         const marked = await service.mark('web_u_web_99', { by: 'tg-chats', reason: 'edited web receipt' });
         expect(marked.marked).toBe(true);
         expect(marked.mongo).toEqual({ rows: 1, newlyMarked: 1 });
-        expect(pg.calls).toHaveLength(0);
+        // Web chats call the same Postgres function as Telegram chats (takes effect once payment_event has web rows).
+        expect(pg.calls).toEqual([{ sql: 'SELECT * FROM fake_payment_mark($1)', params: ['web_u_web_99'] }]);
+        expect(marked.postgres).toEqual({ markedNow: 3, payments: 3, amountMarked: 350, payerDays: 2, payerDaysSkipped: 0 });
 
         const st = await service.status('web_u_web_99');
         expect(st.marked).toBe(true);
@@ -343,10 +345,31 @@ describe('FakePaymentService', () => {
         const unblocked = await service.notFake('web_u_web_99', { by: 'tg-chats', reason: 'false positive' });
         expect(unblocked.changed).toBe(true);
         expect(unblocked.rowsUnmuted).toBe(1);
+        expect(pg.calls.map((c) => c.sql).filter((q) => q.includes('fake_payment_'))).toEqual([
+            'SELECT * FROM fake_payment_mark($1)',
+            'SELECT * FROM fake_payment_unmark($1)',
+        ]);
+        expect(pg.calls[pg.calls.length - 1].params).toEqual(['web_u_web_99']);
+        expect((unblocked as any).postgres).toEqual({ unmarkedNow: 3, amountRestored: 350, payerDays: 2 });
 
         const afterDoc = await webCol.findOne({ webChatId: 'web_u_web_99' });
         expect(afterDoc?.blocked).toBe(false);
         expect(afterDoc?.fakeAttempts).toBe(0);
         expect(afterDoc?.auditLog).toHaveLength(2);
+    });
+
+    it('web_<id> mark: Postgres failure after the block = HTTP 502, Mongo block kept, repeat is safe', async () => {
+        const webCol = connection.collection('webChatUsers');
+        await webCol.deleteMany({});
+        await webCol.insertOne({ webUserId: 'u-web-77', webChatId: 'web_u_web_77', clientId: 'arpitha1', totalPaid: 100, blocked: false });
+        pg.fail = { kind: 'query', message: 'connection terminated' };
+        const err = await service.mark('web_u_web_77', { by: 'tg-chats', reason: 'edited web receipt' }).catch((e) => e);
+        expect(err).toBeInstanceOf(HttpException);
+        expect((err as HttpException).getStatus()).toBe(502);
+        expect((await webCol.findOne({ webChatId: 'web_u_web_77' }))?.blocked).toBe(true);
+        pg.fail = null;
+        const again = await service.mark('web_u_web_77', { by: 'tg-chats', reason: 'edited web receipt' });
+        expect(again.mongo).toEqual({ rows: 1, newlyMarked: 0 });
+        expect(again.postgres.markedNow).toBe(3);
     });
 });

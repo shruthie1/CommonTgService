@@ -281,6 +281,33 @@ describe('GET /monitor/upi-revenue', () => {
     expect(res.nameMatched).toEqual({ rupees: 0, credits: 0 });
   });
 
+  it('a web chat with a blocked webChatUsers row is a fake chat (same rule as the fake-payment status)', async () => {
+    const reads: any[] = [];
+    const now = new Date();
+    const data: Record<string, any[]> = {
+      paymentProofs: [
+        { chatId: 'web_u_df52', payeeUpiId: RL, payeeName: 'Mrs RAVVA LAKSHMI', creditAmount: 300, servedAt: now },
+        { chatId: 'web_u_ok01', payeeUpiId: RL, payeeName: 'Mrs RAVVA LAKSHMI', creditAmount: 50, servedAt: now },
+        { chatId: '7712345678', payeeUpiId: RL, payeeName: 'Mrs RAVVA LAKSHMI', creditAmount: 100, servedAt: now },
+      ],
+      'upi-ids': upiDocs,
+      clients,
+      userData: [],
+      webChatUsers: [{ webChatId: 'web_u_df52', blocked: true }],
+    };
+    const connection = { collection: (coll: string) => ({ find: (filter: any, opts: any) => { reads.push({ coll, filter, opts }); return { toArray: async () => data[coll] ?? [] }; } }) };
+    const svc = new MonitorService({ query: jest.fn() } as any, connection as any, {} as any);
+    svc.prewarmDelayMs = -1;
+    const res: any = await svc.upiRevenue('today');
+    expect(res.total.rupees).toBe(150);
+    expect(res.excluded).toMatchObject({ fakeRupees: 300, fakeCredits: 1 });
+    const web = reads.find((r) => r.coll === 'webChatUsers');
+    expect(web.filter).toEqual({ webChatId: { $in: ['web_u_df52', 'web_u_ok01'] }, blocked: true });
+    expect(web.opts.readPreference).toBe('secondaryPreferred');
+    // Telegram chats still go to userData only; web ids are not sent there.
+    expect(reads.find((r) => r.coll === 'userData').filter.chatId.$in).toEqual(['7712345678']);
+  });
+
   it('reads 7 days of proofs for the account history but counts only the window', async () => {
     const reads: any[] = [];
     const old = new Date(Date.now() - 3 * 86_400_000);

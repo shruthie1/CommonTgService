@@ -127,6 +127,7 @@ import {
 } from './monitor-sql';
 import { chatRows, coverageNotes, coverageOf, foldParked, loadParked, PARKED_CHAT_CHUNK, ParkedIO, ParkedLoaded } from './monitor-parked';
 import { foldUpiRevenueWithCredits, UPI_PROOF_PROJECTION, UpiCountedCredit, UpiRevenueFold, UpiWindow, upiRowItems } from './monitor-upi';
+import { isWebChatFake, isWebChatId, WEB_CHAT_USERS, webFakeFilter } from '../fake-payment/web-fake';
 import {
   addDays,
   clientDaysRange,
@@ -3148,9 +3149,16 @@ export class MonitorService implements OnModuleInit, OnModuleDestroy {
           const proofs = proofs7.filter((p: any) => new Date(p.servedAt).getTime() >= start);
           const chats = [...new Set(proofs.map((p: any) => String(p.chatId ?? '')).filter(Boolean))];
           const fakeChats = new Set<string>();
-          for (let i = 0; i < chats.length; i += PARKED_CHAT_CHUNK) {
-            const docs = await this.mongoFind('userData', { chatId: { $in: chats.slice(i, i + PARKED_CHAT_CHUNK) }, fakePaymentAt: { $ne: null } }, { chatId: 1 }, 'mongo.userData_fake_upi', timings);
+          const tgChats = chats.filter((c) => !isWebChatId(c));
+          const webChats = chats.filter((c) => isWebChatId(c));
+          for (let i = 0; i < tgChats.length; i += PARKED_CHAT_CHUNK) {
+            const docs = await this.mongoFind('userData', { chatId: { $in: tgChats.slice(i, i + PARKED_CHAT_CHUNK) }, fakePaymentAt: { $ne: null } }, { chatId: 1 }, 'mongo.userData_fake_upi', timings);
             for (const d of docs) fakeChats.add(String(d.chatId));
+          }
+          // Web chats have no userData: a blocked webChatUsers row is their fake mark (same rule as the fake-payment status).
+          for (let i = 0; i < webChats.length; i += PARKED_CHAT_CHUNK) {
+            const docs = await this.mongoFind(WEB_CHAT_USERS, webFakeFilter(webChats.slice(i, i + PARKED_CHAT_CHUNK)), { webChatId: 1, blocked: 1 }, 'mongo.webChatUsers_fake_upi', timings);
+            for (const d of docs) if (isWebChatFake(d)) fakeChats.add(String(d.webChatId));
           }
           const hosts = new Map<string, string>();
           for (const c of clients) if (typeof c.clientId === 'string' && typeof c.repl === 'string' && c.repl) hosts.set(c.clientId, c.repl);
