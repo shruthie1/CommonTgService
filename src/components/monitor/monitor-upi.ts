@@ -1,8 +1,11 @@
 /**
  * Revenue by receiving UPI id (GET /monitor/upi-revenue), pure. No I/O here: the service passes the rows.
  *
- * Source: Mongo paymentProofs credited rows (servedAt set; amount = creditAmount, else amount), grouped by the
- * payee UPI id read from the receipt (payeeUpiId). One row per UPI id, never per bank account (owner 2026-11-22):
+ * Source (owner 2026-12-20, "cards and tables should match"): the credit rows of Postgres payment_event_owner, the
+ * same rows the Monitor revenue cards read (monitor-sql.ts paymentRowsSql), so the table total equals the card total
+ * by construction. Each row's payee read comes from its paymentProofs row (payment_event.proof_id); a row with no proof
+ * id, or whose proof is gone, goes to the "other" row (upiRowsFromLedger). Grouped by the payee UPI id read from the
+ * receipt (payeeUpiId). One row per UPI id, never per bank account (owner 2026-11-22):
  * an account with two ids shows two rows; the account tag is a label only. A receipt id is mapped to one of our
  * configured ids (Mongo `upi-ids` doc + every client's qrId/gpayId): exact, else a unique id that contains the
  * read piece (receipts cut ids: "8000073302@fbpe", "paytmqr…0101rgcf…"), else a unique id within 2 edits (OCR
@@ -18,9 +21,9 @@
  * Caveat: the current qrId / gpayId is used for every day, so a client that moved ids in the window (divya2, kavya2,
  * sowmya2 on 2026-11-21) has its earlier name-only credits judged against its new ids.
  *
- * Owner revenue rules (skill user-stats): proofs voided by CMS Uncredit (uncredited.state 'done') are out; every
- * credit of a chat with fakePaymentAt on any userData row (web chat: a blocked webChatUsers row, fake-payment/web-fake.ts)
- * is out; any credit of ₹1,000 or more is out.
+ * Owner revenue rules, as the cards apply them (monitor-merge.ts toCredit): voided rows (payment_void, CMS Uncredit) are
+ * out; every credit of a chat marked fake in Postgres (payment_event.is_fake, set by fake_payment_mark: CMS fake-payment
+ * mark, Telegram and web) is out; any credit of ₹1,000 or more is out.
  *
  * Labels (owner 2026-11-23): an id can carry an explicit owner label (RL, RG, LS…) in the Mongo `upi-labels` collection
  * ({ upiId, label }; not the upi-ids doc, whose GET is a vcui/payment-local contract). Every id with the same label
@@ -334,6 +337,73 @@ export function nameMatchedId(tag: string, client: UpiClientRow | undefined, acc
   }
   const ids = [...accounts.entries()].filter(([, t]) => t === tag).map(([id]) => id);
   return ids.length === 1 ? ids[0] : null;
+}
+
+/** One credit row of upiPaymentRowsSql (payment_event_owner + proof_id; voided rows flagged). */
+export interface UpiLedgerRow {
+  client_id?: string | null;
+  ts: Date | string;
+  chat_id: string;
+  amount: number | string;
+  proof_id?: string | null;
+  owner_amount?: number | string | null;
+  cheat_flagged?: boolean | null;
+  voided?: boolean | null;
+}
+
+/** The proofId a paymentProofs row is linked by (stored proofId; else clientId-chatId-telegramMsgId, CMS proofIdOf). */
+export function proofKeyOf(p: UpiProofRow): string | null {
+  if (typeof p.proofId === 'string' && p.proofId) return p.proofId;
+  if (p.clientId && p.chatId && p.telegramMsgId) return `${p.clientId}-${String(p.chatId)}-${p.telegramMsgId}`;
+  return null;
+}
+
+/**
+ * The fold input from the ledger rows: one UpiProofRow per non-voided credit row, amount = the row's amount, chat and
+ * client from the row, the payee read (and drill-down fields) from its paymentProofs row by proof id. fakeChats = chats
+ * whose rows are fake-marked (cheat_flagged), the card's rule. `unmatched` = counted credits (not fake, under ₹1,000)
+ * with no proof found: they land on the other row.
+ */
+export function upiRowsFromLedger(rows: UpiLedgerRow[], proofs: UpiProofRow[]): {
+  proofs: UpiProofRow[];
+  fakeChats: Set<string>;
+  voidedCredits: number;
+  unmatched: { rupees: number; credits: number };
+} {
+  const byKey = new Map<string, UpiProofRow>();
+  for (const p of proofs) {
+    const k = proofKeyOf(p);
+    if (k && !byKey.has(k)) byKey.set(k, p);
+  }
+  const out: UpiProofRow[] = [];
+  const fakeChats = new Set<string>();
+  const unmatched = { rupees: 0, credits: 0 };
+  let voidedCredits = 0;
+  for (const r of rows) {
+    if (r.voided === true) { voidedCredits++; continue; }
+    const amount = Number(r.amount);
+    if (!Number.isFinite(amount) || amount <= 0) continue;
+    const chat = String(r.chat_id ?? '');
+    if (r.cheat_flagged === true) fakeChats.add(chat);
+    const proof = r.proof_id ? byKey.get(r.proof_id) : undefined;
+    if (!proof && r.cheat_flagged !== true && amount < UPI_BIG_CREDIT) { unmatched.rupees += amount; unmatched.credits++; }
+    out.push({
+      payeeUpiId: proof?.payeeUpiId ?? null,
+      payeeName: proof?.payeeName ?? null,
+      proofId: r.proof_id ?? null,
+      profile: proof?.profile ?? null,
+      telegramMsgId: proof?.telegramMsgId ?? null,
+      createdAt: proof?.createdAt ?? null,
+      verdict: proof?.verdict ?? null,
+      chatId: chat,
+      clientId: r.client_id ?? proof?.clientId ?? undefined,
+      creditAmount: amount,
+      amount,
+      servedAt: proof?.servedAt ?? r.ts,
+      uncredited: null,
+    });
+  }
+  return { proofs: out, fakeChats, voidedCredits, unmatched };
 }
 
 export function creditOf(r: UpiProofRow): number {

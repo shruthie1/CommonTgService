@@ -57,6 +57,23 @@ WHERE ${range} AND amount > 0`,
 }
 
 /**
+ * The UPI table's credit rows in [start, end), every client (GET /monitor/upi-revenue, owner 2026-12-20: the table and
+ * the revenue cards read one source). Rows of payment_event_owner exactly as paymentRowsSql reads them, plus the proof
+ * id (payment_event.proof_id: the paymentProofs row that holds the payee read) and the voided rows of the window, which
+ * the view leaves out (voided = true; counted in excluded.voidedCredits only). chat_id never leaves the service.
+ */
+export function upiPaymentRowsSql(start: number, end: number): SqlQuery {
+  return q(
+    'upi_pay',
+    `SELECT p.client_id, p.ts, p.chat_id, p.amount, p.proof_id, o.owner_amount, o.cheat_flagged, (o.id IS NULL) AS voided
+FROM payment_event p
+LEFT JOIN payment_event_owner o ON o.id = p.id
+WHERE p.ts >= $1::timestamptz AND p.ts < $2::timestamptz AND p.amount > 0`,
+    [iso(start), iso(end)],
+  );
+}
+
+/**
  * Reaction outcome counters on daily_client / daily_mobile (tg-reactions recordReaction, from 2026-09-18
  * on daily_client and 2026-10-10 on daily_mobile). Added to the existing daily_client and promotions
  * statements so /monitor/reactions needs no statement of its own.

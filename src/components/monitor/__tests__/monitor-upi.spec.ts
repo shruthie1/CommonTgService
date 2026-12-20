@@ -2,6 +2,8 @@ import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { accountsOfIds, bankingTag, isLaxmiName, foldUpiRevenue, foldUpiRevenueWithCredits, knownUpiIds, mainQrIds, maskUpi, nameMatchedId, matchUpi, UPI_PROOF_PROJECTION, UpiProofRow, upiRowItems, upiRowKey } from '../monitor-upi';
 import { parseUpiRowKey, parseUpiWindow } from '../monitor.controller';
 import { MonitorService } from '../monitor.service';
+import { revenueBy, toCredit } from '../monitor-merge';
+import { addDays, istDate, istDayStart } from '../monitor-time';
 
 // Synthetic ids shaped like ours (bharatpe merchant, paytm QR, airtel pair that shares its last 4).
 const RL = 'BHARATPE.9000012345@fbpe';
@@ -19,6 +21,37 @@ const clients = [
 const known = knownUpiIds(upiDocs, clients);
 const normalise = (v: string) => v.toLowerCase();
 const p = (over: Partial<UpiProofRow>): UpiProofRow => ({ chatId: 'u1', clientId: 'c1', creditAmount: 100, ...over });
+
+/**
+ * Postgres double for the UPI table (owner 2026-12-20: the table reads payment_event_owner, as the cards do): the ledger
+ * rows tg-aut writes for these credited proofs (chat, client, amount, proof id, ts = servedAt). A proof with no proof id
+ * gets one so the row links back to it. `fake` chats are cheat_flagged; Uncredit-done proofs are voided rows.
+ */
+function ledgerPg(proofs: any[], opts: { fake?: string[] } = {}) {
+  proofs.forEach((x, i) => { if (!x.proofId && !x.telegramMsgId) x.proofId = `t${i}-${String(x.chatId)}`; });
+  const fake = new Set(opts.fake ?? []);
+  const rows = proofs.filter((x) => x.servedAt).map((x) => {
+    const amount = Number(x.creditAmount ?? x.amount);
+    const chat = String(x.chatId);
+    return {
+      client_id: x.clientId ?? null, ts: new Date(x.servedAt), chat_id: chat, amount,
+      proof_id: x.proofId ?? `${x.clientId}-${chat}-${x.telegramMsgId}`,
+      owner_amount: fake.has(chat) ? 0 : amount, cheat_flagged: fake.has(chat), voided: x.uncredited?.state === 'done',
+    };
+  });
+  const sqls: Array<{ sql: string; params: unknown[] }> = [];
+  return {
+    sqls,
+    rows,
+    isEnabled: () => true,
+    query: async (sql: string, params: unknown[]) => {
+      sqls.push({ sql, params });
+      if (!sql.includes('monitor.upi_pay')) return [];
+      const [a, b] = params.map((v) => Date.parse(String(v)));
+      return rows.filter((r) => r.ts.getTime() >= a && r.ts.getTime() < b);
+    },
+  };
+}
 
 describe('monitor-upi masking', () => {
   it('keeps only the last 4 of the local part plus the handle', () => {
@@ -244,7 +277,7 @@ describe('GET /monitor/upi-revenue', () => {
     expect(() => parseUpiWindow('30d')).toThrow(BadRequestException);
   });
 
-  it('reads Mongo only, secondaryPreferred, no writes, no image/ocr, masks ids', async () => {
+  it('credits from Postgres payment_event_owner; Mongo reads secondaryPreferred, no writes, no image/ocr, masks ids', async () => {
     const reads: Array<{ coll: string; filter: any; opts: any }> = [];
     const data: Record<string, any[]> = {
       paymentProofs: [{ chatId: '7712345678', payeeUpiId: RL, payeeName: 'Mrs RAVVA LAKSHMI', creditAmount: 150, servedAt: new Date() }],
@@ -265,11 +298,17 @@ describe('GET /monitor/upi-revenue', () => {
         deleteMany: writes,
       }),
     };
-    const svc = new MonitorService({ query: jest.fn() } as any, connection as any, {} as any);
+    const pg = ledgerPg(data.paymentProofs);
+    const svc = new MonitorService(pg as any, connection as any, {} as any);
     svc.prewarmDelayMs = -1;
     const res: any = await svc.upiRevenue('today');
     expect(writes).not.toHaveBeenCalled();
-    expect(reads.map((r) => r.coll).sort()).toEqual(['clients', 'paymentProofs', 'upi-ids', 'upi-labels', 'userData']);
+    // Credits from Postgres (one read-only SELECT of payment_event_owner); Mongo only for the payee read and config.
+    expect(reads.map((r) => r.coll).sort()).toEqual(['clients', 'paymentProofs', 'upi-ids', 'upi-labels']);
+    expect(pg.sqls.map((q) => q.sql.trim().split(/\s+/).slice(0, 4).join(' '))).toEqual(['/* monitor.upi_pay */ SELECT']);
+    expect(pg.sqls[0].sql).toContain('payment_event_owner');
+    expect(res.source).toBe('payment_event_owner');
+    expect(res.noProof).toEqual({ rupees: 0, credits: 0 });
     for (const r of reads) expect(r.opts.readPreference).toBe('secondaryPreferred');
     const proofRead = reads.find((r) => r.coll === 'paymentProofs')!;
     expect(proofRead.filter.servedAt.$gte).toBeInstanceOf(Date);
@@ -281,7 +320,7 @@ describe('GET /monitor/upi-revenue', () => {
     expect(res.nameMatched).toEqual({ rupees: 0, credits: 0 });
   });
 
-  it('a web chat with a blocked webChatUsers row is a fake chat (same rule as the fake-payment status)', async () => {
+  it('a chat marked fake in Postgres (web or Telegram) is out, the cards\' rule; no userData / webChatUsers read', async () => {
     const reads: any[] = [];
     const now = new Date();
     const data: Record<string, any[]> = {
@@ -289,23 +328,18 @@ describe('GET /monitor/upi-revenue', () => {
         { chatId: 'web_u_df52', payeeUpiId: RL, payeeName: 'Mrs RAVVA LAKSHMI', creditAmount: 300, servedAt: now },
         { chatId: 'web_u_ok01', payeeUpiId: RL, payeeName: 'Mrs RAVVA LAKSHMI', creditAmount: 50, servedAt: now },
         { chatId: '7712345678', payeeUpiId: RL, payeeName: 'Mrs RAVVA LAKSHMI', creditAmount: 100, servedAt: now },
+        { chatId: '7700000099', payeeUpiId: RL, payeeName: 'Mrs RAVVA LAKSHMI', creditAmount: 70, servedAt: now },
       ],
       'upi-ids': upiDocs,
       clients,
-      userData: [],
-      webChatUsers: [{ webChatId: 'web_u_df52', blocked: true }],
     };
     const connection = { collection: (coll: string) => ({ find: (filter: any, opts: any) => { reads.push({ coll, filter, opts }); return { toArray: async () => data[coll] ?? [] }; } }) };
-    const svc = new MonitorService({ query: jest.fn() } as any, connection as any, {} as any);
+    const svc = new MonitorService(ledgerPg(data.paymentProofs, { fake: ['web_u_df52', '7700000099'] }) as any, connection as any, {} as any);
     svc.prewarmDelayMs = -1;
     const res: any = await svc.upiRevenue('today');
-    expect(res.total.rupees).toBe(150);
-    expect(res.excluded).toMatchObject({ fakeRupees: 300, fakeCredits: 1 });
-    const web = reads.find((r) => r.coll === 'webChatUsers');
-    expect(web.filter).toEqual({ webChatId: { $in: ['web_u_df52', 'web_u_ok01'] }, blocked: true });
-    expect(web.opts.readPreference).toBe('secondaryPreferred');
-    // Telegram chats still go to userData only; web ids are not sent there.
-    expect(reads.find((r) => r.coll === 'userData').filter.chatId.$in).toEqual(['7712345678']);
+    expect(res.total).toEqual({ rupees: 150, payers: 2, credits: 2 });
+    expect(res.excluded).toMatchObject({ fakeRupees: 370, fakeCredits: 2 });
+    expect(reads.some((r) => r.coll === 'webChatUsers' || r.coll === 'userData')).toBe(false);
   });
 
   it('reads 7 days of proofs for the account history but counts only the window', async () => {
@@ -322,7 +356,7 @@ describe('GET /monitor/upi-revenue', () => {
       userData: [],
     };
     const connection = { collection: (coll: string) => ({ find: (filter: any, opts: any) => { reads.push({ coll, filter, opts }); return { toArray: async () => data[coll] ?? [] }; } }) };
-    const svc = new MonitorService({ query: jest.fn() } as any, connection as any, {} as any);
+    const svc = new MonitorService(ledgerPg(data.paymentProofs) as any, connection as any, {} as any);
     svc.prewarmDelayMs = -1;
     const res: any = await svc.upiRevenue('today');
     const proofRead = reads.find((r) => r.coll === 'paymentProofs');
@@ -417,7 +451,7 @@ describe('GET /monitor/upi-revenue/items (service)', () => {
     // userData answers the fake-chat read with nothing (no chat marked fake) and the username read with its rows.
     const rowsOf = (coll: string, filter: any) => (coll === 'userData' && filter?.fakePaymentAt ? [] : data[coll] ?? []);
     const connection = { collection: (coll: string) => ({ find: (filter: any, opts: any) => { reads.push({ coll, filter, opts }); return { toArray: async () => rowsOf(coll, filter) }; } }) };
-    const svc = new MonitorService({ query: jest.fn() } as any, connection as any, {} as any);
+    const svc = new MonitorService(ledgerPg(data.paymentProofs) as any, connection as any, {} as any);
     svc.prewarmDelayMs = -1;
     return svc;
   };
@@ -583,7 +617,7 @@ describe('rollup by explicit label (upi-labels collection, owner 2026-11-23)', (
     };
     const writes = jest.fn();
     const connection = { collection: (coll: string) => ({ find: (filter: any, opts: any) => { reads.push({ coll, filter, opts }); return { toArray: async () => (coll === 'userData' ? [] : data[coll] ?? []) }; }, updateOne: writes, insertOne: writes }) };
-    const svc = new MonitorService({ query: jest.fn() } as any, connection as any, {} as any);
+    const svc = new MonitorService(ledgerPg(data.paymentProofs) as any, connection as any, {} as any);
     svc.prewarmDelayMs = -1;
     const table: any = await svc.upiRevenue('today');
     expect(writes).not.toHaveBeenCalled();
@@ -623,7 +657,7 @@ describe('review fixes (2026-11-23)', () => {
       userData: [],
     };
     const connection = { collection: (coll: string) => ({ find: () => ({ toArray: () => (coll === 'upi-labels' ? labelsRead() : Promise.resolve(data[coll] ?? [])) }) }) };
-    const svc = new MonitorService({ query: jest.fn() } as any, connection as any, {} as any);
+    const svc = new MonitorService(ledgerPg(data.paymentProofs) as any, connection as any, {} as any);
     svc.prewarmDelayMs = -1;
     const log = jest.spyOn((svc as any).logger, 'log').mockImplementation(() => undefined);
     const warn = jest.spyOn((svc as any).logger, 'warn').mockImplementation(() => undefined);
@@ -653,5 +687,68 @@ describe('review fixes (2026-11-23)', () => {
     expect(lines(log).some((l) => l.startsWith('upi-labels kind=fold window=today labels=0 '))).toBe(true);
     expect(res.notes).toContain('Labels unavailable, showing one row per UPI id.');
     expect((ok as any).notes).not.toContain('Labels unavailable, showing one row per UPI id.');
+  });
+});
+
+describe('owner 2026-12-20: the UPI table and the revenue cards read one source', () => {
+  // One window of credits: a clean multi-credit chat, a web chat, a chat marked fake in Postgres only (Mongo has no
+  // mark), a ₹1,000 credit, a voided row whose proof shows no Uncredit, and a credit whose proof is gone.
+  const fixture = () => {
+    const now = Date.now();
+    const at = (minAgo: number) => new Date(Math.max(istDayStart(istDate(now)), now - minAgo * 60_000));
+    const proofs: any[] = [
+      { chatId: '7712345678', clientId: 'c1', payeeUpiId: RL, payeeName: 'Mrs RAVVA LAKSHMI', creditAmount: 100, servedAt: at(5) },
+      { chatId: '7712345678', clientId: 'c1', payeeUpiId: RL, payeeName: 'Mrs RAVVA LAKSHMI', creditAmount: 250, servedAt: at(4) },
+      { chatId: 'web_u_1234', clientId: 'c3', payeeUpiId: QR_A, payeeName: 'Girls Community', creditAmount: 50, servedAt: at(3) },
+      { chatId: '7700000099', clientId: 'c2', payeeUpiId: RL, payeeName: 'Mrs RAVVA LAKSHMI', creditAmount: 70, servedAt: at(3) },
+      { chatId: '7700000100', clientId: 'c2', payeeUpiId: RL, payeeName: 'Mrs RAVVA LAKSHMI', creditAmount: 1000, servedAt: at(2) },
+      { chatId: '7700000101', clientId: 'c2', payeeUpiId: RL, payeeName: 'Mrs RAVVA LAKSHMI', creditAmount: 40, servedAt: at(2) },
+    ];
+    const pg = ledgerPg(proofs, { fake: ['7700000099'] });
+    pg.rows[5].voided = true; // voided in Postgres (payment_void); the proof carries no journal
+    pg.rows.push({ client_id: 'c1', ts: at(1), chat_id: '7700000200', amount: 30, proof_id: 'c1-7700000200-9', owner_amount: 30, cheat_flagged: false, voided: false });
+    return { now, proofs, pg };
+  };
+  const svcOf = (proofs: any[], pg: any, reads: any[] = []) => {
+    const data: Record<string, any[]> = { paymentProofs: proofs, 'upi-ids': upiDocs, clients };
+    const connection = { collection: (coll: string) => ({ find: (filter: any, opts: any) => { reads.push({ coll, filter, opts }); return { toArray: async () => (filter?.$or ? [] : data[coll] ?? []) }; } }) };
+    const svc = new MonitorService(pg, connection as any, {} as any);
+    svc.prewarmDelayMs = -1;
+    return svc;
+  };
+  // The cards: monitor-merge toCredit + revenueBy over the payment_event_owner rows (the view drops voided rows).
+  const cardOf = (pg: any, start: number, end: number) => revenueBy(pg.rows.filter((r: any) => !r.voided).map(toCredit), start, end).total;
+
+  it('table total ₹ and payers equal the card total for the same rows (today and 7d)', async () => {
+    const { now, proofs, pg } = fixture();
+    const svc = svcOf(proofs, pg);
+    const today: any = await svc.upiRevenue('today');
+    const card = cardOf(pg, istDayStart(istDate(now)), now + 1);
+    expect(card).toMatchObject({ revenue: 430, payers: 3 });
+    expect({ rupees: today.total.rupees, payers: today.total.payers }).toEqual({ rupees: card.revenue, payers: card.payers });
+    const week: any = await svc.upiRevenue('7d');
+    const card7 = cardOf(pg, istDayStart(addDays(istDate(now), -6)), now + 1);
+    expect({ rupees: week.total.rupees, payers: week.total.payers }).toEqual({ rupees: card7.revenue, payers: card7.payers });
+    // the rows still add up to the total
+    expect(today.rows.reduce((t: number, r: any) => t + r.rupees, 0)).toBe(today.total.rupees);
+  });
+
+  it('fake = cheat_flagged, voided rows out and counted, ₹1,000 out; a row whose proof is gone lands on Other (noProof)', async () => {
+    const { proofs, pg } = fixture();
+    const reads: any[] = [];
+    const res: any = await svcOf(proofs, pg, reads).upiRevenue('today');
+    expect(res.excluded).toMatchObject({ fakeRupees: 70, fakeCredits: 1, bigRupees: 1000, bigCredits: 1, voidedCredits: 1 });
+    expect(res.noProof).toEqual({ rupees: 30, credits: 1 });
+    expect(res.rows.find((r: any) => r.kind === 'other')).toMatchObject({ rupees: 30, credits: 1 });
+    // the missing proof was looked up by its key (chatId + telegramMsgId), read-only
+    const byId = reads.find((r) => r.coll === 'paymentProofs' && r.filter.$or);
+    expect(byId.filter.$or).toEqual([{ chatId: '7700000200', telegramMsgId: 9 }]);
+    expect(byId.opts.readPreference).toBe('secondaryPreferred');
+  });
+
+  it('a web credit counts under its payee id like a Telegram one', async () => {
+    const { proofs, pg } = fixture();
+    const res: any = await svcOf(proofs, pg).upiRevenue('today');
+    expect(res.rows.find((r: any) => r.id === '****gh9q@paytm')).toMatchObject({ rupees: 50, credits: 1, payers: 1 });
   });
 });

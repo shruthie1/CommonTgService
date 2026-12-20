@@ -114,6 +114,7 @@ import {
   deadChannelsSql,
   paidOriginSql,
   paymentRowsSql,
+  upiPaymentRowsSql,
   restMobilesSql,
   promoMobileDaysSql,
   promoMobilesHistSql,
@@ -126,8 +127,8 @@ import {
   SqlQuery,
 } from './monitor-sql';
 import { chatRows, coverageNotes, coverageOf, foldParked, loadParked, PARKED_CHAT_CHUNK, ParkedIO, ParkedLoaded } from './monitor-parked';
-import { foldUpiRevenueWithCredits, UPI_PROOF_PROJECTION, UpiCountedCredit, UpiRevenueFold, UpiWindow, upiRowItems } from './monitor-upi';
-import { isWebChatFake, isWebChatId, WEB_CHAT_USERS, webFakeFilter } from '../fake-payment/web-fake';
+import { foldUpiRevenueWithCredits, proofKeyOf, UPI_PROOF_PROJECTION, UpiCountedCredit, UpiLedgerRow, UpiRevenueFold, upiRowsFromLedger, UpiWindow, upiRowItems } from './monitor-upi';
+import { parseProofId } from '../payment-proofs/payment-proofs.classify';
 import {
   addDays,
   clientDaysRange,
@@ -298,7 +299,7 @@ export interface ClientDay {
 /** Paid chats: closed days are fixed once written (late sink rows aside), so up to 30 days are kept. */
 export const PAID_HIST_KEYS = 30;
 /** One window's UPI fold, the credits it counted (row key each) and clientId -> clients.repl, cached together. */
-interface UpiRevenueSnapshot { fold: UpiRevenueFold; credits: UpiCountedCredit[]; hosts: Map<string, string>; labelsFailed: boolean }
+interface UpiRevenueSnapshot { fold: UpiRevenueFold; credits: UpiCountedCredit[]; hosts: Map<string, string>; labelsFailed: boolean; unmatched: { rupees: number; credits: number } }
 /** Note on the table and drill-down when the upi-labels read failed (the fold fell back to one row per id). */
 export const UPI_LABELS_FAILED_NOTE = 'Labels unavailable, showing one row per UPI id.';
 
@@ -3077,16 +3078,19 @@ export class MonitorService implements OnModuleInit, OnModuleDestroy {
 
   /**
    * Credited revenue of today (IST) or the last 7 IST days incl. today, one row per owner label (its ids inside), else
-   * per receiving UPI id (logic and owner rules: monitor-upi.ts). Mongo only: paymentProofs (last 7 days of the 60-day
-   * store by servedAt; image and ocr never read), userData fakePaymentAt, upi-ids, upi-labels, clients qrId/gpayId. Ids are masked here. Mongo failure = 503.
+   * per receiving UPI id (logic and owner rules: monitor-upi.ts). Credits: Postgres payment_event_owner, the source of
+   * the revenue cards (owner 2026-12-20). Payee read: Mongo paymentProofs by proof id (image and ocr never read), plus
+   * upi-ids, upi-labels, clients qrId/gpayId. Ids are masked here. Postgres or Mongo failure = 503.
    */
   async upiRevenue(window: UpiWindow) {
     const { meta, snap } = await this.upiRevenueSnapshot(window);
     return {
       ...meta,
       ...snap.fold,
+      source: 'payment_event_owner',
+      noProof: snap.unmatched,
       notes: [
-        'Excludes proofs voided by Uncredit, every credit of chats marked fake, and any credit of ₹1,000 or more.',
+        'Same credits as the revenue cards (Postgres payment_event_owner): excludes voided payments, every credit of chats marked fake, and any credit of ₹1,000 or more.',
         "Name-matched: no UPI id read, so the banking name read picks the id (the client's qrId, else gpayId, on that account; else the account's one id).",
         ...(snap.labelsFailed ? [UPI_LABELS_FAILED_NOTE] : []),
       ],
@@ -3132,7 +3136,9 @@ export class MonitorService implements OnModuleInit, OnModuleDestroy {
           const start = istDayStart(from);
           const end = new Date(istDayStart(addDays(today, 1)));
           let labelsFailed = false;
-          const [proofs7, upiDocs, clients, labels] = await Promise.all([
+          const [ledger, proofs7, upiDocs, clients, labels] = await Promise.all([
+            // The card's rows (payment_event_owner) of the window, with proof ids and the window's voided rows.
+            this.pgRows<UpiLedgerRow>(upiPaymentRowsSql(start, end.getTime()), timings, false),
             // servedAt only: a createdAt bound would drop a row served days after it was created (codex review 2026-12-01).
             this.mongoFind('paymentProofs', { servedAt: { $gte: new Date(istDayStart(from7)), $lt: end } }, UPI_PROOF_PROJECTION, 'mongo.paymentProofs_upi', timings),
             this.mongoFind('upi-ids', {}, {}, 'mongo.upiIds', timings),
@@ -3146,28 +3152,27 @@ export class MonitorService implements OnModuleInit, OnModuleDestroy {
               return [] as any[];
             }),
           ]);
-          const proofs = proofs7.filter((p: any) => new Date(p.servedAt).getTime() >= start);
-          const chats = [...new Set(proofs.map((p: any) => String(p.chatId ?? '')).filter(Boolean))];
-          const fakeChats = new Set<string>();
-          const tgChats = chats.filter((c) => !isWebChatId(c));
-          const webChats = chats.filter((c) => isWebChatId(c));
-          for (let i = 0; i < tgChats.length; i += PARKED_CHAT_CHUNK) {
-            const docs = await this.mongoFind('userData', { chatId: { $in: tgChats.slice(i, i + PARKED_CHAT_CHUNK) }, fakePaymentAt: { $ne: null } }, { chatId: 1 }, 'mongo.userData_fake_upi', timings);
-            for (const d of docs) fakeChats.add(String(d.chatId));
+          // Payee read per ledger row from its proof: the 7-day read covers almost all; a proof served before the window
+          // start of a row booked inside it is read by its key (chatId + telegramMsgId; parseProofId).
+          const have = new Set(proofs7.map((p: any) => proofKeyOf(p)).filter(Boolean));
+          const missing = [...new Set(ledger.map((r) => r.proof_id).filter((id): id is string => !!id && !have.has(id)))]
+            .map((id) => parseProofId(id)).filter((k): k is NonNullable<typeof k> => k !== null);
+          const extra: any[] = [];
+          for (let i = 0; i < missing.length; i += PARKED_CHAT_CHUNK) {
+            const or = missing.slice(i, i + PARKED_CHAT_CHUNK).map((k) => ({ chatId: k.chatId, telegramMsgId: k.telegramMsgId }));
+            extra.push(...(await this.mongoFind('paymentProofs', { $or: or }, UPI_PROOF_PROJECTION, 'mongo.paymentProofs_upi_byid', timings)));
           }
-          // Web chats have no userData: a blocked webChatUsers row is their fake mark (same rule as the fake-payment status).
-          for (let i = 0; i < webChats.length; i += PARKED_CHAT_CHUNK) {
-            const docs = await this.mongoFind(WEB_CHAT_USERS, webFakeFilter(webChats.slice(i, i + PARKED_CHAT_CHUNK)), { webChatId: 1, blocked: 1 }, 'mongo.webChatUsers_fake_upi', timings);
-            for (const d of docs) if (isWebChatFake(d)) fakeChats.add(String(d.webChatId));
-          }
+          const { proofs, fakeChats, voidedCredits, unmatched } = upiRowsFromLedger(ledger, [...proofs7, ...extra]);
           const hosts = new Map<string, string>();
           for (const c of clients) if (typeof c.clientId === 'string' && typeof c.repl === 'string' && c.repl) hosts.set(c.clientId, c.repl);
           const { fold, credits } = foldUpiRevenueWithCredits({ proofs, accountProofs: proofs7, fakeChats, upiDocs, clients, labels });
+          fold.excluded.voidedCredits = voidedCredits;
+          if (unmatched.credits) this.logger.warn(`upi-revenue kind=no_proof window=${window} credits=${unmatched.credits} rupees=${unmatched.rupees}`);
           const labelRows = fold.rows.filter((r) => r.kind === 'label').length;
           const unlabelled = fold.rows.filter((r) => r.kind !== 'label' && r.kind !== 'laxmi' && r.kind !== 'other').length;
           const laxmiCredits = fold.rows.find((r) => r.kind === 'laxmi')?.credits ?? 0;
           this.logger.log(`upi-labels kind=fold window=${window} labels=${labels.length} labelRows=${labelRows} unlabelled=${unlabelled} laxmiCredits=${laxmiCredits}`);
-          return { value: { fold, credits, hosts, labelsFailed }, asOf, timings };
+          return { value: { fold, credits, hosts, labelsFailed, unmatched }, asOf, timings };
         },
         istDayStart(addDays(today, 1)),
       );

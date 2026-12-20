@@ -233,11 +233,49 @@ export class PaymentUncreditService {
         let failedAt: StepError['step'] | null = null;
         let failure = '';
         try {
-            if (isWeb) {
-                if (!journal.undo.pg) {
-                    journal.undo.pg = { status: 'no_row', linked: false, paymentId: null, day: null, payersTaken: false };
-                    await this.setJournal(proof._id, { 'uncredited.undo.pg': journal.undo.pg });
+            // 3. Postgres (one statement, atomic). Web chats too (owner 2026-12-20): tg-aut writes web credits to
+            // payment_event (persona = the proof's profile), so their void must leave revenue like a Telegram one. A web
+            // row carries mobile 'web', so payment_void takes no Telegram payer for it. Postgres off: web goes on unlinked.
+            if (!journal.undo.pg && isWeb && !this.pg.isEnabled()) {
+                journal.undo.pg = { status: 'no_row', linked: false, paymentId: null, day: null, payersTaken: false };
+                await this.setJournal(proof._id, { 'uncredited.undo.pg': journal.undo.pg });
+            }
+            if (!journal.undo.pg) {
+                const voidReason = note ? `${reason}: ${note}` : reason;
+                const pg = await this.pgCall<PgVoid>(
+                    `SELECT status, payment_id::text AS payment_id, amount, day::text AS day, payers_taken, payers_mobile
+                       FROM payment_void($1, $2, $3, $4, $5::integer, $6::timestamptz, $7, $8)`,
+                    [proofId, proof.chatId, proof.clientId, proof.profile, A, new Date(proof.servedAt).toISOString(), voidReason, by],
+                );
+                if (!pg.row) throw new StepError('postgres', pg.error ?? 'no row');
+                // One greppable line per void result (owner 2026-11-19), the unlinked fallback included: voided / already
+                // (linked by proof id or matched), ambiguous, no_row, fake_marked. Chat masked to the last 4.
+                this.logger.warn(`[payment-void] ${pg.row.status} client ${proof.clientId} chat ****${String(proof.chatId).slice(-4)} msg ${proof.telegramMsgId} ₹${A} payment ${pg.row.payment_id ?? '-'} payers_taken=${!!pg.row.payers_taken}`);
+                if (pg.row.status === 'fake_marked') {
+                    await this.release(proof._id, journal);
+                    throw new ConflictException({ code: 'fake_marked', message: 'the chat is marked fake in Postgres: no payment of it counts already' });
                 }
+                if (pg.row.status === 'ambiguous') {
+                    await this.release(proof._id, journal);
+                    throw new ConflictException({ code: 'ambiguous_match', message: 'more than one revenue row matches this payment (same chat, amount and minute): not uncredited; fix it by hand' });
+                }
+                if (pg.row.status === 'already' && !resumed) {
+                    // Postgres holds a void for this proof that no journal of ours knows of (a manual void): going on
+                    // would take the userData credit a second time.
+                    await this.release(proof._id, journal);
+                    throw new ConflictException({ code: 'already_voided', message: 'the revenue row of this payment is already voided outside tg-chats: not changed' });
+                }
+                if (pg.row.status === 'no_row' && nowMs - new Date(proof.servedAt).getTime() < PG_ROW_GRACE_MS) {
+                    await this.release(proof._id, journal);
+                    throw new ConflictException({ code: 'pg_row_pending', message: 'the payment is not in Postgres yet (sink flush); try again in a few minutes' });
+                }
+                journal.undo.pg = {
+                    status: pg.row.status, linked: pg.row.status !== 'no_row', paymentId: pg.row.payment_id,
+                    day: pg.row.day, payersTaken: !!pg.row.payers_taken,
+                };
+                await this.setJournal(proof._id, { 'uncredited.undo.pg': journal.undo.pg });
+            }
+            if (isWeb) {
                 if (!journal.undo.stats2) {
                     journal.undo.stats2 = { result: 'unchanged' };
                     await this.setJournal(proof._id, { 'uncredited.undo.stats2': journal.undo.stats2 });
@@ -248,42 +286,6 @@ export class PaymentUncreditService {
                     await this.setJournal(proof._id, { 'uncredited.undo.webUser': journal.undo.webUser });
                 }
             } else {
-                // 3. Postgres (one statement, atomic).
-                if (!journal.undo.pg) {
-                    const voidReason = note ? `${reason}: ${note}` : reason;
-                    const pg = await this.pgCall<PgVoid>(
-                        `SELECT status, payment_id::text AS payment_id, amount, day::text AS day, payers_taken, payers_mobile
-                           FROM payment_void($1, $2, $3, $4, $5::integer, $6::timestamptz, $7, $8)`,
-                        [proofId, proof.chatId, proof.clientId, proof.profile, A, new Date(proof.servedAt).toISOString(), voidReason, by],
-                    );
-                    if (!pg.row) throw new StepError('postgres', pg.error ?? 'no row');
-                    // One greppable line per void result (owner 2026-11-19), the unlinked fallback included: voided / already
-                    // (linked by proof id or matched), ambiguous, no_row, fake_marked. Chat masked to the last 4.
-                    this.logger.warn(`[payment-void] ${pg.row.status} client ${proof.clientId} chat ****${String(proof.chatId).slice(-4)} msg ${proof.telegramMsgId} ₹${A} payment ${pg.row.payment_id ?? '-'} payers_taken=${!!pg.row.payers_taken}`);
-                    if (pg.row.status === 'fake_marked') {
-                        await this.release(proof._id, journal);
-                        throw new ConflictException({ code: 'fake_marked', message: 'the chat is marked fake in Postgres: no payment of it counts already' });
-                    }
-                    if (pg.row.status === 'ambiguous') {
-                        await this.release(proof._id, journal);
-                        throw new ConflictException({ code: 'ambiguous_match', message: 'more than one revenue row matches this payment (same chat, amount and minute): not uncredited; fix it by hand' });
-                    }
-                    if (pg.row.status === 'already' && !resumed) {
-                        // Postgres holds a void for this proof that no journal of ours knows of (a manual void): going on
-                        // would take the userData credit a second time.
-                        await this.release(proof._id, journal);
-                        throw new ConflictException({ code: 'already_voided', message: 'the revenue row of this payment is already voided outside tg-chats: not changed' });
-                    }
-                    if (pg.row.status === 'no_row' && nowMs - new Date(proof.servedAt).getTime() < PG_ROW_GRACE_MS) {
-                        await this.release(proof._id, journal);
-                        throw new ConflictException({ code: 'pg_row_pending', message: 'the payment is not in Postgres yet (sink flush); try again in a few minutes' });
-                    }
-                    journal.undo.pg = {
-                        status: pg.row.status, linked: pg.row.status !== 'no_row', paymentId: pg.row.payment_id,
-                        day: pg.row.day, payersTaken: !!pg.row.payers_taken,
-                    };
-                    await this.setJournal(proof._id, { 'uncredited.undo.pg': journal.undo.pg });
-                }
                 // 4. stats2 day marker.
                 if (!journal.undo.stats2) {
                     journal.undo.stats2 = await this.stats2Void(proof, journal.undo.pg, A).catch((e) => { throw new StepError('stats2', (e as Error).message); });
