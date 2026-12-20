@@ -228,13 +228,70 @@ describe('FakePaymentService', () => {
         await service.mark('1118622422', { by: 'a', reason: 'r' });
         const first = await raw('1118622422', 'ramya');
         await model.collection.updateOne({ chatId: '1118622422', profile: 'ramya' }, { $set: { canReply: 1 } });
-        const res = await service.mark('1118622422', { by: 'b', reason: 'r2' });
+        const res = await service.mark('1118622422', { by: 'a', reason: 'r2' });
         expect(res.mongo).toEqual({ rows: 2, newlyMarked: 0 });
         const again = await raw('1118622422', 'ramya');
         expect(again.fakePaymentAt).toEqual(first.fakePaymentAt);
         expect(again.fakePaymentBy).toBe('a');
+        expect(again.fakePaymentReason).toBe('r');
         expect(again.fakePaymentPrev).toEqual({ payAmount: 150, canReply: 1 });
         expect(again.canReply).toBe(0);
+        expect(again.fakePaymentHistory.map((h: any) => [h.action, h.by])).toEqual([['mark', 'a']]);
+    });
+
+    // Review 2920: tg-aut lifts a mark whose every row is by system:proof-gate; an operator confirming it must own it.
+    it('re-mark by an operator over a proof-gate mark: fakePaymentBy / reason taken over, one mark history entry, fakePaymentAt / fakePaymentPrev kept', async () => {
+        await service.mark('1118622422', { by: 'system:proof-gate', reason: 'PHONEPE_PAYMENT_TO_SCREEN' });
+        const first = await raw('1118622422', 'ramya');
+        const res = await service.mark('1118622422', { by: 'ops-sai', reason: 'confirmed fake' });
+        expect(res.mongo).toEqual({ rows: 2, newlyMarked: 0 });
+        for (const profile of ['ramya', 'shruthi']) {
+            const r = await raw('1118622422', profile);
+            expect(r.fakePaymentBy).toBe('ops-sai');
+            expect(r.fakePaymentReason).toBe('confirmed fake');
+            expect(r.fakePaymentAt).toBeInstanceOf(Date);
+            expect([r.payAmount, r.canReply]).toEqual([0, 0]);
+            expect(r.fakePaymentHistory.map((h: any) => [h.action, h.by, h.reason])).toEqual([
+                ['mark', 'system:proof-gate', 'PHONEPE_PAYMENT_TO_SCREEN'],
+                ['mark', 'ops-sai', 'confirmed fake'],
+            ]);
+        }
+        const again = await raw('1118622422', 'ramya');
+        expect(again.fakePaymentAt).toEqual(first.fakePaymentAt);
+        expect(again.fakePaymentPrev).toEqual({ payAmount: 150, canReply: 1 });
+        // The unmark still restores the pre-first-mark values.
+        await service.unmark('1118622422', { by: 'ops-sai', reason: 'mistake' });
+        const back = await raw('1118622422', 'ramya');
+        expect([back.payAmount, back.canReply]).toEqual([150, 1]);
+    });
+
+    it('re-mark by the proof gate over an operator mark: the operator keeps it (no takeover, no history entry), row blocked again', async () => {
+        await service.mark('1118622422', { by: 'ops-sai', reason: 'edited receipt' });
+        await model.collection.updateOne({ chatId: '1118622422', profile: 'ramya' }, { $set: { canReply: 1 } });
+        await service.mark('1118622422', { by: 'system:proof-gate', reason: 'SECOND_FAKE' });
+        const r = await raw('1118622422', 'ramya');
+        expect(r.fakePaymentBy).toBe('ops-sai');
+        expect(r.fakePaymentReason).toBe('edited receipt');
+        expect(r.canReply).toBe(0);
+        expect(r.fakePaymentHistory.map((h: any) => h.by)).toEqual(['ops-sai']);
+    });
+
+    it('unmark by the proof gate of an operator mark: 409, nothing written (Mongo or Postgres); its own mark: unmarked', async () => {
+        await service.mark('1118622422', { by: 'system:proof-gate', reason: 'X' });
+        await service.mark('1118622422', { by: 'ops-sai', reason: 'confirmed' });
+        const err = await service.unmark('1118622422', { by: 'system:proof-gate', reason: 'GENUINE_CREDIT_AFTER_BLOCK' }).catch((e) => e);
+        expect(err).toBeInstanceOf(HttpException);
+        expect((err as HttpException).getStatus()).toBe(409);
+        expect((await raw('1118622422', 'ramya')).fakePaymentBy).toBe('ops-sai');
+        expect(pg.calls.filter((c) => c.sql.includes('fake_payment_unmark'))).toHaveLength(0);
+        // An operator unmark still works.
+        await service.unmark('1118622422', { by: 'ops-sai', reason: 'mistake' });
+        expect((await raw('1118622422', 'ramya')).fakePaymentAt).toBeUndefined();
+        // The proof gate lifts its own mark.
+        await service.mark('1118622422', { by: 'system:proof-gate', reason: 'X' });
+        const res = await service.unmark('1118622422', { by: 'system:proof-gate', reason: 'GENUINE_CREDIT_AFTER_BLOCK' });
+        expect(res.mongo).toEqual({ rowsUnmarked: 2 });
+        expect((await raw('1118622422', 'ramya')).fakePaymentAt).toBeUndefined();
     });
 
     it('Postgres failure after the Mongo half: 502 with what was done; repeating the mark completes it', async () => {
@@ -356,6 +413,23 @@ describe('FakePaymentService', () => {
         expect(afterDoc?.blocked).toBe(false);
         expect(afterDoc?.fakeAttempts).toBe(0);
         expect(afterDoc?.auditLog).toHaveLength(2);
+    });
+
+    it('web_<id>: the proof gate never takes over an operator block, and cannot unblock it (409); an operator re-block takes over', async () => {
+        const webCol = connection.collection('webChatUsers');
+        await webCol.deleteMany({});
+        await webCol.insertOne({ webUserId: 'u-web-55', webChatId: 'web_u_web_55', clientId: 'arpitha1', blocked: false });
+        await service.mark('web_u_web_55', { by: 'tg-chats', reason: 'edited' });
+        await service.mark('web_u_web_55', { by: 'system:proof-gate', reason: 'SECOND_FAKE' });
+        expect((await webCol.findOne({ webChatId: 'web_u_web_55' }))?.blockedBy).toBe('tg-chats');
+        const err = await service.unmark('web_u_web_55', { by: 'system:proof-gate', reason: 'GENUINE_CREDIT_AFTER_BLOCK' }).catch((e) => e);
+        expect((err as HttpException).getStatus()).toBe(409);
+        expect((await webCol.findOne({ webChatId: 'web_u_web_55' }))?.blocked).toBe(true);
+        // Proof-gate block, then the operator confirms: the operator owns it.
+        await webCol.updateOne({ webChatId: 'web_u_web_55' }, { $set: { blocked: false }, $unset: { blockedBy: '' } });
+        await service.mark('web_u_web_55', { by: 'system:proof-gate', reason: 'X' });
+        await service.mark('web_u_web_55', { by: 'tg-chats', reason: 'confirmed' });
+        expect((await webCol.findOne({ webChatId: 'web_u_web_55' }))?.blockedBy).toBe('tg-chats');
     });
 
     it('web_<id> mark: Postgres failure after the block = HTTP 502, Mongo block kept, repeat is safe', async () => {

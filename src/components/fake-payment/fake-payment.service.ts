@@ -1,4 +1,4 @@
-import { BadRequestException, HttpException, HttpStatus, Injectable, Logger, Optional, ServiceUnavailableException } from '@nestjs/common';
+import { BadRequestException, ConflictException, HttpException, HttpStatus, Injectable, Logger, Optional, ServiceUnavailableException } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
 import { UserData, UserDataDocument } from '../user-data/schemas/user-data.schema';
@@ -46,6 +46,12 @@ const MAX_REASON = 300;
 const MAX_BY = 60;
 /** Who acted when the caller sends no name (tg-chats has no operator login; app-wide key). */
 export const DEFAULT_BY = 'tg-chats';
+/**
+ * The marker tg-aut's proof gate sends (tg-platform apps/tg-aut/src/payments/fake-payer.ts AUTO_FAKE_MARK_BY). tg-aut
+ * treats a chat whose every marked row carries it as system-marked: a real payment may lift it. So it never replaces
+ * an operator's marker (re-mark), and an unmark by it never removes an operator's mark (409).
+ */
+export const SYSTEM_MARK_BY = 'system:proof-gate';
 const MAX_PROOF_IDS = 50;
 
 export interface FakePaymentPgMark {
@@ -300,8 +306,11 @@ export class FakePaymentService {
                 const existing = await col.find({ webChatId: chatId }, { projection: { _id: 1, blocked: 1 } }).toArray();
                 matched = existing.length;
                 newlyMarked = existing.filter((d) => d.blocked !== true).length;
+                // The proof gate never replaces an operator's block (blockedBy): it only blocks rows not yet blocked.
                 await col.updateMany(
-                    { webChatId: chatId },
+                    by === SYSTEM_MARK_BY
+                        ? { webChatId: chatId, $or: [{ blocked: { $ne: true } }, { blockedBy: SYSTEM_MARK_BY }] }
+                        : { webChatId: chatId },
                     {
                         $set: {
                             blocked: true,
@@ -329,6 +338,7 @@ export class FakePaymentService {
 
         const rows = await this.rows(chatId);
         const now = new Date();
+        const takesOver = (r: Row): boolean => r.fakePaymentBy !== by && by !== SYSTEM_MARK_BY;
         const ops = rows.map((r) => r.fakePaymentAt == null
             ? {
                 updateOne: {
@@ -349,7 +359,26 @@ export class FakePaymentService {
             }
             // Already marked (a re-mark, e.g. after someone set canReply back by hand): block again, keep the
             // original fakePaymentPrev / fakePaymentAt so the unmark still restores the pre-mark values.
-            : { updateOne: { filter: { _id: r._id }, update: { $set: { payAmount: 0, canReply: 0 } } } });
+            // A different marker takes the mark over (fakePaymentBy / reason, a 'mark' history entry): an operator
+            // confirming a proof-gate mark makes it an operator mark, which tg-aut never lifts. The proof gate never
+            // takes over another marker's mark.
+            : {
+                updateOne: {
+                    filter: { _id: r._id },
+                    update: takesOver(r)
+                        ? {
+                            $set: {
+                                fakePaymentBy: by,
+                                fakePaymentReason: reason,
+                                ...(proofIds.length ? { fakePaymentProofIds: proofIds } : {}),
+                                payAmount: 0,
+                                canReply: 0,
+                            },
+                            $push: { fakePaymentHistory: { action: 'mark', by, reason, at: now, proofIds } },
+                        }
+                        : { $set: { payAmount: 0, canReply: 0 } },
+                },
+            });
         const newlyMarked = rows.filter((r) => r.fakePaymentAt == null).length;
         await this.writeRows(chatId, ops);
         const mongo = { rows: rows.length, newlyMarked };
@@ -376,6 +405,10 @@ export class FakePaymentService {
             let rowsUnmarked = 0;
             if (typeof this.userDataModel.db?.collection === 'function') {
                 const col = this.userDataModel.db.collection(WEB_CHAT_USERS);
+                if (by === SYSTEM_MARK_BY) {
+                    const blocked = await col.find({ webChatId: chatId, blocked: true }, { projection: { _id: 1, blockedBy: 1 } }).toArray();
+                    this.refuseSystemUnmark(chatId, blocked.map((d) => d.blockedBy));
+                }
                 const res = await col.updateMany(
                     { webChatId: chatId, blocked: true },
                     {
@@ -405,6 +438,7 @@ export class FakePaymentService {
         }
 
         const rows = (await this.rows(chatId)).filter((r) => r.fakePaymentAt != null);
+        if (by === SYSTEM_MARK_BY) this.refuseSystemUnmark(chatId, rows.map((r) => r.fakePaymentBy));
         const ops = rows.map((r) => {
             // The history keeps the mark: one made before the history existed gets its entry rebuilt from the fields.
             const history: FakePaymentHistoryEntry[] = [];
@@ -445,6 +479,13 @@ export class FakePaymentService {
             { label: 'Payer-days given back', value: String(postgres.payerDays) },
         ]);
         return { chatId, marked: false, mongo, postgres };
+    }
+
+    /** The proof gate may lift only its own mark: any other marker on a marked row = 409, nothing written. */
+    private refuseSystemUnmark(chatId: string, markers: unknown[]): void {
+        if (markers.every((m) => m === SYSTEM_MARK_BY)) return;
+        this.logger.warn(`fake-payment unmark ${FakePaymentService.masked(chatId)} by ${SYSTEM_MARK_BY} refused: marked by an operator`);
+        throw new ConflictException({ message: 'Marked by an operator: the proof gate cannot unmark it.', chatId, reason: 'operator_mark' });
     }
 
     /**

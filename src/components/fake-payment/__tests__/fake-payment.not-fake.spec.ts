@@ -72,11 +72,12 @@ describe('FakePaymentService: mark details, history and Not fake', () => {
             expect((await raw('kavya')).fakePaymentHistory).toHaveLength(1);
         });
 
-        it("falls back to 'tg-chats' when by is missing; a repeat mark adds no history", async () => {
+        it("falls back to 'tg-chats' when by is missing; a repeat mark by the same marker adds no history", async () => {
             await service.mark(CHAT, { reason: 'template' });
-            await service.mark(CHAT, { by: 'x', reason: 'again' });
+            await service.mark(CHAT, { reason: 'again' });
             const r = await raw('ramya');
             expect(r.fakePaymentBy).toBe('tg-chats');
+            expect(r.fakePaymentReason).toBe('template');
             expect(r.fakePaymentHistory).toHaveLength(1);
         });
 
