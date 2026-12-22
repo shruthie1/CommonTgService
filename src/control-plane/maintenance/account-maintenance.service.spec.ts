@@ -59,7 +59,7 @@ describe('AccountMaintenanceService lifecycle ownership', () => {
     expect([fetch, skip]).toEqual([2000, 0]);
     expect(query.expired).toBe(false);
     expect(query.mobile).toEqual({ $nin: ['10000000001', '10000000002'] });
-    expect(query.$or).toHaveLength(4);
+    expect(query.$or).toHaveLength(3);
     expect(query.$or[0]).toEqual({
       createdAt: { $gt: expect.any(Date) },
       sessionConfirmed: true,
@@ -67,6 +67,31 @@ describe('AccountMaintenanceService lifecycle ownership', () => {
     });
     expect(query.$or[1].updatedAt.$lt).toBeInstanceOf(Date);
     expect(JSON.stringify(query)).not.toContain('$in');
+  });
+
+  it('re-checks every account 30 days or older every 30 days, whatever its age (owner 2026-12-23)', async () => {
+    const { service, usersService } = createService();
+    await service.processEligibleUsers(400, 0);
+    const { $or } = usersService.executeQuery.mock.calls[0][0];
+    // Evaluates the age-tier clauses ($gt / $lt / $lte on dates) against a doc.
+    const ops: Record<string, (v: number, b: number) => boolean> = {
+      $gt: (v, b) => v > b, $lt: (v, b) => v < b, $lte: (v, b) => v <= b,
+    };
+    const matches = (clause: Record<string, any>, doc: Record<string, Date>) =>
+      Object.entries(clause).every(([field, cond]) =>
+        doc[field] !== undefined &&
+        Object.entries(cond).every(([op, bound]) => ops[op]?.(doc[field].getTime(), (bound as Date).getTime()) ?? false));
+    const day = 24 * 60 * 60 * 1000;
+    const ago = (d: number) => new Date(Date.now() - d * day);
+    const due = (createdDays: number, checkedDays: number) =>
+      $or.some((clause: Record<string, any>) => matches(clause, { createdAt: ago(createdDays), updatedAt: ago(checkedDays) }));
+
+    expect(due(200, 31)).toBe(true);  // over 60 days old, last check 31 days ago: due (was 60 days)
+    expect(due(200, 29)).toBe(false);
+    expect(due(45, 31)).toBe(true);
+    expect(due(45, 29)).toBe(false);
+    expect(due(20, 8)).toBe(true);    // under 30 days old: still every 7 days
+    expect(due(20, 6)).toBe(false);
   });
 
   it('does not trigger a promote join after a raw-user processing run', async () => {

@@ -110,12 +110,12 @@ import { UserSchema } from '../../components/users/schemas/user.schema';
     expect((updateUser.mock.calls[0][0] as any).updatedAt).toEqual(new Date(old.getTime() + 7000));
   });
 
-  it('refreshes accounts every 7 days under 30 days old, every 30 days at 30 to 60 days old, every 60 days beyond', async () => {
+  it('refreshes accounts every 7 days under 30 days old and every 30 days from 30 days old', async () => {
     const day = 24 * 60 * 60 * 1000;
     const ago = (d: number) => new Date(Date.now() - d * day);
     await seed([
-      { mobile: '919999991001', tgId: '801', createdAt: ago(200), updatedAt: ago(61) },  // over 60 old, 61 stale: due
-      { mobile: '919999991002', tgId: '802', createdAt: ago(200), updatedAt: ago(40) },  // over 60 old, 40 stale: not due
+      { mobile: '919999991001', tgId: '801', createdAt: ago(200), updatedAt: ago(31) },  // over 60 old, 31 stale: due
+      { mobile: '919999991002', tgId: '802', createdAt: ago(200), updatedAt: ago(20) },  // over 60 old, 20 stale: not due
       { mobile: '919999991003', tgId: '803', createdAt: ago(45), updatedAt: ago(31) },   // 45 old, 31 stale: due
       { mobile: '919999991004', tgId: '804', createdAt: ago(20), updatedAt: ago(8) },    // young, 8 stale: due
       { mobile: '919999991005', tgId: '805', createdAt: ago(20), updatedAt: ago(3) },    // young, 3 stale: not due
