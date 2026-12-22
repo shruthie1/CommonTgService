@@ -209,6 +209,8 @@ export class AccountMaintenanceService {
     weekAgo.setDate(weekAgo.getDate() - 7);
     const monthAgo = new Date(now);
     monthAgo.setDate(monthAgo.getDate() - 30);
+    const twoMonthsAgo = new Date(now);
+    twoMonthsAgo.setDate(twoMonthsAgo.getDate() - 60);
 
     // A mobile in either pool is owned by its lifecycle worker (CMS for buffer, UMS for promote). UMS-test must never
     // open a session of that mobile (hotfix 2026-11-30, pool exclusion restored): its users[0].session may be the pool
@@ -257,8 +259,13 @@ export class AccountMaintenanceService {
           },
           // Accounts younger than 30 days: refresh every 7 days.
           { createdAt: { $gt: monthAgo }, updatedAt: { $lt: weekAgo } },
-          // Accounts 30 days or older: refresh every 30 days (owner 2026-12-23; was 60 days past 60 days old).
-          { createdAt: { $lte: monthAgo }, updatedAt: { $lt: monthAgo } },
+          // Accounts 30 to 60 days old: refresh every 30 days.
+          {
+            createdAt: { $lte: monthAgo, $gt: twoMonthsAgo },
+            updatedAt: { $lt: monthAgo },
+          },
+          // Accounts older than 60 days: refresh every 60 days.
+          { createdAt: { $lte: twoMonthsAgo }, updatedAt: { $lt: twoMonthsAgo } },
         ],
         // $not also matches docs that never failed (field missing).
         maintenanceRetryAt: { $not: { $gt: now } },
