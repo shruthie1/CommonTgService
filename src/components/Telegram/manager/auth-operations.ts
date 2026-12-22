@@ -167,28 +167,42 @@ export async function hasPassword(ctx: TgContext): Promise<boolean> {
     }
 }
 
+/** Telegram's longest inactive-session auto-termination TTL. */
+export const AUTH_TTL_DAYS = 365;
+
+/** What one TTL call saw and did. `before` is the TTL read first (null when the read failed). */
+export interface AuthTtlResult {
+    before: number | null;
+    outcome: 'already365' | 'set' | 'failed';
+    error?: string;
+}
+
 /**
- * Sets Telegram's inactive-session auto-termination TTL (clamped to Telegram's [7, 365] day range).
- * Intended for business-owned pool accounts (e.g. bufferClients / promoteClients).
+ * Sets Telegram's inactive-session auto-termination TTL to 365 days (an account-wide setting).
+ * Reads the current value first and skips the write when it is already 365. Never throws on an
+ * RPC error: the outcome says what happened, and the caller logs and stores it.
  */
-export async function setAuthorizationTTL(ctx: TgContext, days = 365): Promise<boolean> {
+export async function setAuthorizationTTL(ctx: TgContext): Promise<AuthTtlResult> {
     if (!ctx.client) throw new Error('Client is not initialized');
-    const authorizationTtlDays = Math.min(365, Math.max(7, Math.round(Number(days) || 365)));
+    let before: number | null = null;
     try {
         // Read first: when Telegram already holds this TTL, skip the write.
         try {
             const current = await ctx.client.invoke(new Api.account.GetAuthorizations());
-            if (current?.authorizationTtlDays === authorizationTtlDays) return true;
+            const days = Number(current?.authorizationTtlDays);
+            before = Number.isFinite(days) ? days : null;
+            if (before === AUTH_TTL_DAYS) return { before, outcome: 'already365' };
         } catch (readError) {
             ctx.logger.warn(ctx.phoneNumber, 'Could not read current authorization TTL, setting it anyway:', readError);
         }
         const result = await ctx.client.invoke(
-            new Api.account.SetAuthorizationTTL({ authorizationTtlDays }),
+            new Api.account.SetAuthorizationTTL({ authorizationTtlDays: AUTH_TTL_DAYS }),
         );
-        return Boolean(result ?? true);
+        if (result === false) return { before, outcome: 'failed', error: 'SetAuthorizationTTL returned false' };
+        return { before, outcome: 'set' };
     } catch (error) {
-        ctx.logger.error(ctx.phoneNumber, `Error setting authorization TTL (${authorizationTtlDays}d):`, error);
-        return false;
+        ctx.logger.error(ctx.phoneNumber, `Error setting authorization TTL (${AUTH_TTL_DAYS}d):`, error);
+        return { before, outcome: 'failed', error: parseError(error, 'SetAuthorizationTTL', false).message };
     }
 }
 

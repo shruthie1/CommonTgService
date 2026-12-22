@@ -96,6 +96,14 @@ export class PromoteClient {
   @Prop({ required: false, type: Date })
   lastHealthCheckAttemptAt?: Date;
 
+  @ApiPropertyOptional({ description: 'Telegram inactive-session TTL (days) last seen on this account; 365 once set.' })
+  @Prop({ required: false, type: Number })
+  authTtlDays?: number;
+
+  @ApiPropertyOptional({ description: 'When CMS last read or set the Telegram inactive-session TTL for this account.' })
+  @Prop({ required: false, type: Date })
+  authTtlCheckedAt?: Date;
+
   @ApiPropertyOptional({ description: 'Last successful connect by a join turn or a health/reconnect check (weekly reconnect order).'})
   @Prop({ required: false, type: Date })
   lastConnectedAt?: Date;

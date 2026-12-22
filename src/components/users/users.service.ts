@@ -592,6 +592,7 @@ export class UsersService {
       'sessionConfirmedAt',
       'maintenanceAt',
       'maintenanceRetryAt',
+      'authTtlCheckedAt',
     ]);
     const RANGE_OPS = new Set(['$gte', '$lte', '$gt', '$lt', '$eq', '$ne']);
     const toDate = (v: any): any => {

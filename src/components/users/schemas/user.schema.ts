@@ -162,6 +162,14 @@ export class User {
   @Prop({ required: false, type: Date })
   maintenanceRetryAt?: Date | null;
 
+  @ApiProperty({ description: 'Telegram inactive-session TTL (days) last seen on this account; 365 once set', required: false })
+  @Prop({ required: false, type: Number })
+  authTtlDays?: number;
+
+  @ApiProperty({ description: 'When CMS last read or set the Telegram inactive-session TTL for this account', required: false })
+  @Prop({ required: false, type: Date })
+  authTtlCheckedAt?: Date;
+
   // --- Call summary (account-level) ---
   @ApiProperty({ description: 'Call statistics', required: false })
   @Prop({

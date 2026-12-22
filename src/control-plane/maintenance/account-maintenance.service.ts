@@ -17,6 +17,7 @@ import { parseError } from '../../utils';
 import { getTelegramChannelLiveFacts } from '../../utils/telegram-utils/channel-live-facts';
 import { isEligibleDiscoveredChannel } from './channel-eligibility';
 import { containsToken } from '../../components/shared/session-retire-guard';
+import { applyAuthTtl, authTtlFresh } from '../../components/shared/auth-ttl';
 import { ClientChannelsService } from '../../components/client-channels/client-channels.service';
 import { canonMobile } from '../../components/client-channels/client-channel-create';
 import { newEngageOutcome, type EngageOutcome } from '../../components/client-channels/client-channel-engage-outcome';
@@ -372,6 +373,10 @@ export class AccountMaintenanceService {
       const lastActive =
         foreignLastActive ??
         (user.lastActive ? undefined : new Date().toISOString().split('T')[0]);
+      // Every account gets Telegram's longest inactive-session TTL (365 days), whatever its age, so the
+      // session lives longer. One call per account; skipped while a 365 result is under 30 days old.
+      // applyAuthTtl never throws: a failed TTL is logged and stored with this refresh, never retried here.
+      const ttlFields = authTtlFresh(user) ? {} : await applyAuthTtl(manager, user.mobile, this.logger);
       // Filter and write by tgId only.  `me.phone` can be '' or non-canonical
       // (hidden number, legacy format); the users mobile setter throws on it,
       // which used to fail the whole write so updatedAt never moved and the
@@ -405,6 +410,7 @@ export class AccountMaintenanceService {
           maintenanceAt: new Date(),
           maintenanceFailures: 0,
           maintenanceRetryAt: null,
+          ...ttlFields,
         } as any,
       );
       // Bring the account online (replaces the old "." to Saved Messages). Best-effort:
@@ -415,18 +421,6 @@ export class AccountMaintenanceService {
         this.logger.warn(
           `Online status update failed for ${user.mobile}: ${parseError(statusError, 'UpdateStatus', false).message}`,
         );
-      }
-      // Accounts 30+ days old get Telegram's longest inactive-session TTL (365 days) so the session lives longer.
-      // Best-effort: a failure must not fail the refresh above or the discovery below.
-      const createdMs = user.createdAt ? new Date(user.createdAt).getTime() : NaN;
-      if (Number.isFinite(createdMs) && Date.now() - createdMs >= 30 * 24 * 60 * 60 * 1000) {
-        try {
-          await manager.setAuthorizationTTL(365);
-        } catch (ttlError) {
-          this.logger.warn(
-            `Authorization TTL update failed for ${user.mobile}: ${parseError(ttlError, 'SetAuthorizationTTL', false).message}`,
-          );
-        }
       }
       // The full count pass already yields the same first five dialogs used by discovery.
       // On a failed pass, keep discovery isolated with its original bounded read.

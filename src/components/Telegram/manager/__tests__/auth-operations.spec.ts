@@ -572,32 +572,27 @@ describe('setAuthorizationTTL', () => {
     test('throws without client', async () => {
         await expect(setAuthorizationTTL(makeCtx(null))).rejects.toThrow('Client is not initialized');
     });
-    test('invokes SetAuthorizationTTL with clamped [7, 365] days when the current TTL differs', async () => {
+    test('sets 365 days and reports the value it read first', async () => {
         const invoke = ttlInvoke(180);
-        const ctx = makeCtx({ invoke });
-
-        expect(await setAuthorizationTTL(ctx)).toBe(true);
+        expect(await setAuthorizationTTL(makeCtx({ invoke }))).toEqual({ before: 180, outcome: 'set' });
+        expect(setCalls(invoke)).toHaveLength(1);
         expect(setCalls(invoke)[0].authorizationTtlDays).toBe(365);
-
-        await setAuthorizationTTL(ctx, 730);
-        expect(setCalls(invoke)[1].authorizationTtlDays).toBe(365);
-
-        await setAuthorizationTTL(ctx, 2);
-        expect(setCalls(invoke)[2].authorizationTtlDays).toBe(7);
     });
-    test('skips the write when the current TTL already matches', async () => {
+    test('skips the write when the TTL is already 365', async () => {
         const invoke = ttlInvoke(365);
-        expect(await setAuthorizationTTL(makeCtx({ invoke }))).toBe(true);
+        expect(await setAuthorizationTTL(makeCtx({ invoke }))).toEqual({ before: 365, outcome: 'already365' });
         expect(setCalls(invoke)).toHaveLength(0);
     });
-    test('sets the TTL anyway when the read fails', async () => {
+    test('sets the TTL anyway when the read fails, before unknown', async () => {
         const invoke = ttlInvoke(new Error('FLOOD'));
-        expect(await setAuthorizationTTL(makeCtx({ invoke }), 365)).toBe(true);
+        expect(await setAuthorizationTTL(makeCtx({ invoke }))).toEqual({ before: null, outcome: 'set' });
         expect(setCalls(invoke)).toHaveLength(1);
     });
-    test('returns false and logs on RPC failure', async () => {
-        const ctx = makeCtx({ invoke: ttlInvoke(30, new Error('TTL_DAYS_INVALID')) });
-        expect(await setAuthorizationTTL(ctx, 365)).toBe(false);
+    test('reports failed with the error text on RPC failure (frozen account), never throws', async () => {
+        const ctx = makeCtx({ invoke: ttlInvoke(30, Object.assign(new Error('420: FROZEN_METHOD_INVALID'), { errorMessage: 'FROZEN_METHOD_INVALID' })) });
+        const result: any = await setAuthorizationTTL(ctx);
+        expect(result).toMatchObject({ before: 30, outcome: 'failed' });
+        expect(result.error).toContain('FROZEN_METHOD_INVALID');
         expect(ctx.logger.error).toHaveBeenCalled();
     });
 });

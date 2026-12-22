@@ -158,7 +158,7 @@ describe('AccountMaintenanceService lifecycle ownership', () => {
         hasPassword: jest.fn().mockResolvedValue(true),
         getCallLogStats: jest.fn().mockResolvedValue(null),
         setOnlineStatus: jest.fn().mockResolvedValue(undefined),
-        setAuthorizationTTL: jest.fn().mockResolvedValue(true),
+        setAuthorizationTTL: jest.fn().mockResolvedValue({ before: 365, outcome: 'already365' }),
         client: { sendMessage: jest.fn().mockResolvedValue(undefined) },
         ...overrides,
       };
@@ -192,30 +192,82 @@ describe('AccountMaintenanceService lifecycle ownership', () => {
       );
     });
 
-    it('sets the 365-day authorization TTL only for accounts created 30+ days ago', async () => {
+    describe('365-day authorization TTL', () => {
       const day = 24 * 60 * 60 * 1000;
-      const old = makeManager({ setAuthorizationTTL: jest.fn().mockResolvedValue(true) });
-      const young = makeManager({ setAuthorizationTTL: jest.fn().mockResolvedValue(true) });
-      const failing = makeManager({ setAuthorizationTTL: jest.fn().mockRejectedValue(new Error('boom')) });
-      const missing = makeManager({ setAuthorizationTTL: jest.fn().mockResolvedValue(true) });
+      const NOW = new Date('2026-12-23T06:00:00.000Z');
+      beforeEach(() => jest.useFakeTimers({ now: NOW, doNotFake: ['nextTick', 'setImmediate'] }));
+      afterEach(() => jest.useRealTimers());
+      // The TTL fields ride on the one refresh write: [filter, the TTL fields of that write].
+      const ttlWrites = (usersService: any) =>
+        usersService.updateByFilter.mock.calls
+          .filter((c: any[]) => 'authTtlCheckedAt' in c[1])
+          .map((c: any[]) => [c[0], Object.fromEntries(Object.entries(c[1]).filter(([k]) => k.startsWith('authTtl')))]);
 
-      let s = setup(old);
-      await (s.service as any).updateUser({ mobile: '10000000009', tgId: '99', createdAt: new Date(Date.now() - 31 * day) });
-      expect(old.setAuthorizationTTL).toHaveBeenCalledWith(365);
+      it('sets it on every account whatever its age (new sign-ups too), stores it and logs one line', async () => {
+        for (const createdAt of [new Date(NOW.getTime() - 2 * day), new Date(NOW.getTime() - 40 * day), undefined]) {
+          const manager = makeManager({ setAuthorizationTTL: jest.fn().mockResolvedValue({ before: 180, outcome: 'set' }) });
+          const s = setup(manager);
+          const log = jest.spyOn((s.service as any).logger, 'log');
+          await (s.service as any).updateUser({ mobile: '10000001234', tgId: '99', createdAt });
+          expect(manager.setAuthorizationTTL).toHaveBeenCalledTimes(1);
+          expect(ttlWrites(s.usersService)).toEqual([[{ tgId: '99' }, { authTtlDays: 365, authTtlCheckedAt: NOW }]]);
+          expect(log.mock.calls.filter((c) => String(c[0]).startsWith('[auth-ttl]')).map((c) => c[0]))
+            .toEqual(['[auth-ttl] mobile=****1234 before=180 outcome=set']);
+          jest.restoreAllMocks();
+        }
+      });
 
-      s = setup(young);
-      await (s.service as any).updateUser({ mobile: '10000000009', tgId: '99', createdAt: new Date(Date.now() - 5 * day) });
-      expect(young.setAuthorizationTTL).not.toHaveBeenCalled();
+      it('post-sign-up confirm (updateConfirmedUser) sets it on a minutes-old account', async () => {
+        const manager = makeManager({ setAuthorizationTTL: jest.fn().mockResolvedValue({ before: 7, outcome: 'set' }) });
+        const s = setup(manager);
+        (s.usersService as any).executeQuery = jest.fn().mockResolvedValue([
+          { mobile: '919999001234', tgId: '99', session: 'sess-new', createdAt: new Date(NOW.getTime() - 5 * 60 * 1000) },
+        ]);
+        expect(await s.service.updateConfirmedUser('sess-new')).toBe(true);
+        expect(manager.setAuthorizationTTL).toHaveBeenCalledTimes(1);
+        expect(ttlWrites(s.usersService)).toEqual([[{ tgId: '99' }, { authTtlDays: 365, authTtlCheckedAt: NOW }]]);
+      });
 
-      s = setup(missing);
-      await (s.service as any).updateUser({ mobile: '10000000009', tgId: '99' });
-      expect(missing.setAuthorizationTTL).not.toHaveBeenCalled();
+      it('skips the call while a 365 result is under 30 days old; checks again after 30 days or on another value', async () => {
+        const cases: Array<[Record<string, unknown>, number]> = [
+          [{ authTtlDays: 365, authTtlCheckedAt: new Date(NOW.getTime() - 29 * day) }, 0],
+          [{ authTtlDays: 365, authTtlCheckedAt: new Date(NOW.getTime() - 31 * day) }, 1],
+          [{ authTtlDays: 180, authTtlCheckedAt: new Date(NOW.getTime() - 1 * day) }, 1],
+        ];
+        for (const [stored, calls] of cases) {
+          const manager = makeManager();
+          const s = setup(manager);
+          await (s.service as any).updateUser({ mobile: '10000001234', tgId: '99', ...stored });
+          expect(manager.setAuthorizationTTL).toHaveBeenCalledTimes(calls);
+          expect(ttlWrites(s.usersService)).toHaveLength(calls);
+          jest.restoreAllMocks();
+        }
+      });
 
-      s = setup(failing);
-      await (s.service as any).updateUser({ mobile: '10000000009', tgId: '99', createdAt: new Date(Date.now() - 40 * day) });
-      expect(failing.setAuthorizationTTL).toHaveBeenCalledTimes(1);
-      expect(s.persist).toHaveBeenCalled();
-      expect(s.usersService.delete).not.toHaveBeenCalled();
+      it('a failed TTL (frozen account) is logged and stored, never retried, and never fails the refresh', async () => {
+        const manager = makeManager({
+          setAuthorizationTTL: jest.fn().mockResolvedValue({ before: 30, outcome: 'failed', error: 'FROZEN_METHOD_INVALID' }),
+        });
+        const s = setup(manager);
+        const warn = jest.spyOn((s.service as any).logger, 'warn');
+        await (s.service as any).updateUser({ mobile: '10000001234', tgId: '99', createdAt: new Date(NOW.getTime() - 40 * day) });
+        expect(manager.setAuthorizationTTL).toHaveBeenCalledTimes(1);
+        expect(warn.mock.calls.map((c) => c[0])).toContain('[auth-ttl] mobile=****1234 before=30 outcome=failed error=FROZEN_METHOD_INVALID');
+        expect(ttlWrites(s.usersService)).toEqual([[{ tgId: '99' }, { authTtlDays: 30, authTtlCheckedAt: NOW }]]);
+        expect(s.persist).toHaveBeenCalled();
+        expect(s.usersService.delete).not.toHaveBeenCalled();
+      });
+
+      it('a thrown TTL call is reported as failed with before=unknown and the refresh goes on', async () => {
+        const manager = makeManager({ setAuthorizationTTL: jest.fn().mockRejectedValue(new Error('boom')) });
+        const s = setup(manager);
+        const warn = jest.spyOn((s.service as any).logger, 'warn');
+        await (s.service as any).updateUser({ mobile: '10000001234', tgId: '99' });
+        expect(warn.mock.calls.map((c) => c[0])).toContain('[auth-ttl] mobile=****1234 before=unknown outcome=failed error=boom');
+        expect(ttlWrites(s.usersService)).toEqual([[{ tgId: '99' }, { authTtlCheckedAt: NOW }]]);
+        expect(s.persist).toHaveBeenCalled();
+        expect(s.usersService.delete).not.toHaveBeenCalled();
+      });
     });
 
     it('writes full dialog counts, the contact-list size and Saved Messages photo/video totals', async () => {

@@ -72,6 +72,7 @@ import { decidePoolRetire, evidenceFromError, isAccountWideReason, isDuplicateKe
 import { acquireCmsPoolLease, type CmsLeaseAcquire, type CmsPoolLease, type LeaseDb } from './cms-pool-lease';
 import { createNewSession as createNewSessionFromContext } from '../Telegram/manager/auth-operations';
 import { TelegramLogger } from '../Telegram/utils/telegram-logger';
+import { applyAuthTtl, authTtlFresh, type AuthTtlFields } from './auth-ttl';
 import {
     CHANNEL_SUPPLY,
     claimRejoins,
@@ -137,6 +138,9 @@ export interface BaseClientDocument extends Document {
     lastHealthCheckAttemptAt?: Date;
     /** Last successful connect by a join turn or a health/reconnect check (the weekly reconnect orders by it). */
     lastConnectedAt?: Date;
+    /** Telegram inactive-session TTL (days) last seen; 365 once set (shared/auth-ttl.ts). */
+    authTtlDays?: number;
+    authTtlCheckedAt?: Date;
     /** Last light touch of the users backup (its own key, never the pool key); orders the backup keepalive. */
     inUse?: boolean;
     privacyUpdatedAt?: Date;
@@ -185,6 +189,8 @@ export type BaseClientUpdate = Partial<Pick<
     | 'lastChecked'
     | 'lastHealthCheckAttemptAt'
     | 'lastConnectedAt'
+    | 'authTtlDays'
+    | 'authTtlCheckedAt'
     | 'inUse'
     | 'privacyUpdatedAt'
     | 'twoFASetAt'
@@ -2810,6 +2816,9 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
                 organicActivityAt: new Date(),
             });
             this.logger.debug(`Health check passed for ${maskMobile(mobile)}`);
+            // Separate step, never part of the verdict: 365-day session TTL on this pool-key connect (under the
+            // CMS lease). applyAuthTtl never throws; a failed TTL or store never fails the check or retires anything.
+            if (poolSession && telegramClient && !authTtlFresh(poolDoc)) await this.storeAuthTtl(mobile, await applyAuthTtl(telegramClient, mobile, this.logger));
             // Separate step, never part of the verdict: keep the users backup working (still under the lease).
             if (poolSession && telegramClient?.client) await this.ensureBackupOnPoolClient(mobile, poolSession, telegramClient.client, opts.backupBudget);
             await sleep(5000);
@@ -2835,6 +2844,15 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
         } finally {
             if (!skipUnregister) await connectionManager.unregisterClient(mobile);
             await this.endPoolLease(lease?.lease, !connectionManager.takeTeardownFailure?.(mobile), mobile);
+        }
+    }
+
+    /** Stores an applyAuthTtl result on the pool doc. Best-effort: a failed write is logged only. */
+    protected async storeAuthTtl(mobile: string, fields: AuthTtlFields): Promise<void> {
+        try {
+            await this.update(mobile, fields);
+        } catch (error) {
+            this.logger.warn(`[auth-ttl] store failed mobile=${maskMobile(mobile)}: ${parseError(error, 'AuthTtlStore', false).message.split('\n')[0].slice(0, 120)}`);
         }
     }
 
@@ -3065,7 +3083,11 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
             await performOrganicActivity(telegramClient, 'medium');
 
             await telegramClient.updatePrivacyforDeletedAccount();
+            // Settling step of a new enrolment (not in use, see processClient): set the 365-day session TTL on the
+            // same connect. applyAuthTtl never throws; a failed TTL never fails this step.
+            const ttlFields = authTtlFresh(doc) ? {} : await applyAuthTtl(telegramClient, doc.mobile, this.logger);
             await this.update(doc.mobile, {
+                ...ttlFields,
                 privacyUpdatedAt: new Date(),
                 lastUpdateAttempt: new Date(),
                 failedUpdateAttempts: 0,
