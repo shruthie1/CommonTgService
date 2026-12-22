@@ -104,8 +104,6 @@ export class WebChatService {
       totalPaid: 0,
       highestPaid: 0,
       callCredits: 0,
-      paidUtrs: [],
-      paidImageHashes: [],
     };
 
     if (typeof dto.stage === 'string' && dto.stage.trim()) {
@@ -212,8 +210,6 @@ export class WebChatService {
             totalPaid: 0,
             highestPaid: 0,
             callCredits: 0,
-            paidUtrs: [],
-            paidImageHashes: [],
             watchedVideos: [],
           },
           $push: {

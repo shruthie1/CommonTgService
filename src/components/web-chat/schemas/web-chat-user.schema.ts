@@ -67,11 +67,14 @@ export class WebChatUser {
   @Prop({ trim: true })
   linkedMobile?: string;
 
-  @Prop({ type: [String], default: [] })
-  paidUtrs: string[];
+  // Both fields carry unique sparse indexes. Sparse does not skip an empty array (it indexes as one
+  // undefined key), so a second doc with [] fails E11000. Leave the field unset until a real value
+  // is added ($addToSet creates it); never default or $setOnInsert it to [].
+  @Prop({ type: [String], default: undefined })
+  paidUtrs?: string[];
 
-  @Prop({ type: [String], default: [] })
-  paidImageHashes: string[];
+  @Prop({ type: [String], default: undefined })
+  paidImageHashes?: string[];
 
   @Prop({ type: Date, default: () => new Date() })
   lastSeenAt: Date;

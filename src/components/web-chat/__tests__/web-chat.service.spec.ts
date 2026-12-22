@@ -127,8 +127,6 @@ describe('WebChatService', () => {
             totalPaid: 0,
             highestPaid: 0,
             callCredits: 0,
-            paidUtrs: [],
-            paidImageHashes: [],
             watchedVideos: [],
           },
         },
@@ -187,8 +185,6 @@ describe('WebChatService', () => {
         totalPaid: 0,
         highestPaid: 0,
         callCredits: 0,
-        paidUtrs: [],
-        paidImageHashes: [],
         watchedVideos: [],
       });
       expect(result.callCredits).toBe(1);
