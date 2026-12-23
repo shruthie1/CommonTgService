@@ -1138,6 +1138,19 @@ describe('TgSignupService practical flows', () => {
             expect(getActiveSignupSessions().has('919999000114')).toBe(true);
         });
 
+        test('invalid SMS code says "the code we sent you", not the Telegram app', async () => {
+            mockConfig();
+            queueConnectSuccess();
+            queueInvokeResult({ phoneCodeHash: 'hash-sms', type: new SentCodeTypeSms() });
+            const service = makeService();
+            await service.sendCode('+919999000115');
+
+            clientInstances[0].invoke.mockImplementationOnce(async () => { throw { errorMessage: 'PHONE_CODE_INVALID' }; });
+            const err = await service.verifyCode('+919999000115', '12345').catch(e => e);
+            expect(err.message).toBe('Wrong code. Please enter the latest code we sent you.');
+            expect(err.message).not.toMatch(/Telegram app/);
+        });
+
         test('2FA step: returns the hint, then the password retry skips SignIn', async () => {
             mockConfig();
             computeCheckMock.mockResolvedValue('computed');

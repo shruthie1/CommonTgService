@@ -831,7 +831,11 @@ export class TgSignupService implements OnModuleDestroy {
                 }
                 if (msg.includes('PHONE_CODE_INVALID')) {
                     outcome = 'invalid_code';
-                    throw new BadRequestException('Wrong code. Please enter the latest code from your Telegram app.');
+                    // Only the 'app' code lives in the Telegram app; SMS/call/Fragment/email codes do not.
+                    const hint = session.codeType === 'app'
+                        ? 'Wrong code. Please enter the latest code from your Telegram app.'
+                        : 'Wrong code. Please enter the latest code we sent you.';
+                    throw new BadRequestException(hint);
                 }
                 if (msg.includes('PHONE_CODE_EXPIRED') || msg.includes('PHONE_CODE_EMPTY') ||
                     msg.includes('PHONE_CODE_HASH_EMPTY') || msg.includes('AUTH_RESTART')) {
