@@ -557,11 +557,11 @@ describe('terminateSession', () => {
 });
 
 describe('setAuthorizationTTL', () => {
-    const ttlInvoke = (current: number | Error, setResult: unknown = true) =>
+    const ttlInvoke = (current: number | Error, setResult: unknown = true, authorizations: unknown[] = []) =>
         jest.fn().mockImplementation(async (req: unknown) => {
             if (req instanceof Api.account.GetAuthorizations) {
                 if (current instanceof Error) throw current;
-                return { authorizationTtlDays: current, authorizations: [] };
+                return { authorizationTtlDays: current, authorizations };
             }
             if (setResult instanceof Error) throw setResult;
             return setResult;
@@ -594,5 +594,42 @@ describe('setAuthorizationTTL', () => {
         expect(result).toMatchObject({ before: 30, outcome: 'failed' });
         expect(result.error).toContain('FROZEN_METHOD_INVALID');
         expect(ctx.logger.error).toHaveBeenCalled();
+    });
+
+    describe('our session under 7 days old (Telegram refuses the set from a fresh session)', () => {
+        const NOW = new Date('2026-12-23T06:00:00.000Z');
+        const nowS = NOW.getTime() / 1000;
+        const dayS = 24 * 60 * 60;
+        beforeEach(() => jest.useFakeTimers({ now: NOW, doNotFake: ['nextTick', 'setImmediate'] }));
+        afterEach(() => jest.useRealTimers());
+
+        test('6 days old: too_fresh, no Set call', async () => {
+            const invoke = ttlInvoke(183, true, [
+                { current: false, dateCreated: nowS - 400 * dayS },
+                { current: true, dateCreated: nowS - 6 * dayS },
+            ]);
+            expect(await setAuthorizationTTL(makeCtx({ invoke }))).toEqual({ before: 183, outcome: 'too_fresh' });
+            expect(setCalls(invoke)).toHaveLength(0);
+        });
+        test('8 days old: Set called', async () => {
+            const invoke = ttlInvoke(183, true, [{ current: true, dateCreated: nowS - 8 * dayS }]);
+            expect(await setAuthorizationTTL(makeCtx({ invoke }))).toEqual({ before: 183, outcome: 'set' });
+            expect(setCalls(invoke)).toHaveLength(1);
+        });
+        test('already 365 wins over a fresh session', async () => {
+            const invoke = ttlInvoke(365, true, [{ current: true, dateCreated: nowS - 60 }]);
+            expect(await setAuthorizationTTL(makeCtx({ invoke }))).toEqual({ before: 365, outcome: 'already365' });
+        });
+        test('no current authorization (only a fresh foreign one): tries the Set as before', async () => {
+            const invoke = ttlInvoke(183, true, [{ current: false, dateCreated: nowS - 60 }]);
+            expect(await setAuthorizationTTL(makeCtx({ invoke }))).toEqual({ before: 183, outcome: 'set' });
+            expect(setCalls(invoke)).toHaveLength(1);
+        });
+        test('FRESH_RESET_AUTHORISATION_FORBIDDEN from Set maps to too_fresh, not failed', async () => {
+            const err = Object.assign(new Error('406: FRESH_RESET_AUTHORISATION_FORBIDDEN'), { errorMessage: 'FRESH_RESET_AUTHORISATION_FORBIDDEN' });
+            const ctx = makeCtx({ invoke: ttlInvoke(183, err) });
+            expect(await setAuthorizationTTL(ctx)).toEqual({ before: 183, outcome: 'too_fresh', error: 'FRESH_RESET_AUTHORISATION_FORBIDDEN' });
+            expect(ctx.logger.error).not.toHaveBeenCalled();
+        });
     });
 });

@@ -170,10 +170,20 @@ export async function hasPassword(ctx: TgContext): Promise<boolean> {
 /** Telegram's longest inactive-session auto-termination TTL. */
 export const AUTH_TTL_DAYS = 365;
 
-/** What one TTL call saw and did. `before` is the TTL read first (null when the read failed). */
+/**
+ * Telegram refuses SetAuthorizationTTL (FRESH_RESET_AUTHORISATION_FORBIDDEN) from a session younger than ~24 h.
+ * Owner 2026-12-23: wait until our session is 7 days old.
+ */
+export const AUTH_TTL_MIN_SESSION_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+const FRESH_ERROR = 'FRESH_RESET_AUTHORISATION_FORBIDDEN';
+
+/**
+ * What one TTL call saw and did. `before` is the TTL read first (null when the read failed).
+ * `too_fresh`: our session is under 7 days old (or Telegram said so), so no set; the next check tries again.
+ */
 export interface AuthTtlResult {
     before: number | null;
-    outcome: 'already365' | 'set' | 'failed';
+    outcome: 'already365' | 'set' | 'too_fresh' | 'failed';
     error?: string;
 }
 
@@ -192,6 +202,10 @@ export async function setAuthorizationTTL(ctx: TgContext): Promise<AuthTtlResult
             const days = Number(current?.authorizationTtlDays);
             before = Number.isFinite(days) ? days : null;
             if (before === AUTH_TTL_DAYS) return { before, outcome: 'already365' };
+            // Our own session (current: true). When it is missing or has no dateCreated, try the set as before.
+            const own = (current?.authorizations ?? []).find((auth) => auth?.current);
+            const created = Number(own?.dateCreated);
+            if (created > 0 && Date.now() - created * 1000 < AUTH_TTL_MIN_SESSION_AGE_MS) return { before, outcome: 'too_fresh' };
         } catch (readError) {
             ctx.logger.warn(ctx.phoneNumber, 'Could not read current authorization TTL, setting it anyway:', readError);
         }
@@ -201,6 +215,11 @@ export async function setAuthorizationTTL(ctx: TgContext): Promise<AuthTtlResult
         if (result === false) return { before, outcome: 'failed', error: 'SetAuthorizationTTL returned false' };
         return { before, outcome: 'set' };
     } catch (error) {
+        const raw = error as { errorMessage?: unknown; message?: unknown };
+        // Fallback when dateCreated was missing or the clocks disagree: Telegram's own "too fresh" answer.
+        if (`${raw?.errorMessage ?? ''} ${raw?.message ?? ''}`.includes(FRESH_ERROR)) {
+            return { before, outcome: 'too_fresh', error: FRESH_ERROR };
+        }
         ctx.logger.error(ctx.phoneNumber, `Error setting authorization TTL (${AUTH_TTL_DAYS}d):`, error);
         return { before, outcome: 'failed', error: parseError(error, 'SetAuthorizationTTL', false).message };
     }

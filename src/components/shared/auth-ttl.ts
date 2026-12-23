@@ -5,7 +5,7 @@ export const AUTH_TTL_RECHECK_MS = 30 * 24 * 60 * 60 * 1000;
 
 /** Additive fields on users / bufferClients / promoteClients docs. */
 export interface AuthTtlFields {
-    /** TTL last seen on the account: 365 after `already365` or `set`, the read value after a failure. */
+    /** TTL last seen on the account: 365 after `already365` or `set`, the read value after `too_fresh` or a failure. */
     authTtlDays?: number;
     authTtlCheckedAt: Date;
 }
@@ -49,6 +49,8 @@ export async function applyAuthTtl(
     const line = authTtlLine(mobile, result);
     if (result.outcome === 'failed') logger.warn(line);
     else logger.log(line);
-    const authTtlDays = result.outcome === 'failed' ? result.before ?? undefined : AUTH_TTL_DAYS;
+    // too_fresh is not a 365 result: store the read value, so authTtlFresh stays false and the next check retries.
+    const done = result.outcome === 'already365' || result.outcome === 'set';
+    const authTtlDays = done ? AUTH_TTL_DAYS : result.before ?? undefined;
     return { ...(authTtlDays !== undefined ? { authTtlDays } : {}), authTtlCheckedAt: new Date() };
 }

@@ -144,7 +144,9 @@ export class AccountMaintenanceService {
       return false;
     }
 
-    await this.updateUser(user);
+    // The session is minutes old: Telegram refuses the TTL set from a fresh session, so skip that step here.
+    // No authTtl fields are written, so the next maintenance run does it.
+    await this.updateUser(user, { skipAuthTtl: true });
     return true;
   }
 
@@ -327,6 +329,7 @@ export class AccountMaintenanceService {
 
   private async updateUser(
     user: { mobile: string; tgId: string } & Record<string, any>,
+    options: { skipAuthTtl?: boolean } = {},
   ): Promise<void> {
     let manager: TelegramManager | undefined;
     try {
@@ -376,7 +379,7 @@ export class AccountMaintenanceService {
       // Every account gets Telegram's longest inactive-session TTL (365 days), whatever its age, so the
       // session lives longer. One call per account; skipped while a 365 result is under 30 days old.
       // applyAuthTtl never throws: a failed TTL is logged and stored with this refresh, never retried here.
-      const ttlFields = authTtlFresh(user) ? {} : await applyAuthTtl(manager, user.mobile, this.logger);
+      const ttlFields = options.skipAuthTtl || authTtlFresh(user) ? {} : await applyAuthTtl(manager, user.mobile, this.logger);
       // Filter and write by tgId only.  `me.phone` can be '' or non-canonical
       // (hidden number, legacy format); the users mobile setter throws on it,
       // which used to fail the whole write so updatedAt never moved and the

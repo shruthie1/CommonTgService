@@ -8,6 +8,7 @@ import { connectionManager } from '../../components';
 import { Api } from 'telegram';
 import * as authOps from '../../components/Telegram/manager/auth-operations';
 import * as tgConfig from '../../components/Telegram/utils/tg-config';
+import { authTtlFresh } from '../../components/shared/auth-ttl';
 
 describe('AccountMaintenanceService lifecycle ownership', () => {
   beforeEach(() => { jest.useFakeTimers(); jest.setSystemTime(new Date('2026-12-14T00:00:00Z')); });
@@ -217,15 +218,26 @@ describe('AccountMaintenanceService lifecycle ownership', () => {
         }
       });
 
-      it('post-sign-up confirm (updateConfirmedUser) sets it on a minutes-old account', async () => {
+      it('post-sign-up confirm (updateConfirmedUser) makes no TTL call and stores no TTL fields', async () => {
         const manager = makeManager({ setAuthorizationTTL: jest.fn().mockResolvedValue({ before: 7, outcome: 'set' }) });
         const s = setup(manager);
         (s.usersService as any).executeQuery = jest.fn().mockResolvedValue([
           { mobile: '919999001234', tgId: '99', session: 'sess-new', createdAt: new Date(NOW.getTime() - 5 * 60 * 1000) },
         ]);
         expect(await s.service.updateConfirmedUser('sess-new')).toBe(true);
-        expect(manager.setAuthorizationTTL).toHaveBeenCalledTimes(1);
-        expect(ttlWrites(s.usersService)).toEqual([[{ tgId: '99' }, { authTtlDays: 365, authTtlCheckedAt: NOW }]]);
+        expect(manager.setAuthorizationTTL).not.toHaveBeenCalled();
+        expect(s.usersService.updateByFilter).toHaveBeenCalledTimes(1);
+        expect(ttlWrites(s.usersService)).toEqual([]);
+      });
+
+      it('a too_fresh result stores the read TTL, so the next run checks again', async () => {
+        const manager = makeManager({ setAuthorizationTTL: jest.fn().mockResolvedValue({ before: 183, outcome: 'too_fresh' }) });
+        const s = setup(manager);
+        const log = jest.spyOn((s.service as any).logger, 'log');
+        await (s.service as any).updateUser({ mobile: '10000001234', tgId: '99' });
+        expect(log.mock.calls.map((c) => c[0])).toContain('[auth-ttl] mobile=****1234 before=183 outcome=too_fresh');
+        expect(ttlWrites(s.usersService)).toEqual([[{ tgId: '99' }, { authTtlDays: 183, authTtlCheckedAt: NOW }]]);
+        expect(authTtlFresh({ authTtlDays: 183, authTtlCheckedAt: NOW }, NOW.getTime())).toBe(false);
       });
 
       it('skips the call while a 365 result is under 30 days old; checks again after 30 days or on another value', async () => {
@@ -586,7 +598,7 @@ describe('AccountMaintenanceService lifecycle ownership', () => {
         1,
         0,
       );
-      expect(updateSpy).toHaveBeenCalledWith(expect.objectContaining({ mobile: '919999000910', tgId: '910' }));
+      expect(updateSpy).toHaveBeenCalledWith(expect.objectContaining({ mobile: '919999000910', tgId: '910' }), { skipAuthTtl: true });
     });
 
     it('skips pool mobiles, channel owners, and fails closed when owner exclusion throws', async () => {
