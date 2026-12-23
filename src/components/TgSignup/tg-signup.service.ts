@@ -158,6 +158,11 @@ function isFlood(error: unknown): boolean {
     return msg === 'FLOOD' || msg.includes('FLOOD_WAIT') || msg.includes('FLOOD_PREMIUM_WAIT') || floodSeconds(error) !== undefined;
 }
 
+/** Telegram's password-lockout RPC code (auth.sendCode / auth.checkPassword). Copy shared by both paths. */
+const PASSWORD_FLOOD = 'PHONE_PASSWORD_FLOOD';
+const PASSWORD_FLOOD_MESSAGE = 'Too many password tries. Please wait a while and try again.';
+const REVOKED_MESSAGE = 'Telegram ended this login. Please try again.';
+
 function formatWait(seconds: number | undefined): string {
     if (!seconds || seconds <= 300) return 'Please wait a few minutes before trying again';
     if (seconds < 3600) return `Too many attempts. Please try again in ${Math.ceil(seconds / 60)} minutes`;
@@ -502,7 +507,7 @@ export class TgSignupService implements OnModuleDestroy {
         const msg = rpcError(error);
         return error instanceof BadRequestException || isFlood(error) ||
             msg.includes('PHONE_NUMBER_BANNED') || msg.includes('PHONE_NUMBER_INVALID') ||
-            msg.includes('PHONE_NUMBER_FLOOD');
+            msg.includes('PHONE_NUMBER_FLOOD') || msg.includes(PASSWORD_FLOOD);
     }
 
     private mapSendError(phone: string, error: unknown): BadRequestException {
@@ -524,6 +529,11 @@ export class TgSignupService implements OnModuleDestroy {
             const message = 'Too many code requests for this number. Please try again in a few hours';
             this.rememberRejection(phone, message, 60 * 60 * 1000);
             return new BadRequestException(message);
+        }
+        if (msg.includes(PASSWORD_FLOOD)) {
+            // Telegram gives no wait time for the password lockout; cache like PHONE_NUMBER_FLOOD.
+            this.rememberRejection(phone, PASSWORD_FLOOD_MESSAGE, 60 * 60 * 1000);
+            return new BadRequestException(PASSWORD_FLOOD_MESSAGE);
         }
         if (isFlood(error)) {
             const seconds = floodSeconds(error);
@@ -821,7 +831,7 @@ export class TgSignupService implements OnModuleDestroy {
                 }
                 if (msg.includes('PHONE_CODE_INVALID')) {
                     outcome = 'invalid_code';
-                    throw new BadRequestException('Invalid OTP,  Try again!');
+                    throw new BadRequestException('Wrong code. Please enter the latest code from your Telegram app.');
                 }
                 if (msg.includes('PHONE_CODE_EXPIRED') || msg.includes('PHONE_CODE_EMPTY') ||
                     msg.includes('PHONE_CODE_HASH_EMPTY') || msg.includes('AUTH_RESTART')) {
@@ -922,9 +932,9 @@ export class TgSignupService implements OnModuleDestroy {
         } catch (error: unknown) {
             const msg = rpcError(error);
             this.logger.error(`2FA password check failed for ${maskPhone(phone)}: ${errorText(error)}`, errorStack(error));
-            if (msg.includes('PHONE_PASSWORD_FLOOD') || isFlood(error)) {
-                throw new BadRequestException(msg.includes('PHONE_PASSWORD_FLOOD')
-                    ? 'Too many password attempts. Please try again later'
+            if (msg.includes(PASSWORD_FLOOD) || isFlood(error)) {
+                throw new BadRequestException(msg.includes(PASSWORD_FLOOD)
+                    ? PASSWORD_FLOOD_MESSAGE
                     : formatWait(floodSeconds(error)));
             }
             if (msg.includes('PASSWORD_HASH_INVALID')) {
@@ -1281,7 +1291,7 @@ export class TgSignupService implements OnModuleDestroy {
             if (dbUser?.sessionConfirmStatus === 'revoked' || dbUser?.expired === true) {
                 return {
                     status: 'revoked',
-                    message: 'Login was declined in Telegram. Please try again.',
+                    message: REVOKED_MESSAGE,
                 };
             }
             return {
@@ -1371,7 +1381,7 @@ export class TgSignupService implements OnModuleDestroy {
         await this.cleanupConfirmSession(token);
         return {
             status: 'revoked',
-            message: 'Login was declined in Telegram. Please try again.',
+            message: REVOKED_MESSAGE,
         };
     }
 

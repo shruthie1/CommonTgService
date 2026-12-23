@@ -318,6 +318,22 @@ describe('TgSignupService practical flows', () => {
         await expect(service.sendCode('+919999000011')).rejects.toThrow('Please wait a few minutes before trying again');
     });
 
+    test('sendCode maps PHONE_PASSWORD_FLOOD to the password-lockout message and caches it', async () => {
+        mockConfig();
+        queueConnectSuccess();
+        queueInvokeError({ errorMessage: 'PHONE_PASSWORD_FLOOD' });
+
+        const service = makeService();
+        const first = service.sendCode('+919999000012');
+        await expect(first).rejects.toThrow('Too many password tries. Please wait a while and try again.');
+        await expect(first).rejects.not.toThrow('Unable to send OTP');
+        expect(clientInstances).toHaveLength(1);
+
+        // Second try short-circuits on the cached rejection: no new Telegram connection.
+        await expect(service.sendCode('+919999000012')).rejects.toThrow('Too many password tries. Please wait a while and try again.');
+        expect(clientInstances).toHaveLength(1);
+    });
+
     test('verifyCode rejects when there is no active signup session', async () => {
         const service = makeService();
         await expect(service.verifyCode('+919999000004', '12345')).rejects.toThrow('Session Expired. Please start again');
@@ -497,7 +513,7 @@ describe('TgSignupService practical flows', () => {
             throw { errorMessage: 'PHONE_CODE_INVALID' };
         });
 
-        await expect(service.verifyCode('+919999000006', '12345')).rejects.toThrow('Invalid OTP,  Try again!');
+        await expect(service.verifyCode('+919999000006', '12345')).rejects.toThrow('Wrong code. Please enter the latest code from your Telegram app.');
     });
 
     test('verifyCode completes new-user registration when Telegram requires signup', async () => {
@@ -1118,7 +1134,7 @@ describe('TgSignupService practical flows', () => {
             await service.sendCode('+919999000114');
 
             clientInstances[0].invoke.mockImplementationOnce(async () => { throw { errorMessage: 'PHONE_CODE_INVALID' }; });
-            await expect(service.verifyCode('+919999000114', '12345')).rejects.toThrow('Invalid OTP');
+            await expect(service.verifyCode('+919999000114', '12345')).rejects.toThrow('Wrong code. Please enter the latest code from your Telegram app.');
             expect(getActiveSignupSessions().has('919999000114')).toBe(true);
         });
 
@@ -1199,7 +1215,7 @@ describe('TgSignupService practical flows', () => {
                 .mockImplementationOnce(async () => ({ srp: 'p1' }))
                 .mockImplementationOnce(async () => { throw { errorMessage: 'PHONE_PASSWORD_FLOOD' }; });
 
-            await expect(service.verifyCode('+919999000118', '12345', 'pw')).rejects.toThrow('Too many password attempts');
+            await expect(service.verifyCode('+919999000118', '12345', 'pw')).rejects.toThrow('Too many password tries. Please wait a while and try again.');
         });
 
         test('PHONE_NUMBER_UNOCCUPIED on SignIn falls through to SignUp', async () => {

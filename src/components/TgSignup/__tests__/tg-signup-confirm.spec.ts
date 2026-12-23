@@ -455,6 +455,7 @@ describe('TgSignupService session confirmation (GetAuthorizations + confirm-stat
 
         const revokedRes = await service.checkConfirmStatus(verifyResp.confirmToken);
         expect(revokedRes.status).toBe('revoked');
+        expect(revokedRes.message).toBe('Telegram ended this login. Please try again.');
         expectRevokedWrites(usersService, 'sess-902');
         expect(client.disconnect).toHaveBeenCalledTimes(1);
     });
@@ -463,6 +464,13 @@ describe('TgSignupService session confirmation (GetAuthorizations + confirm-stat
         const { service } = createHarness();
         const res = await service.checkConfirmStatus('non-existent-token');
         expect(res.status).toBe('expired');
+    });
+
+    test('unknown confirmToken whose Mongo user is revoked returns the revoked copy', async () => {
+        const { service, usersService } = createHarness();
+        (usersService as any).findByConfirmToken = jest.fn().mockResolvedValue({ sessionConfirmStatus: 'revoked' });
+        const res = await service.checkConfirmStatus('gone-token');
+        expect(res).toEqual({ status: 'revoked', message: 'Telegram ended this login. Please try again.' });
     });
 
     test('standard OTP login (unconfirmed=false): waits on background poll and confirms on manual tap', async () => {
