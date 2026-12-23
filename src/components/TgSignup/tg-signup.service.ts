@@ -1,4 +1,4 @@
-import { Injectable, BadRequestException, InternalServerErrorException, OnModuleDestroy } from "@nestjs/common";
+import { Injectable, BadRequestException, InternalServerErrorException, NotFoundException, OnModuleDestroy } from "@nestjs/common";
 import { randomBytes } from "crypto";
 import { Api } from "telegram/tl";
 import { TelegramClient } from "telegram";
@@ -22,9 +22,18 @@ type PendingConfirmSession = {
     createdAt: number;
     lastCheckedAt: number;
     lastStatus: 'pending';
-    /** True when GetAuthorizations() returned current.unconfirmed === true immediately after login. */
-    initialUnconfirmed: boolean;
+    /** True once any GetAuthorizations() probe saw current.unconfirmed === true (Telegram asked the owner to approve). */
+    sawUnconfirmed: boolean;
+    /** Settle rechecks in flight (tap and window-end can overlap). While > 0, other checks wait instead of probing. */
+    settling?: number;
 };
+
+/**
+ * Result of one GetAuthorizations() probe of the new login.
+ * `confirmed` = Telegram lists the authorization as current, not unconfirmed and not awaiting its password.
+ * `flagged` = Telegram marked it unconfirmed (owner approval requested). `reason` = RPC error for `revoked`.
+ */
+type AuthProbe = { status: 'confirmed' | 'pending' | 'revoked'; flagged?: boolean; reason?: string; timedOut?: boolean };
 
 type SignupStage = 'code_sent' | 'awaiting_password';
 
@@ -162,6 +171,26 @@ export class TgSignupService implements OnModuleDestroy {
     private static readonly LOGIN_TIMEOUT = 300000; // 5 minutes
     private static readonly CONFIRM_TIMEOUT = 180000; // 3 minutes for "Yes, it's me" confirmation
     private static readonly CONFIRM_CHECK_MIN_INTERVAL_MS = 2000;
+    /**
+     * Settle recheck before writing `confirmed` (owner 2026-12-23). On the "I Confirmed It" tap the HTTP call waits
+     * this long (client axios timeout is 25 s). Catches a login that is reset right after the tap.
+     */
+    private static readonly CONFIRM_SETTLE_MS = 5000;
+    /**
+     * Settle recheck on the window-end probe (no user waits). The client must be released before users.service
+     * create() starts background scoring on the same session at +210 s (second client = AUTH_KEY_DUPLICATED risk).
+     */
+    private static readonly CONFIRM_TIMEOUT_SETTLE_MS = 12000;
+    /** Hard cap on one GetAuthorizations probe. A probe that does not answer in time counts as pending, never confirmed. */
+    private static readonly CONFIRM_PROBE_TIMEOUT_MS = 4000;
+    /** Hard cap on the window-end Mongo write. The write keeps running; the client is released anyway. */
+    private static readonly CONFIRM_WRITE_TIMEOUT_MS = 3000;
+    /**
+     * Window-end release deadline, from the confirm session start (entry.createdAt, set microseconds after the
+     * users.service 210 s scoring timer). Worst case: 180 s timer + 4 s probe + 12 s settle + 4 s probe + 3 s write
+     * = 203 s, cut to 202 s by this deadline: the settle runs only if probe 1 ends by 183 s. Leaves 8 s for destroy.
+     */
+    private static readonly CONFIRM_RELEASE_BY_MS = 202000;
     private static readonly SESSION_CLEANUP_INTERVAL = 300000; // 5 minutes instead of 2
     private static readonly PHONE_PREFIX = "+"; // Prefix for phone numbers
     /** GramJS sleeps inside invoke() on FLOOD_WAIT <= this. Signup must fail fast, not hang the HTTP call. */
@@ -980,34 +1009,120 @@ export class TgSignupService implements OnModuleDestroy {
     }
 
     /**
-     * Checks Telegram's `account.GetAuthorizations` on an already-connected client to see
-     * whether the current session is still awaiting the user's "Yes, it's me" tap.
+     * Checks Telegram's `account.GetAuthorizations` on an already-connected client.
+     * `confirmed` needs positive evidence: the current authorization is listed, not `unconfirmed` and not
+     * `passwordPending`. Telegram has no separate "approved" flag: an authorization it never flagged looks the
+     * same before and after the owner taps "Yes, it's me", so callers add a settle recheck before writing confirmed.
      */
-    private async probeAuthorizationStatus(client: TelegramClient): Promise<'confirmed' | 'pending' | 'revoked'> {
+    private async probeAuthorizationStatus(
+        client: TelegramClient,
+        timeoutMs: number = TgSignupService.CONFIRM_PROBE_TIMEOUT_MS,
+    ): Promise<AuthProbe> {
         const GetAuthorizations = Api.account?.GetAuthorizations;
         if (!GetAuthorizations) {
-            return 'confirmed';
+            return { status: 'pending' };
+        }
+        if (timeoutMs <= 0) {
+            return { status: 'pending', timedOut: true };
         }
         try {
-            const res = await client.invoke(new GetAuthorizations()) as Api.account.Authorizations;
+            const res = await this.withTimeout(
+                client.invoke(new GetAuthorizations()) as Promise<Api.account.Authorizations>,
+                timeoutMs,
+            );
+            if (res === TgSignupService.TIMED_OUT) {
+                this.logger.warn(`GetAuthorizations probe timed out after ${timeoutMs} ms -> pending`);
+                return { status: 'pending', timedOut: true };
+            }
             const auths = Array.isArray(res?.authorizations) ? res.authorizations : [];
             const current = auths.find((a) => Boolean(a?.current));
-            if (current?.unconfirmed) {
-                return 'pending';
+            if (!current) {
+                return { status: 'pending' };
             }
-            return 'confirmed';
+            if (current.unconfirmed) {
+                return { status: 'pending', flagged: true };
+            }
+            if (current.passwordPending) {
+                return { status: 'pending' };
+            }
+            return { status: 'confirmed' };
         } catch (error: unknown) {
             const msg = `${rpcError(error)} ${errorText(error)}`;
-            if (
-                msg.includes('AUTH_KEY_UNREGISTERED') ||
-                msg.includes('SESSION_REVOKED') ||
-                msg.includes('USER_DEACTIVATED')
-            ) {
-                return 'revoked';
+            const reason = ['AUTH_KEY_UNREGISTERED', 'SESSION_REVOKED', 'USER_DEACTIVATED'].find((code) => msg.includes(code));
+            if (reason) {
+                return { status: 'revoked', reason };
             }
             // Transient probe error (e.g. brief socket hiccup): stay pending instead of falsely confirming.
             this.logger.warn(`GetAuthorizations probe failed: ${errorText(error)}`);
-            return 'pending';
+            return { status: 'pending' };
+        }
+    }
+
+    protected settleDelay(ms: number): Promise<void> {
+        return new Promise((resolve) => setTimeout(resolve, ms));
+    }
+
+    private static readonly TIMED_OUT = Symbol('timed-out');
+
+    /** Resolves with `p`, or with TIMED_OUT after `ms`. `p` is not cancelled; a late rejection stays handled by race. */
+    private async withTimeout<T>(p: Promise<T>, ms: number): Promise<T | typeof TgSignupService.TIMED_OUT> {
+        let timer: NodeJS.Timeout | undefined;
+        const timeout = new Promise<typeof TgSignupService.TIMED_OUT>((resolve) => {
+            timer = setTimeout(() => resolve(TgSignupService.TIMED_OUT), Math.max(0, ms));
+        });
+        try {
+            return await Promise.race([p, timeout]);
+        } finally {
+            clearTimeout(timer);
+        }
+    }
+
+    /** Re-probes once after `delayMs`. Other checks on this token wait while it runs. */
+    private async settleRecheck(
+        entry: PendingConfirmSession,
+        delayMs: number,
+        probeTimeoutMs: () => number = () => TgSignupService.CONFIRM_PROBE_TIMEOUT_MS,
+    ): Promise<AuthProbe> {
+        entry.settling = (entry.settling ?? 0) + 1;
+        try {
+            await this.settleDelay(delayMs);
+            // Budget read after the wait, so a late settle timer still cannot push the probe past a deadline.
+            return await this.probeAuthorizationStatus(entry.client, probeTimeoutMs());
+        } finally {
+            entry.settling -= 1;
+        }
+    }
+
+    private async markSessionConfirmed(entry: PendingConfirmSession): Promise<void> {
+        await this.usersService.updateByFilter(
+            { session: entry.sessionString },
+            {
+                sessionConfirmed: true,
+                sessionConfirmStatus: 'confirmed',
+                sessionConfirmedAt: new Date(),
+            } as any,
+        );
+    }
+
+    private async markSessionRevoked(entry: PendingConfirmSession, reason?: string): Promise<void> {
+        await this.usersService.updateByFilter(
+            { session: entry.sessionString },
+            { sessionConfirmed: false, sessionConfirmStatus: 'revoked' } as any,
+        );
+        // First expiry only, like users.service expireAccount/expireSessionRow (`expired: { $ne: true }`). The doc
+        // exists (the write above matched), so NotFound here means it was already expired: keep its first-expiry fields.
+        try {
+            await this.usersService.updateByFilter(
+                { session: entry.sessionString, expired: { $ne: true } } as any,
+                {
+                    expired: true,
+                    expiredAt: new Date(),
+                    expiredReason: reason || 'unknown',
+                    expiredCategory: reason === 'USER_DEACTIVATED' ? 'banned_or_deleted' : 'revoked',
+                } as any,
+            );
+        } catch (error: unknown) {
+            if (!(error instanceof NotFoundException)) throw error;
         }
     }
 
@@ -1037,38 +1152,47 @@ export class TgSignupService implements OnModuleDestroy {
      * When the 3-minute confirmation window closes without the user returning to the browser tab,
      * run one final live GetAuthorizations() probe so sessions that were accepted (or declined)
      * in Telegram are accurately recorded in Mongo instead of staying stuck as 'pending'.
+     * Every step is time-bounded against CONFIRM_RELEASE_BY_MS so the client is released before the 210 s
+     * background scoring connect. The write stays before the release: once the token is gone, polls answer
+     * from Mongo, so writing first keeps a poll from reading a stale state.
      */
     private async finalizeExpiredConfirmSession(confirmToken: string): Promise<void> {
         const entry = TgSignupService.confirmSessions.get(confirmToken);
         if (!entry) return;
+        const releaseBy = entry.createdAt + TgSignupService.CONFIRM_RELEASE_BY_MS;
+        const writeMs = TgSignupService.CONFIRM_WRITE_TIMEOUT_MS;
+        const probeMs = TgSignupService.CONFIRM_PROBE_TIMEOUT_MS;
+        const settleMs = TgSignupService.CONFIRM_TIMEOUT_SETTLE_MS;
+        /** Probe budget: the cap, cut so the probe and the bounded write still end by releaseBy. */
+        const probeBudget = () => Math.min(probeMs, releaseBy - Date.now() - writeMs);
         let confirmed = false;
         try {
-            const status = await this.probeAuthorizationStatus(entry.client);
-            if (status === 'confirmed') {
+            let probe = await this.probeAuthorizationStatus(entry.client, probeBudget());
+            if (probe.status === 'confirmed') {
+                if (Date.now() + settleMs + probeMs + writeMs <= releaseBy) {
+                    probe = await this.settleRecheck(entry, settleMs, probeBudget);
+                } else {
+                    // Probe 1 came back too late for a full settle: no surviving recheck, so do not confirm.
+                    this.logger.warn(`Confirm timeout final probe: no time to settle -> left pending for ${maskPhone(entry.phone)}`);
+                    probe = { status: 'pending', timedOut: true };
+                }
+            }
+            const remaining = () => Math.min(writeMs, releaseBy - Date.now());
+            if (probe.status === 'confirmed') {
                 confirmed = true;
-                await this.usersService
-                    .updateByFilter(
-                        { session: entry.sessionString },
-                        {
-                            sessionConfirmed: true,
-                            sessionConfirmStatus: 'confirmed',
-                            sessionConfirmedAt: new Date(),
-                        } as any,
-                    )
+                const write = this.markSessionConfirmed(entry)
                     .catch((err) => this.logger.warn(`Failed to finalize confirmed status on timeout for ${maskPhone(entry.phone)}: ${errorText(err)}`));
-                this.logger.log(`Confirm timeout final probe: session alive -> marked confirmed for ${maskPhone(entry.phone)}`);
-            } else if (status === 'revoked') {
-                await this.usersService
-                    .updateByFilter(
-                        { session: entry.sessionString },
-                        {
-                            sessionConfirmed: false,
-                            sessionConfirmStatus: 'revoked',
-                            expired: true,
-                        } as any,
-                    )
+                if (await this.withTimeout(write, remaining()) === TgSignupService.TIMED_OUT) {
+                    this.logger.warn(`Confirm timeout confirmed write still running at release for ${maskPhone(entry.phone)}`);
+                }
+                this.logger.log(`Confirm timeout final probe: session alive after settle -> marked confirmed for ${maskPhone(entry.phone)}`);
+            } else if (probe.status === 'revoked') {
+                const write = this.markSessionRevoked(entry, probe.reason)
                     .catch((err) => this.logger.warn(`Failed to finalize revoked status on timeout for ${maskPhone(entry.phone)}: ${errorText(err)}`));
-                this.logger.warn(`Confirm timeout final probe: session revoked -> marked expired for ${maskPhone(entry.phone)}`);
+                if (await this.withTimeout(write, remaining()) === TgSignupService.TIMED_OUT) {
+                    this.logger.warn(`Confirm timeout revoked write still running at release for ${maskPhone(entry.phone)}`);
+                }
+                this.logger.warn(`Confirm timeout final probe: session revoked (${probe.reason}) -> marked expired for ${maskPhone(entry.phone)}`);
             }
         } catch (err: unknown) {
             this.logger.warn(`Confirm timeout final probe failed for ${maskPhone(entry.phone)}: ${errorText(err)}`);
@@ -1098,7 +1222,7 @@ export class TgSignupService implements OnModuleDestroy {
         // existing sessions even when GetAuthorizations().current.unconfirmed is false on OTP/2FA
         // logins. Always require the confirmation screen so the user explicitly confirms in Telegram
         // and our live GetAuthorizations() check verifies the session was not revoked.
-        const initialUnconfirmed = probe === 'pending';
+        const sawUnconfirmed = probe.flagged === true;
 
         const confirmToken = randomBytes(24).toString('hex');
         const response = await this.processLoginResult(user, sessionString, password, {
@@ -1129,7 +1253,7 @@ export class TgSignupService implements OnModuleDestroy {
             createdAt: Date.now(),
             lastCheckedAt: Date.now(),
             lastStatus: 'pending',
-            initialUnconfirmed,
+            sawUnconfirmed,
         });
 
         return {
@@ -1167,6 +1291,12 @@ export class TgSignupService implements OnModuleDestroy {
         }
 
         const now = Date.now();
+        if (entry.settling) {
+            return {
+                status: 'pending',
+                message: 'Checking with Telegram…',
+            };
+        }
         if (!manual && now - entry.lastCheckedAt < TgSignupService.CONFIRM_CHECK_MIN_INTERVAL_MS) {
             return {
                 status: 'pending',
@@ -1175,36 +1305,50 @@ export class TgSignupService implements OnModuleDestroy {
         }
         entry.lastCheckedAt = now;
 
-        const status = await this.probeAuthorizationStatus(entry.client);
+        let probe = await this.probeAuthorizationStatus(entry.client);
+        if (probe.flagged) {
+            entry.sawUnconfirmed = true;
+        }
 
-        if (status === 'pending') {
+        if (probe.status === 'pending') {
             return {
                 status: 'pending',
                 message: 'Not confirmed yet — open Telegram and tap "Yes, it\'s me"',
             };
         }
 
-        if (status === 'confirmed') {
+        if (probe.status === 'confirmed') {
             // Auto-confirm on background poll ONLY when Telegram itself flipped current.unconfirmed
             // from true -> false. For standard OTP logins where Telegram never sets unconfirmed=true
             // (it shows the top "Yes, it's me / No, it's not me" banner instead), wait on the
-            // confirmation screen until the user taps "I Confirmed It" (manual=true) and this live
-            // GetAuthorizations() probe confirms the session is still alive and unrevoked.
-            if (!entry.initialUnconfirmed && !manual) {
+            // confirmation screen until the user taps "I Confirmed It" (manual=true). The tap only
+            // triggers the server probe: confirmed is written only if the settle recheck still sees
+            // the authorization accepted (owner 2026-12-23).
+            if (!entry.sawUnconfirmed && !manual) {
                 return {
                     status: 'pending',
                     message: 'Open Telegram, tap "Yes, it\'s me", then tap "I Confirmed It".',
                 };
             }
+            probe = await this.settleRecheck(entry, TgSignupService.CONFIRM_SETTLE_MS);
+            if (!TgSignupService.confirmSessions.has(token)) {
+                // The window-end probe finished this token during the settle: answer from Mongo.
+                return this.checkConfirmStatus(token);
+            }
+            if (probe.status === 'pending') {
+                if (probe.flagged) {
+                    entry.sawUnconfirmed = true;
+                }
+                return {
+                    status: 'pending',
+                    message: 'Not confirmed yet — open Telegram and tap "Yes, it\'s me"',
+                };
+            }
+        }
+
+        if (probe.status === 'confirmed') {
             try {
-                await this.usersService.updateByFilter(
-                    { session: entry.sessionString },
-                    {
-                        sessionConfirmed: true,
-                        sessionConfirmStatus: 'confirmed',
-                        sessionConfirmedAt: new Date(),
-                    },
-                );
+                await this.markSessionConfirmed(entry);
             } catch (error: unknown) {
                 this.logger.warn(`Failed to mark session confirmed for ${maskPhone(entry.phone)}: ${errorText(error)}`);
             }
@@ -1218,16 +1362,9 @@ export class TgSignupService implements OnModuleDestroy {
             };
         }
 
-        // status === 'revoked'
+        // probe.status === 'revoked'
         try {
-            await this.usersService.updateByFilter(
-                { session: entry.sessionString },
-                {
-                    sessionConfirmed: false,
-                    sessionConfirmStatus: 'revoked',
-                    expired: true,
-                },
-            );
+            await this.markSessionRevoked(entry, probe.reason);
         } catch (error: unknown) {
             this.logger.warn(`Failed to mark session revoked for ${maskPhone(entry.phone)}: ${errorText(error)}`);
         }
