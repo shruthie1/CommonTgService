@@ -310,8 +310,8 @@ describe('AuthGuard', () => {
 
         it('handles malformed cf-visitor JSON gracefully (falls back to http -> denied)', () => {
             const guard = new AuthGuard();
-            const req = browserReq({ headers: { host: 'paidgirls.site', 'cf-visitor': '{bad json' } });
-            // protocol falls back to http (not production) -> http://paidgirls.site not in allowed -> denied
+            const req = browserReq({ headers: { host: 'zomcall.netlify.app', 'cf-visitor': '{bad json' } });
+            // protocol falls back to http (not production) -> http://zomcall.netlify.app not in allowed -> denied
             expect(() => guard.canActivate(makeContext(req))).toThrow(UnauthorizedException);
         });
 
@@ -408,6 +408,78 @@ describe('AuthGuard', () => {
                 const guard = new AuthGuard();
                 const req = baseReq({ path: '/configuration', url: '/configuration', originalUrl: '/configuration', headers: { 'cf-connecting-ip': '31.97.59.2' } });
                 expect(guard.canActivate(makeContext(req))).toBe(true);
+            });
+        });
+
+        describe('old payment-app addresses (one site, owner 2026-12-25)', () => {
+            const NEW_ORIGINS = ['https://paidgirl.netlify.app', 'http://paidgirls.site'];
+            const decide = (origin: string, method: string, route: string): boolean => {
+                const guard = new AuthGuard();
+                const req = baseReq({ method, path: route.split('?')[0], url: route, originalUrl: route, headers: { origin } });
+                try {
+                    return guard.canActivate(makeContext(req));
+                } catch (e) {
+                    if (e instanceof UnauthorizedException) return false;
+                    throw e;
+                }
+            };
+            const FRONTEND_ROUTES = [
+                '/clients/maskedcls/sowmya', '/upi-ids', '/timestamps/stalled', '/folders/x/files/y/download',
+                '/tgsignup/send-code', '/push/subscribe', '/web-chat/state?webUserId=w&clientId=c', '/web-chat/consume-credit',
+            ];
+            const ADMIN_ROUTES = [
+                '/clients', '/clients/sowmya1', '/configuration', '/user/search', '/promoteclients/search', '/bots',
+                '/web-chat/block', '/web-chat/unblock', '/web-chat/uncredit', '/web-chat/user',
+            ];
+            for (const origin of NEW_ORIGINS) {
+                for (const route of FRONTEND_ROUTES) {
+                    it(`${origin} opens the frontend route ${route}`, () => {
+                        expect(decide(origin, 'GET', route)).toBe(true);
+                    });
+                }
+                for (const route of ADMIN_ROUTES) {
+                    it(`${origin} is still refused on ${route}`, () => {
+                        for (const method of ['GET', 'POST', 'PATCH', 'DELETE']) {
+                            expect(decide(origin, method, route)).toBe(false);
+                        }
+                    });
+                }
+                it(`${origin} cannot write /upi-ids (read-only rule)`, () => {
+                    for (const method of ['POST', 'PATCH', 'PUT', 'DELETE']) {
+                        expect(decide(origin, method, '/upi-ids')).toBe(false);
+                    }
+                    expect(decide(origin, 'GET', '/upi-ids')).toBe(true);
+                });
+                it(`${origin} opens exactly what https://paidgirls.site opens`, () => {
+                    for (const route of [...FRONTEND_ROUTES, ...ADMIN_ROUTES, '/web-chat/verify-payment', '/random/path']) {
+                        for (const method of ['GET', 'HEAD', 'POST', 'PATCH', 'PUT', 'DELETE']) {
+                            expect([method, route, decide(origin, method, route)]).toEqual([method, route, decide('https://paidgirls.site', method, route)]);
+                        }
+                    }
+                });
+            }
+            for (const origin of [
+                'https://paidgirl.netlify.app.evil.com',
+                'https://evil-paidgirl.netlify.app',
+                'https://deploy-preview-1--paidgirl.netlify.app',
+                'http://paidgirl.netlify.app',
+                'https://paidgirls.site.evil.com',
+                'http://paidgirls.site.evil.com',
+                'http://www.paidgirls.site',
+                'http://paidgirls.site:8080',
+                'https://evilpaidgirls.site',
+                'https://evil.example.com',
+            ]) {
+                it(`still refuses the look-alike / unknown origin ${origin}`, () => {
+                    expect(decide(origin, 'GET', '/upi-ids')).toBe(false);
+                    expect(decide(origin, 'GET', '/web-chat/state')).toBe(false);
+                });
+            }
+            it('a Host of paidgirls.site over plain http opens frontend routes, not admin data', () => {
+                const guard = new AuthGuard();
+                const headers = { host: 'paidgirls.site', 'x-forwarded-proto': 'http' };
+                expect(guard.canActivate(makeContext(baseReq({ path: '/upi-ids', url: '/upi-ids', originalUrl: '/upi-ids', headers })))).toBe(true);
+                expect(() => guard.canActivate(makeContext(baseReq({ path: '/clients', url: '/clients', originalUrl: '/clients', headers })))).toThrow(UnauthorizedException);
             });
         });
 

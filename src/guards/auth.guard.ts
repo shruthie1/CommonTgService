@@ -19,6 +19,10 @@ const ALLOWED_IPS = [
 
 const ALLOWED_ORIGINS = [
     'https://paidgirls.site',
+    // Old addresses of the payment app, now redirected to https://paidgirls.site (owner 2026-12-25). Kept so tabs
+    // already open and cached old pages still work. They open exactly what https://paidgirls.site opens.
+    'https://paidgirl.netlify.app',
+    'http://paidgirls.site',
     'https://zomcall.netlify.app',
     'https://tgchats.netlify.app',
     'https://tg-chats.netlify.app',
