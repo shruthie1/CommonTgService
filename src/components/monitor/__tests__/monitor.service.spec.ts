@@ -215,7 +215,8 @@ describe('MonitorService.fleet', () => {
     );
     const r = await svc.buildFleet('7d', NOW);
     expect(pgNames.some((n) => n.startsWith('sends') || n.includes('channels'))).toBe(false);
-    expect(pgNames.sort()).toEqual(['dc_hist', 'dms_hist', 'pay_hist', 'pay_today']);
+    expect(pgNames.sort()).toEqual(['dc_hist', 'dms_hist', 'paid_before', 'pay_hist', 'pay_today']); // paid_before: Overview new vs repeat payers
+    expect(r.payers!.totals.new + r.payers!.totals.repeat).toBe(r.payers!.totals.payers); // Overview new vs repeat payers
     expect(r.fleet).toMatchObject({ newUsers: 300, sends: 700, sendSuccess: 600, banned: 50, conversion: 0.1, dms: 9, revenue: 1299, payers: 3 });
     expect(r.previous).toMatchObject({ newUsers: 280, conversion: 0.1, dms: 6, revenue: 0 });
     expect(r.clients.find((c) => c.clientId === 'alpha1')).toMatchObject({ dms: 7, sends: 700, newUsers: 300 });
@@ -258,6 +259,14 @@ describe('MonitorService.fleet', () => {
     expect(notes).toContain('conversion unavailable: operation exceeded time limit');
   });
 
+  it('payers (Overview): a failed today read blanks them only for a range that ends today (review 2026-12-24)', async () => {
+    const { svc } = build((n) => (n === 'pay_today' ? undefined : defaultPg(n)), defaultMongo);
+    const closed = await svc.buildFleet('7d', NOW);
+    expect(closed.payers).not.toBeNull();
+    expect(closed.payers!.totals.new + closed.payers!.totals.repeat).toBe(closed.payers!.totals.payers);
+    expect((await svc.buildFleet('today', NOW)).payers).toBeNull();
+  });
+
   it('failures are not cached: the next request retries the failed part only', async () => {
     let fail = true;
     const { svc, pgNames } = build((n) => (n === 'pay_today' && fail ? undefined : defaultPg(n)), defaultMongo);
@@ -292,7 +301,7 @@ describe('MonitorService caching: closed-day history vs today', () => {
     now = NOW + 59_000;
     const hit = await svc.fleet('today');
     expect(hit.cache).toMatchObject({ history: 'hit', today: 'hit', ageSec: 59 });
-    expect(pgNames.length).toBe(5); // pay_hist, pay_today, dm_rows_yday, dm_rows_today, sends_live: nothing reloaded
+    expect(pgNames.length).toBe(6); // pay_hist, paid_before, pay_today, dm_rows_yday, dm_rows_today, sends_live: nothing reloaded
     now = NOW + 61_000;
     const stale = await svc.fleet('today');
     expect(stale.cache).toMatchObject({ history: 'hit', today: 'stale', ageSec: 61 });
@@ -302,6 +311,7 @@ describe('MonitorService caching: closed-day history vs today', () => {
     expect(count(pgNames, 'sends_live')).toBe(2);
     expect(count(pgNames, 'dm_rows_today')).toBe(2);
     expect(count(pgNames, 'pay_hist')).toBe(1);
+    expect(count(pgNames, 'paid_before')).toBe(1); // history part: once per IST day
     expect(count(pgNames, 'dm_rows_yday')).toBe(1);
     const fresh = await svc.fleet('today');
     expect(fresh.cache).toMatchObject({ history: 'hit', today: 'hit', ageSec: 0 });
@@ -626,7 +636,7 @@ describe('MonitorService.client', () => {
       { bucket: '300-499', count: 0, revenue: 0 },
       { bucket: '500-999', count: 0, revenue: 0 },
     ]);
-    expect(r.distributions.repeat).toEqual({ oneTime: 0, repeat: 1, repeatRevenueShare: 1 });
+    expect(r.distributions.repeat).toBeUndefined(); // superseded by funnel.payers (first-ever definition)
     // closed days (4 under 10 min) + today (1 under 10 min, 1 at 30m-2h)
     expect(r.distributions.timeToFirstPay.slice(0, 3)).toEqual([
       { bucket: '<10m', count: 5 },
@@ -726,7 +736,7 @@ describe('MonitorService.fleetDetail', () => {
     expect(r.daily[6]).toMatchObject({ date: '2026-10-28', revenue: 350, payers: 2, newUsers: 20, conversion: 0.0545, sends: 50, dms: 9 });
     expect(r.daily[5]).toMatchObject({ date: '2026-10-27', revenue: 50, dms: 8 });
     expect(r.hourly.today[15]).toEqual({ hour: 15, revenue: 350, payers: 2, newUsers: 40, sends: 13 });
-    expect(r.distributions.repeat).toEqual({ oneTime: 1, repeat: 1, repeatRevenueShare: 0.5 });
+    expect(r.distributions.repeat).toBeUndefined();
     // one mobile moved alpha1 → beta1 today: summed, owner = client on its last day
     expect(r.mobiles).toEqual([
       { mobile: '••••1234', clientId: 'beta1', newUsers: 9, sends: 5, sendSuccess: 5, banned: 0, dms: 0, firstDay: '2026-10-22', lastDay: '2026-10-28', family: null },

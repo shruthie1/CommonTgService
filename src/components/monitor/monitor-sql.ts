@@ -42,17 +42,32 @@ function q(name: string, sql: string, params: unknown[]): SqlQuery {
  */
 export function paymentRowsSql(name: 'pay_hist' | 'pay_today', start: number, end?: number): SqlQuery {
   const params: unknown[] = [iso(start)];
-  let range = 'ts >= $1::timestamptz';
+  let range = 'o.ts >= $1::timestamptz';
   if (end !== undefined) {
     params.push(iso(end));
-    range += ' AND ts < $2::timestamptz';
+    range += ' AND o.ts < $2::timestamptz';
   }
   return q(
     name,
-    `SELECT client_id, ts, chat_id, amount, owner_amount, cheat_flagged
-FROM payment_event_owner
-WHERE ${range} AND amount > 0`,
+    `SELECT o.client_id, o.ts, o.chat_id, o.amount, o.owner_amount, o.cheat_flagged, (p.mobile = 'web') AS web
+FROM payment_event_owner o
+JOIN payment_event p ON p.id = o.id
+WHERE ${range} AND o.amount > 0`,
     params,
+  );
+}
+
+/**
+ * Chats with a clean credit (under ₹1,000, not fake-marked) before `before`: their first payment is older than the
+ * credit rows the monitor keeps (new vs repeat payers, monitor-payers.ts). The view drops voided rows.
+ * chat_id never leaves the service.
+ */
+export function paidBeforeSql(before: number): SqlQuery {
+  return q(
+    'paid_before',
+    `SELECT DISTINCT chat_id FROM payment_event_owner
+WHERE ts < $1::timestamptz AND amount > 0 AND amount < 1000 AND NOT cheat_flagged`,
+    [iso(before)],
   );
 }
 

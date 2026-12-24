@@ -130,4 +130,16 @@ describe('payment health report', () => {
         expect(tbl.rows).toHaveLength(8);
         expect(msg.fields!.find((f) => f.label === 'Missing rows')?.value).toBe('12 · ₹600');
     });
+
+    it('revenue and payers: one field, first in the existing message; absent when not computed', () => {
+        const line = 'Revenue ₹11,013 (gross ₹11,463) · 164 payments · 104 payers: 80 new, 24 repeat · 7-day avg repeat 27';
+        const r = { ...buildReport({ day: DAY, proofs: [], pgRows: [], processes: null }), payers: line };
+        const msg = formatReport(r);
+        expect(msg.fields![0]).toEqual({ label: 'Revenue and payers', value: line, code: false });
+        expect(msg.title).toBe('Payment health 2026-11-10');
+        expect(msg.tables).toEqual([]);
+        const without = formatReport(buildReport({ day: DAY, proofs: [], pgRows: [], processes: null }));
+        expect(without.fields!.some((f) => f.label === 'Revenue and payers')).toBe(false);
+        expect(msg.fields!.length).toBe(without.fields!.length + 1);
+    });
 });

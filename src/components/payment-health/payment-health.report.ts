@@ -81,6 +81,8 @@ export interface PaymentHealthReport {
     holds: { total: number; open: number; byReason: Array<[string, number]> };
     fakes: { total: number; byReason: Array<[string, number]> };
     builds: BuildCheck;
+    /** Revenue and new/repeat payers line (monitor-payers.ts payersReportLine), or 'skipped: <reason>'. */
+    payers?: string;
 }
 
 /** IST day containing `now` shifted by `offsetDays`. */
@@ -235,6 +237,7 @@ export function needsLook(r: PaymentHealthReport): boolean {
 export function formatReport(r: PaymentHealthReport): RichNotificationInput {
     const c = r.reconcile;
     const fields: Array<{ label: string; value: string; code?: boolean }> = [];
+    if (r.payers) fields.push({ label: 'Revenue and payers', value: r.payers, code: false });
     if (c) {
         fields.push({ label: 'Credited', value: `${c.credited.count} · ${inr(c.credited.amount)}`, code: false });
         fields.push({ label: 'Revenue rows', value: `${c.rows.count} · ${inr(c.rows.amount)}`, code: false });

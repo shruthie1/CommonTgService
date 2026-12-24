@@ -96,11 +96,11 @@ describe('monitor SQL builders', () => {
   it('payments: raw credit rows with client_id, bounded history / open-ended today', () => {
     const h = paymentRowsSql('pay_hist', start, today0);
     expect(h.sql).toContain('FROM payment_event_owner');
-    expect(h.sql).toContain('client_id, ts, chat_id, amount, owner_amount, cheat_flagged');
-    expect(h.sql).toContain('ts >= $1::timestamptz AND ts < $2::timestamptz AND amount > 0');
+    expect(h.sql).toContain("o.client_id, o.ts, o.chat_id, o.amount, o.owner_amount, o.cheat_flagged, (p.mobile = 'web') AS web");
+    expect(h.sql).toContain('o.ts >= $1::timestamptz AND o.ts < $2::timestamptz AND o.amount > 0');
     expect(h.params).toEqual(['2026-09-28T18:30:00.000Z', '2026-10-27T18:30:00.000Z']);
     const t = paymentRowsSql('pay_today', today0);
-    expect(t.sql).toContain('WHERE ts >= $1::timestamptz AND amount > 0');
+    expect(t.sql).toContain('WHERE o.ts >= $1::timestamptz AND o.amount > 0');
     expect(t.params).toEqual(['2026-10-27T18:30:00.000Z']);
   });
 

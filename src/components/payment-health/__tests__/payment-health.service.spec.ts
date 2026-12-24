@@ -10,8 +10,16 @@ function make(opts: { pgRows?: any[] | null; heartbeats?: Record<string, unknown
     const find = jest.fn(() => ({ toArray: async () => proofs }));
     const model = { collection: { find } } as any;
     const pg = {
-        query: jest.fn(async (_sql: string, _p: unknown[], onError?: (e: any) => void) => {
+        query: jest.fn(async (sql: string, _p: unknown[], onError?: (e: any) => void) => {
             if (opts.pgRows === null) { onError?.({ kind: 'query', message: 'boom' }); return undefined; }
+            if (sql.includes('monitor.paid_before')) return [{ chat_id: '9' }];
+            if (sql.includes('monitor.pay_hist')) {
+                return [
+                    { client_id: 'k1', ts: new Date(from + 3600_000), chat_id: '1', amount: 40, owner_amount: 40, cheat_flagged: false, web: false },
+                    { client_id: 'k1', ts: new Date(from + 7200_000), chat_id: '9', amount: 60, owner_amount: 60, cheat_flagged: false, web: true },
+                    { client_id: 'k1', ts: new Date(from - 86_400_000), chat_id: '9', amount: 50, owner_amount: 50, cheat_flagged: false, web: false },
+                ];
+            }
             return opts.pgRows ?? [{ id: '7', t: String(from + 3600_000 + 1000), chat_id: '1', client_id: 'k1', amount: 40, source: 'screenshot', voided: false, void_proof_id: null }];
         }),
     } as any;
@@ -40,8 +48,11 @@ describe('PaymentHealthService', () => {
         expect(r.day).toBe('2026-11-10');
         const filter = (find.mock.calls[0] as any[])[0];
         expect(filter.createdAt.$gte.toISOString()).toBe(new Date(from - 48 * 3600_000 - 15 * 60_000).toISOString());
-        expect(pg.query).toHaveBeenCalledTimes(1);
+        expect(pg.query).toHaveBeenCalledTimes(3); // reconcile rows + the payers line (credit rows, chats paid before)
         expect(pg.query.mock.calls[0][0]).toMatch(/^\s*SELECT/);
+        for (const c of pg.query.mock.calls) expect(c[0]).toMatch(/^\s*(\/\*[^*]*\*\/\s*)?SELECT/);
+        expect(pg.query.mock.calls[1][1]).toEqual([new Date(from - 7 * 86_400_000).toISOString(), new Date(from + 86_400_000).toISOString()]);
+        expect(r.payers).toBe('Revenue ₹100 (gross ₹100) · 2 payments · 2 payers: 1 new, 1 repeat · 7-day avg repeat 0');
         expect(pg.query.mock.calls[0][1]).toEqual([from - 15 * 60_000, from + 86_400_000 + 15 * 60_000]);
         expect(redis.mget).toHaveBeenCalledWith(['heartbeat::tg-aut::k1', 'heartbeat::tg-aut::k2', 'heartbeat::tg-aut::dead']);
         expect(r.reconcile!.credited).toEqual({ count: 1, amount: 40 });
@@ -55,6 +66,7 @@ describe('PaymentHealthService', () => {
         const r = await service.compute('2026-11-10', NOW);
         expect(r.reconcile).toBeNull();
         expect(r.pgError).toBe('query: boom');
+        expect(r.payers).toBe('skipped: query: boom');
         expect(r.builds.skipped).toMatch(/redis down/);
         expect(r.holds.total).toBe(0);
     });

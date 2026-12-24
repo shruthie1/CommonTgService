@@ -17,6 +17,8 @@ export interface PayRow {
   owner_amount: number | string;
   /** payment_event_owner.cheat_flagged: since 2026-11-02 = operator fake-payment mark (payment_event.is_fake on any row of the chat), not the cheatCount score. */
   cheat_flagged: boolean | null;
+  /** payment_event.mobile = 'web' (browser payment); absent on older readers = Telegram. */
+  web?: boolean | null;
 }
 
 export interface Credit {
@@ -29,6 +31,8 @@ export interface Credit {
   gross: number;
   /** counts as a payer: under ₹1,000 and not fake-marked */
   clean: boolean;
+  /** browser (web) payment (payment_event.mobile = 'web'); false or absent = Telegram */
+  web?: boolean;
 }
 
 export function toCredit(r: PayRow): Credit {
@@ -42,6 +46,7 @@ export function toCredit(r: PayRow): Credit {
     gross: amount,
     revenue: under ? num(r.owner_amount) : 0,
     clean: under && r.cheat_flagged !== true,
+    web: r.web === true,
   };
 }
 

@@ -253,6 +253,7 @@ describe('WebChatService', () => {
         {
           $inc: { callCredits: -1 },
           $set: { lastSeenAt: expect.any(Date) },
+          $min: { firstShowAt: expect.any(Date) },
         },
         { new: true, lean: true },
       );

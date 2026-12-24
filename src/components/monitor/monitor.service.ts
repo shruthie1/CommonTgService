@@ -31,6 +31,8 @@ import {
   sumDmsDays,
   toCredit,
 } from './monitor-merge';
+import { firstDays, FleetPayers, fleetPayers, payersBlock } from './monitor-payers';
+import { WebProofRow, WebUserRow, webFunnelBlock, webFunnelUnavailable } from './monitor-web-funnel';
 import {
   ByFamily,
   byFamily,
@@ -113,6 +115,7 @@ import {
   attributionDailySql,
   deadChannelsSql,
   paidOriginSql,
+  paidBeforeSql,
   paymentRowsSql,
   upiPaymentRowsSql,
   restMobilesSql,
@@ -485,6 +488,8 @@ export interface FleetResponse {
   /** from..to responses only (stripped from legacy period responses) */
   rangeKind?: RangeKind;
   clientsDaily?: ClientDay[];
+  /** New and repeat payers (monitor-payers.ts fleetPayers); null when the credits or paid_before part failed. */
+  payers?: FleetPayers | null;
 }
 
 export interface ClientMeta {
@@ -978,6 +983,58 @@ export class MonitorService implements OnModuleInit, OnModuleDestroy {
     }).then((l) => ({ asOf: l.asOf, rows: l.value }));
   }
 
+  /** Chats with a clean credit before the history window (new vs repeat payers). History part, one read per IST day. */
+  private paidBefore(ctx: Ctx): Promise<string[]> {
+    return this.part<string[]>(ctx, 'history', 'paid_before', async (now, t, bg) => {
+      const rows = await this.pgRows<{ chat_id: string }>(paidBeforeSql(this.historyStart(istDate(now))), t, bg);
+      return rows.map((r) => String(r.chat_id));
+    }).then((l) => l.value);
+  }
+
+  /**
+   * webChatUsers first opened since the history start (fleet-wide; filtered in memory). Projection only: the
+   * visitor id stays in memory for distinct counts and never reaches a response. Today part (fresh like pay_today).
+   */
+  private webUsers(ctx: Ctx): Promise<WebUserRow[]> {
+    return this.part<WebUserRow[]>(ctx, 'today', 'web_users', async (now, t) => {
+      const since = new Date(this.historyStart(istDate(now)));
+      const rows = await this.mongoFind<any>(
+        'webChatUsers',
+        // only the cohort matters (opened in the history window); one field keeps an index option simple
+        { funnelOpenedAt: { $gte: since } },
+        { _id: 0, webUserId: 1, clientId: 1, funnelOpenedAt: 1, funnelFirstMessageAt: 1, funnelPaymentPromptAt: 1, firstShowAt: 1 },
+        'mongo.web_users',
+        t,
+      );
+      const ms = (d: unknown) => (d instanceof Date ? d.getTime() : d ? new Date(d as string).getTime() || null : null);
+      return rows.map((r) => ({
+        u: String(r.webUserId ?? ''),
+        c: r.clientId ? String(r.clientId).toLowerCase() : null,
+        opened: ms(r.funnelOpenedAt),
+        firstMessage: ms(r.funnelFirstMessageAt),
+        paymentPrompt: ms(r.funnelPaymentPromptAt),
+        firstShow: ms(r.firstShowAt),
+      }));
+    }).then((l) => l.value);
+  }
+
+  /** Web payment screenshots (paymentProofs chatId web_*) since the history start; uses the chatId-prefixed key index. */
+  private webProofs(ctx: Ctx): Promise<WebProofRow[]> {
+    return this.part<WebProofRow[]>(ctx, 'today', 'web_proofs', async (now, t) => {
+      const since = new Date(this.historyStart(istDate(now)));
+      const rows = await this.mongoFind<any>(
+        'paymentProofs',
+        { chatId: { $regex: '^web_' }, createdAt: { $gte: since } },
+        { _id: 0, chatId: 1, clientId: 1, createdAt: 1 },
+        'mongo.web_proofs',
+        t,
+      );
+      return rows
+        .map((r) => ({ chat: String(r.chatId), c: r.clientId ? String(r.clientId).toLowerCase() : null, ms: new Date(r.createdAt).getTime() }))
+        .filter((r) => Number.isFinite(r.ms));
+    }).then((l) => l.value);
+  }
+
   private dcHist(ctx: Ctx): Promise<DailyClientRow[]> {
     return this.part<DailyClientRow[]>(ctx, 'history', 'dc_hist', (now, t, bg) => {
       const today = istDate(now);
@@ -1231,6 +1288,8 @@ export class MonitorService implements OnModuleInit, OnModuleDestroy {
     const closedTo = mixed ? yday : w.range.to;
     const prevCovered = w.prevRange.from >= addDays(w.today, -HISTORY_DAYS);
 
+    // New vs repeat payers for the Overview (monitor-payers.ts fleetPayers): one extra read per IST day.
+    const paidBeforeP = this.section('paid_before', ctx, () => this.paidBefore(ctx));
     const [meta, payH, payT, dcH, dcT, dmsH, dmY, dmT, live, cohH, cohT, cohY, pool, sendsYH, cohYH] = await Promise.all([
       this.section('clients', ctx, () => this.clientMeta(ctx)),
       this.section('revenue', ctx, () => this.payHist(ctx)),
@@ -1468,6 +1527,11 @@ export class MonitorService implements OnModuleInit, OnModuleDestroy {
     }
     if (!prevCovered) notes.push(`previous is null: ${w.prevRange.from} is before the ${HISTORY_DAYS}-day history the monitor keeps.`);
     const extras = this.fleetExtras(w, [...ids], curEnd, { payH, payT, dcH, dcT, dmsH, dmY, dmT, live, cohH, cohT, sendsYH, cohYH }, notes);
+    const paidBefore = await paidBeforeP;
+    // a closed range needs no today credits: a failed today read must not blank its payers
+    const payersFleet = payH && paidBefore && (w.range.to !== w.today || payT)
+      ? fleetPayers({ credits: payT ? [...payH, ...payT.rows.filter((c) => c.ms < payT.asOf)] : payH, before: paidBefore, range: w.range, today: w.today, asOf: payT?.asOf ?? now })
+      : null;
     return {
       generatedAt: new Date(now).toISOString(),
       period,
@@ -1480,6 +1544,7 @@ export class MonitorService implements OnModuleInit, OnModuleDestroy {
       timingsMs: ctx.timings,
       cache: ctx.cache(Date.now()),
       rangeKind: w.kind,
+      payers: payersFleet,
       ...extras,
     };
   }
@@ -1781,28 +1846,6 @@ export class MonitorService implements OnModuleInit, OnModuleDestroy {
           return { hour, revenue: hc.reduce((s, c) => s + c.revenue, 0), payers: new Set(hc.map((c) => c.chat)).size };
         })
       : null;
-    let repeat: { oneTime: number; repeat: number; repeatRevenueShare: number | null } | null = null;
-    if (inRange) {
-      const byChat = new Map<string, { days: Set<string>; revenue: number }>();
-      for (const c of clean) {
-        const e = byChat.get(c.chat) ?? { days: new Set<string>(), revenue: 0 };
-        e.days.add(istDate(c.ms));
-        e.revenue += c.revenue;
-        byChat.set(c.chat, e);
-      }
-      let one = 0;
-      let rep = 0;
-      let repRev = 0;
-      let totRev = 0;
-      for (const e of byChat.values()) {
-        totRev += e.revenue;
-        if (e.days.size > 1) {
-          rep += 1;
-          repRev += e.revenue;
-        } else one += 1;
-      }
-      repeat = { oneTime: one, repeat: rep, repeatRevenueShare: ratio(repRev, totRev) };
-    }
     let timeToFirstPay: Array<{ bucket: string; count: number }> | null = null;
     if (ttfp) {
       const m = mapTtfp(ttfp);
@@ -1881,7 +1924,7 @@ export class MonitorService implements OnModuleInit, OnModuleDestroy {
       summary,
       daily,
       hourly: !rw || withToday ? { today: hourly(today), yesterday: hourly(yday) } : null,
-      distributions: { amount, hourOfDay, timeToFirstPay, repeat },
+      distributions: { amount, hourOfDay, timeToFirstPay },
       mobiles,
       channels,
       ...(fleetScope ? { deadChannels: dead } : {}),
@@ -2716,6 +2759,11 @@ export class MonitorService implements OnModuleInit, OnModuleDestroy {
       : `${client ? `client:${client}` : 'detail:all'}:r:${w.range.from}:${w.range.to}`;
     const routed = await this.section('routed_columns', ctx, () => this.routedColumns(ctx));
     const routedCols = routed?.client ?? [];
+    // New vs repeat payers (monitor-payers.ts): started with the other parts, read once per IST day.
+    const paidBeforeP = this.section('paid_before', ctx, () => this.paidBefore(ctx));
+    // Web chat funnel (monitor-web-funnel.ts): Mongo reads started with the other parts; a failure only blanks the block.
+    const webUsersP = this.section('web_funnel', ctx, () => this.webUsers(ctx));
+    const webProofsP = this.section('web_funnel', ctx, () => this.webProofs(ctx));
     const [fleet, payH, payT, origin, dmsH, dmY, dmT, dcH, dcT, routedRows, routedToday, detail, attribRows] = await Promise.all([
       this.section('summary', ctx, () => this.snap<FleetResponse>(fleetPage, false)),
       this.section('revenue', ctx, () => this.payHist(ctx)),
@@ -2731,6 +2779,31 @@ export class MonitorService implements OnModuleInit, OnModuleDestroy {
       byDay ? this.section('detail', ctx, () => this.snap<any>(detailPage, false)) : null,
       byDay ? this.section('attribution_daily', ctx, () => this.attributionDaily(ctx)) : null,
     ]);
+    // today's credits are needed for a range that ends today (same-time cut)
+    const paidBefore = await paidBeforeP;
+    const payersOut = payH && paidBefore && (!withToday || payT)
+      ? payersBlock({
+          credits: payT ? [...payH, ...payT.rows.filter((c) => c.ms < payT.asOf)] : payH,
+          before: paidBefore,
+          range: w.range,
+          today: w.today,
+          asOf: payT?.asOf ?? now,
+          client,
+        })
+      : null;
+    const [webUsers, webProofs] = await Promise.all([webUsersP, webProofsP]);
+    const webCredits = payT ? [...(payH ?? []), ...payT.rows.filter((c) => c.ms < payT.asOf)] : payH;
+    const webFunnelOut = webUsers && webProofs && webCredits && paidBefore && (!withToday || payT)
+      ? webFunnelBlock({
+          users: webUsers,
+          proofs: webProofs,
+          credits: webCredits,
+          first: firstDays(webCredits, paidBefore),
+          range: w.range,
+          client,
+          asOf: payT?.asOf ?? now,
+        })
+      : webFunnelUnavailable(w.range);
     if (fleet) ctx.merge(fleet.cache, Date.now());
     if (detail) ctx.merge(detail.cache, Date.now());
     const inScope = (c: string | null) => client === null || c === client;
@@ -2856,7 +2929,7 @@ export class MonitorService implements OnModuleInit, OnModuleDestroy {
     if (!routedCols.includes('routes_sent')) notes.push('routed: history starts when counters ship (daily_client route columns not present yet).');
     if (routedCols.includes('routes_sent') && !routedCols.includes('routed_users')) notes.push('routed.routedUsers/reachRate/reachAlert: null until daily_client has the routed_users column (analytics upgrade 2026-10-30).');
     if (routedCols.includes('routed_users')) notes.push(`routed.reachRate = routedReached / routedUsers (users first routed per IST day per promote mobile); reachPerRouteMessage = routedReached / routesSent; reachAlert = routedUsers >= ${REACH_ALERT.MIN_USERS} and reachRate < ${REACH_ALERT.MAX_RATE}.`);
-    if (intraday) notes.push('timeToFirstPay / repeat are 7d/30d only (null for today); payer origins refresh every 10 min.');
+    if (intraday) notes.push('timeToFirstPay is 7d/30d only (null for today); payer origins refresh every 10 min.');
     if (client !== null && fleet && !fleet.clients.some((c) => c.clientId === client)) notes.push(`clientId ${client} has no row in /monitor/fleet for ${period ?? `${w.range.from}..${w.range.to}`}.`);
     if (mixed) notes.push(`range ends today (partial): previous payers/revenue by origin stop at the same time on ${w.prevRange.to}; previous DMs count whole days.`);
     if (!prevCovered) notes.push(`previous is null: ${w.prevRange.from} is before the ${HISTORY_DAYS}-day history the monitor keeps.`);
@@ -2877,7 +2950,8 @@ export class MonitorService implements OnModuleInit, OnModuleDestroy {
       clients,
       daily,
       ttfp: detail?.distributions?.timeToFirstPay ?? null,
-      repeat: detail?.distributions?.repeat ?? null,
+      payers: payersOut,
+      webFunnel: webFunnelOut,
       ...(fleetBlock ? { fleet: fleetBlock } : {}),
       attribution,
       paymentOverlaps: overlaps,

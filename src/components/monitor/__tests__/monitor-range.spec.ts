@@ -21,8 +21,12 @@ beforeEach(() => {
   jest.spyOn(Date, 'now').mockReturnValue(NOW);
 });
 
-/** Fields added after the golden (additive only, 2026-11-15 enrichments). Any other new key fails the golden test. */
-const ADDED_KEYS = new Set(['deadChannels', 'attribution', 'paymentOverlaps', 'rest', 'previous']);
+/**
+ * Fields added after the golden (additive only, 2026-11-15 enrichments; funnel `payers` 2026-12-24). Any other new key
+ * fails the golden test. Removed on purpose 2026-12-24 (owner: one repeat-payer definition): distributions.repeat and
+ * funnel.repeat (2+ days inside the range; only reader was the tg-chats Users page), superseded by funnel.payers.
+ */
+const ADDED_KEYS = new Set(['deadChannels', 'attribution', 'paymentOverlaps', 'rest', 'previous', 'payers', 'webFunnel']);
 
 /**
  * `got` projected onto the golden's shape: keys the golden lacks are dropped (each must be in ADDED_KEYS and

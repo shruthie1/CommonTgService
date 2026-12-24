@@ -26,6 +26,20 @@ export interface UpsertWebChatStateDto {
   stage?: string;
   linkedMobile?: string;
   watchedVideos?: number[];
+  /** Web chat funnel step the browser saw. Unknown values are ignored. */
+  funnelStep?: string;
+}
+
+/** Browser funnel steps and the field that keeps the first time each happened. */
+export const WEB_CHAT_FUNNEL_FIELDS: Readonly<Record<string, string>> = Object.freeze({
+  opened: 'funnelOpenedAt',
+  first_message: 'funnelFirstMessageAt',
+  payment_prompt: 'funnelPaymentPromptAt',
+});
+
+export function funnelFieldOf(step: unknown): string | undefined {
+  if (typeof step !== 'string') return undefined;
+  return Object.prototype.hasOwnProperty.call(WEB_CHAT_FUNNEL_FIELDS, step) ? WEB_CHAT_FUNNEL_FIELDS[step] : undefined;
 }
 
 export interface ConsumeWebChatCreditDto {
@@ -94,9 +108,10 @@ export class WebChatService {
     const normalizedWebUserId = this.requireNonEmpty(dto?.webUserId, 'webUserId');
     const normalizedClientId = this.requireNonEmpty(dto?.clientId, 'clientId').toLowerCase();
 
+    const now = new Date();
     const setFields: Record<string, unknown> = {
       webChatId: webChatIdOf(normalizedWebUserId),
-      lastSeenAt: new Date(),
+      lastSeenAt: now,
     };
     const setOnInsertFields: Record<string, unknown> = {
       webUserId: normalizedWebUserId,
@@ -135,6 +150,11 @@ export class WebChatService {
     } else {
       setOnInsertFields.watchedVideos = [];
     }
+    // $min keeps the first time: a repeat or a retry of the same step never moves it.
+    const funnelField = funnelFieldOf(dto.funnelStep);
+    if (funnelField) {
+      updateDoc.$min = { [funnelField]: now };
+    }
 
     const updated = await this.webChatUserModel
       .findOneAndUpdate(
@@ -160,6 +180,7 @@ export class WebChatService {
   async consumeCredit(dto: ConsumeWebChatCreditDto): Promise<ConsumeWebChatCreditResult> {
     const normalizedWebUserId = this.requireNonEmpty(dto?.webUserId, 'webUserId');
     const normalizedClientId = this.requireNonEmpty(dto?.clientId, 'clientId').toLowerCase();
+    const now = new Date();
 
     const updated = await this.webChatUserModel
       .findOneAndUpdate(
@@ -171,7 +192,8 @@ export class WebChatService {
         },
         {
           $inc: { callCredits: -1 },
-          $set: { lastSeenAt: new Date() },
+          $set: { lastSeenAt: now },
+          $min: { firstShowAt: now },
         },
         { new: true, lean: true },
       )

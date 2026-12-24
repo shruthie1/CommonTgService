@@ -78,6 +78,21 @@ export class WebChatUser {
 
   @Prop({ type: Date, default: () => new Date() })
   lastSeenAt: Date;
+
+  // Web chat funnel (2026-12-24): first time each step happened, written once with $min. No default, so old and
+  // never-tracked docs stay unchanged. Counting only: nothing reads them to grant or refuse credits or calls.
+  @Prop({ type: Date })
+  funnelOpenedAt?: Date;
+
+  @Prop({ type: Date })
+  funnelFirstMessageAt?: Date;
+
+  @Prop({ type: Date })
+  funnelPaymentPromptAt?: Date;
+
+  // First successful consume-credit (a paid show was played). Written by the server, never by the browser.
+  @Prop({ type: Date })
+  firstShowAt?: Date;
 }
 
 export const WebChatUserSchema = SchemaFactory.createForClass(WebChatUser);

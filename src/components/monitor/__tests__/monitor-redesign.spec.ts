@@ -20,7 +20,7 @@ const nameOf = (sql: string) => (sql.match(/^\/\* monitor\.([a-z_]+) \*\//) ?? [
 
 type PgHandler = (name: string, sql: string, params: unknown[]) => any[] | undefined;
 
-function build(pgH: PgHandler, mongoH: (coll: string, op: string, arg: any) => any[], redis: any) {
+function build(pgH: PgHandler, mongoH: (coll: string, op: string, arg: any, opts?: any) => any[], redis: any) {
   const calls: Array<{ name: string; sql: string; params: unknown[] }> = [];
   const pg = {
     isEnabled: () => true,
@@ -34,7 +34,7 @@ function build(pgH: PgHandler, mongoH: (coll: string, op: string, arg: any) => a
   const connection = {
     collection: (coll: string) => ({
       aggregate: (p: any) => ({ toArray: async () => mongoH(coll, 'aggregate', p) }),
-      find: (f: any) => ({ toArray: async () => mongoH(coll, 'find', f) }),
+      find: (f: any, o?: any) => ({ toArray: async () => mongoH(coll, 'find', f, o) }),
     }),
   };
   const svc = new MonitorService(pg as any, connection as any, redis);
@@ -510,6 +510,107 @@ describe('P3 GET /monitor/funnel (service)', () => {
     expect(calls.filter((c) => c.name === 'paid_origin')).toHaveLength(1);
     expect(calls.some((c) => c.name.startsWith('routed_') && c.name !== 'routed_columns')).toBe(false);
     expect(JSON.stringify(r)).not.toContain('"c6"');
+  });
+
+  it('payers block (2026-12-24): reuses the cached credit rows; new + repeat = payers = the funnel payers tile', async () => {
+    const { svc, calls } = build(pgHist, mongo, pipelineRedis());
+    const r = await svc.funnel('7d', null);
+    expect(r.repeat).toBeUndefined(); // old 2+-days-in-range definition removed
+    expect(r.payers.totals.payers).toBe(r.totals.payers);
+    expect(r.payers.totals.new + r.payers.totals.repeat).toBe(r.payers.totals.payers);
+    expect(r.payers.totals.owner).toBe(r.totals.revenue);
+    expect(r.payers.days).toHaveLength(7);
+    for (const d of r.payers.days) expect(d.all.new + d.all.repeat).toBe(d.all.payers);
+    expect(r.payers.sameTimeCut).toBeNull(); // closed range
+    expect(calls.filter((c) => c.name === 'paid_before')).toHaveLength(1);
+    expect(calls.filter((c) => c.name === 'pay_hist')).toHaveLength(1);
+  });
+
+  describe('web chat funnel block (2026-12-24)', () => {
+    const at = (s: string) => new Date(s);
+    // range 2026-10-21..2026-10-27 (7 closed IST days before NOW)
+    // chat id = webChatIdOf(webUserId): visitor-u1 -> web_visitor_u1
+    const WEB_USERS = [
+      { webUserId: 'visitor-u1', clientId: 'alpha1', funnelOpenedAt: at('2026-10-22T05:00:00Z'), funnelFirstMessageAt: at('2026-10-22T05:01:00Z'), funnelPaymentPromptAt: at('2026-10-23T06:00:00Z') },
+      { webUserId: 'visitor-u1', clientId: 'beta1', funnelOpenedAt: at('2026-10-24T06:00:00Z') }, // same visitor, other client
+      { webUserId: 'visitor-u2', clientId: 'alpha1', funnelOpenedAt: at('2026-10-27T18:29:59Z'), firstShowAt: at('2026-10-25T10:00:00Z') }, // 23:59:59 IST 27 Oct: in
+      { webUserId: 'visitor-u3', clientId: 'alpha1', funnelOpenedAt: at('2026-10-27T18:30:00Z') }, // 00:00 IST 28 Oct: out
+      { webUserId: 'visitor-u4', clientId: 'alpha1', funnelOpenedAt: at('2026-10-15T05:00:00Z') }, // opened before the range
+    ];
+    const WEB_PROOFS = [
+      { chatId: 'web_visitor_u1', clientId: 'alpha1', createdAt: at('2026-10-22T07:00:00Z') },
+      { chatId: 'web_visitor_u1', clientId: 'alpha1', createdAt: at('2026-10-22T07:05:00Z') },
+      { chatId: 'web_visitor_u1', clientId: 'beta1', createdAt: at('2026-10-24T07:00:00Z') },
+      { chatId: 'web_visitor_u4', clientId: 'alpha1', createdAt: at('2026-10-23T07:00:00Z') }, // u4 opened before the range: out
+      { chatId: 'web_visitor_u3', clientId: 'alpha1', createdAt: at('2026-10-26T07:00:00Z') }, // u3 opened after the range: out
+    ];
+    const WEB_PAY = [
+      { client_id: 'alpha1', ts: ts('2026-10-22T12:00:00'), chat_id: 'web_visitor_u1', amount: 50, owner_amount: 50, cheat_flagged: false, web: true },
+      { client_id: 'alpha1', ts: ts('2026-10-25T12:00:00'), chat_id: 'web_visitor_u1', amount: 100, owner_amount: 100, cheat_flagged: false, web: true }, // later day: paid again
+      { client_id: 'beta1', ts: ts('2026-10-24T12:00:00'), chat_id: 'web_visitor_u1', amount: 50, owner_amount: 0, cheat_flagged: true, web: true }, // fake-marked: not counted
+      { client_id: 'alpha1', ts: ts('2026-10-23T12:00:00'), chat_id: 'web_visitor_u4', amount: 100, owner_amount: 100, cheat_flagged: false, web: true }, // opened before the range, pays inside: out
+      { client_id: 'alpha1', ts: ts('2026-10-28T02:00:00'), chat_id: 'web_visitor_u2', amount: 50, owner_amount: 50, cheat_flagged: false, web: true }, // after the range end: out
+    ];
+    const pgWeb = (n: string, sql: string, p: unknown[]) => (n === 'pay_hist' ? [...(pgHist(n) ?? []), ...WEB_PAY] : pgHist(n));
+    const finds: Array<{ coll: string; filter: any; opts: any }> = [];
+    const mongoWeb = (coll: string, op: string, arg: any, opts?: any) => {
+      if (coll === 'webChatUsers') { finds.push({ coll, filter: arg, opts }); return WEB_USERS; }
+      if (coll === 'paymentProofs') { finds.push({ coll, filter: arg, opts }); return WEB_PROOFS; }
+      return mongo(coll, op, arg);
+    };
+    beforeEach(() => { finds.length = 0; });
+
+    it('one cohort: every step counts only visitors who opened in the range, up to the range end; no ids out', async () => {
+      const { svc } = build(pgWeb, mongoWeb, pipelineRedis());
+      const r = await svc.funnel('7d', null);
+      const by = Object.fromEntries(r.webFunnel.steps.map((s: any) => [s.key, s]));
+      expect(r.webFunnel).toMatchObject({ available: true, cohort: 'opened_in_range', stepsUntil: 'range_end' });
+      expect(r.webFunnel.steps.map((s: any) => s.key)).toEqual(['opened', 'first_message', 'payment_prompt', 'uploaded', 'credited', 'watched_show', 'paid_again']);
+      expect(by.opened).toEqual({ key: 'opened', visitors: 2, trackedFrom: '2026-10-15' }); // u1 once across clients, u2; u3 is 28 Oct, u4 15 Oct
+      expect(by.first_message.visitors).toBe(1);
+      expect(by.payment_prompt.visitors).toBe(1);
+      expect(by.watched_show).toEqual({ key: 'watched_show', visitors: 1, trackedFrom: '2026-10-25' });
+      expect(by.uploaded.visitors).toBe(1); // u1 only: u4 opened before the range, u3 after it
+      expect(by.credited.visitors).toBe(1); // u1: u4 (opened before) and u2 (paid after the range end) are out
+      expect(by.paid_again.visitors).toBe(1);
+      expect(by.credited.trackedFrom).toBe('2026-12-16');
+      for (const s of r.webFunnel.steps) expect(s.visitors).toBeLessThanOrEqual(by.opened.visitors);
+      const json = JSON.stringify(r.webFunnel);
+      for (const id of ['visitor-u', 'web_visitor']) expect(json).not.toContain(id);
+      // projection only; the cohort read filters on funnelOpenedAt alone; uploads use the chatId-prefixed key index
+      const users = finds.find((f) => f.coll === 'webChatUsers')!;
+      expect(Object.keys(users.filter)).toEqual(['funnelOpenedAt']);
+      expect(users.opts.projection).toEqual({ _id: 0, webUserId: 1, clientId: 1, funnelOpenedAt: 1, funnelFirstMessageAt: 1, funnelPaymentPromptAt: 1, firstShowAt: 1 });
+      expect(finds.find((f) => f.coll === 'paymentProofs')!.filter.chatId).toEqual({ $regex: '^web_' });
+    });
+
+    it('a visitor who opened before the range and pays inside it counts in no step', async () => {
+      const { svc } = build(pgWeb, (coll, op, arg, o) => (coll === 'webChatUsers' ? [WEB_USERS[4]] : mongoWeb(coll, op, arg, o)), pipelineRedis());
+      const r = await svc.funnel('7d', 'alpha1');
+      const by = Object.fromEntries(r.webFunnel.steps.map((s: any) => [s.key, s.visitors]));
+      expect(by).toEqual({ opened: 0, first_message: null, payment_prompt: null, uploaded: 0, credited: 0, watched_show: null, paid_again: 0 }); // untracked stamps stay null
+      expect(r.payers.totals.payers).toBeGreaterThan(0); // the payment still counts as a payer
+    });
+
+    it('client filter: that client\'s visitors only', async () => {
+      const { svc } = build(pgWeb, mongoWeb, pipelineRedis());
+      const r = await svc.funnel('7d', 'beta1');
+      const by = Object.fromEntries(r.webFunnel.steps.map((s: any) => [s.key, s.visitors]));
+      expect(by).toEqual({ opened: 1, first_message: 0, payment_prompt: 0, uploaded: 1, credited: 0, watched_show: 0, paid_again: 0 });
+    });
+
+    it('a Mongo failure marks only the block unavailable and logs it; the rest of the funnel returns', async () => {
+      const { svc } = build(pgWeb, (coll, op, arg, o) => {
+        if (coll === 'webChatUsers') throw new Error('mongo down');
+        return mongoWeb(coll, op, arg, o);
+      }, pipelineRedis());
+      const warn = jest.spyOn((svc as any).logger, 'warn');
+      const r = await svc.funnel('7d', null);
+      expect(r.webFunnel).toMatchObject({ available: false, steps: null });
+      expect(r.payers.totals.payers).toBe(r.totals.payers);
+      expect(r.notes.join(' ')).toContain('web_funnel unavailable: mongo down');
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('monitor web_funnel failed: mongo down'));
+    });
   });
 
   it('routed counters summed when the columns exist; today has no ttfp', async () => {

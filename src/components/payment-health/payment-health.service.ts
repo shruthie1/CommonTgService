@@ -5,11 +5,14 @@ import { ChannelCategory } from '../bots/channel-category.enum';
 import { tryGetBotsServiceInstance } from '../../utils/bot.service.instance';
 import type { RichNotificationInput } from '../../utils/rich-message';
 import { AnalyticsPgError, AnalyticsPgReader } from '../daily-analytics/analytics-pg.reader';
+import { PayRow, toCredit } from '../monitor/monitor-merge';
+import { payersReportLine, SAME_TIME_DAYS } from '../monitor/monitor-payers';
+import { paidBeforeSql, paymentRowsSql } from '../monitor/monitor-sql';
 import { withTimeout } from '../monitor/monitor-util';
 import { DOUBLE_CREDIT_PROJECTION, DOUBLE_CREDIT_WINDOW_MS } from '../payment-proofs/payment-proofs.double-credit';
 import { PAYMENT_PROOF_MODEL } from '../payment-proofs/schemas/payment-proof.schema';
 import {
-    HealthProof, MATCH_WINDOW_MS, PaymentHealthReport, PgPaymentRow, ProcessBuild, buildReport, formatReport, istDay, istDayRange,
+    DAY_MS, HealthProof, MATCH_WINDOW_MS, PaymentHealthReport, PgPaymentRow, ProcessBuild, buildReport, formatReport, istDay, istDayRange,
 } from './payment-health.report';
 
 /** Same ops channel as tg-aut's "User warned" / "Fake pay blocked" cards (tg-aut outbound/chat-notice.ts). */
@@ -99,6 +102,25 @@ export class PaymentHealthService {
         };
     }
 
+    /**
+     * Revenue and new/repeat payers of the day (monitor-payers.ts, the Monitor Users page definition): credit rows of the
+     * 7 days before the day and the day (the Monitor's own SQL), plus the chats that paid before them. Counts only.
+     */
+    async loadPayers(day: string): Promise<{ line: string | null; error?: string }> {
+        const { from, to } = istDayRange(day);
+        const start = from - SAME_TIME_DAYS * DAY_MS;
+        let failure: AnalyticsPgError | undefined;
+        const onError = (e: AnalyticsPgError) => { failure = e; };
+        const rowsQ = paymentRowsSql('pay_hist', start, to);
+        const beforeQ = paidBeforeSql(start);
+        const [rows, before] = await Promise.all([
+            this.pg.query<PayRow>(rowsQ.sql, rowsQ.params, onError),
+            this.pg.query<{ chat_id: string }>(beforeQ.sql, beforeQ.params, onError),
+        ]);
+        if (!rows || !before) return { line: null, error: failure ? `${failure.kind}: ${failure.message}` : 'unknown error' };
+        return { line: payersReportLine(rows.map(toCredit), before.map((r) => String(r.chat_id)), day) };
+    }
+
     /** Live tg-aut processes and their build stamp, from the heartbeats; null + reason when Redis cannot be read. */
     async loadBuilds(now: number): Promise<{ processes: ProcessBuild[] | null; skipped?: string }> {
         try {
@@ -130,8 +152,11 @@ export class PaymentHealthService {
     async compute(day?: string, now = Date.now()): Promise<PaymentHealthReport> {
         const d = day && /^\d{4}-\d{2}-\d{2}$/.test(day) ? day : istDay(now, -1);
         const { from, to } = istDayRange(d);
-        const [proofs, pg, builds] = await Promise.all([this.loadProofs(from, to), this.loadPgRows(from, to), this.loadBuilds(now)]);
-        return buildReport({ day: d, proofs, pgRows: pg.rows, pgError: pg.error, processes: builds.processes, processesSkipped: builds.skipped });
+        const [proofs, pg, builds, payers] = await Promise.all([this.loadProofs(from, to), this.loadPgRows(from, to), this.loadBuilds(now), this.loadPayers(d)]);
+        return {
+            ...buildReport({ day: d, proofs, pgRows: pg.rows, pgError: pg.error, processes: builds.processes, processesSkipped: builds.skipped }),
+            payers: payers.line ?? `skipped: ${payers.error}`,
+        };
     }
 
     /** Scheduler entry: compute yesterday and send (unless the flag is off). Returns the run outcome. */
