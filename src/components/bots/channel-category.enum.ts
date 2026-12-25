@@ -32,4 +32,6 @@ export enum ChannelCategory {
     CLIENT_PROMOTIONS_2 = 'CLIENT_PROMOTIONS_2',
     // Unwanted-photo group (tg-aut postUnwantedPhoto). Same value as tg-core's ChannelCategory.
     UNWANTED_UPDATES = 'UNWANTED_UPDATES',
+    // Private channel for encrypted Mongo backups (CMS-only; the backup script reads its active bots).
+    DB_BACKUPS = 'DB_BACKUPS',
 }

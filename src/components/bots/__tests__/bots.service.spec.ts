@@ -227,6 +227,20 @@ describe('BotsService - createBot', () => {
     expect(cached.some(b => b.token === 'unwanted_token_123456')).toBe(true);
   });
 
+  test('registers a DB_BACKUPS bot as pending_admin (category accepted by the schema)', async () => {
+    mockedAxios.get.mockResolvedValue(axiosOk());
+    const bot = await service.createBot({
+      token: 'dbbackups_token_123456',
+      category: 'DB_BACKUPS' as ChannelCategory,
+      channelId: '-100dbbackups',
+    });
+    expect(bot.category).toBe('DB_BACKUPS');
+    expect(bot.lifecycle).toBe('pending_admin');
+    expect(bot.status).toBe('inactive');
+    const cached = await service.getBots('DB_BACKUPS' as ChannelCategory);
+    expect(cached.some(b => b.token === 'dbbackups_token_123456')).toBe(true);
+  });
+
   test('throws on duplicate token', async () => {
     mockedAxios.get.mockResolvedValue(axiosOk());
     await seedBot({ token: 'dup_token_123456' });
@@ -1350,6 +1364,34 @@ describe('BotsService - validateAndReplaceBots + min-healthy top-up', () => {
     expect(bot.lifecycle).toBe('active_verified');
     expect(bot.status).toBe('active');
     expect(bot.lastAdminVerifiedAt).toBeTruthy();
+  });
+
+  test('DB_BACKUPS pending_admin bot is repaired by the same reconcile path as every category', async () => {
+    process.env.channelManagerPrimary = MANAGER.mobile;
+    wireHealthyDeps();
+    await seedBot({ category: 'DB_BACKUPS' as ChannelCategory, channelId: '-100dbbackups', status: 'inactive', lifecycle: 'pending_admin', nextRepairAt: new Date(0) });
+
+    await service.validateAndReplaceBots();
+    delete process.env.channelManagerPrimary;
+
+    const bot = await model.findOne({ category: 'DB_BACKUPS', channelId: '-100dbbackups', lifecycle: 'active_verified' });
+    expect(bot).toBeTruthy();
+    expect(bot.status).toBe('active');
+    expect(bot.lastAdminVerifiedAt).toBeTruthy();
+  });
+
+  test('DB_BACKUPS below the floor (1 live) is topped up into its own channel', async () => {
+    process.env.channelManagerPrimary = MANAGER.mobile;
+    const { telegramService } = wireHealthyDeps();
+    await seedBot({ category: 'DB_BACKUPS' as ChannelCategory, channelId: '-100dbbackups', status: 'active' });
+
+    const res = await service.validateAndReplaceBots();
+    delete process.env.channelManagerPrimary;
+
+    expect(telegramService.createBot).toHaveBeenCalled();
+    expect(res.toppedUp).toBeGreaterThanOrEqual(1);
+    const live = await model.find({ category: 'DB_BACKUPS', channelId: '-100dbbackups', lifecycle: 'active_verified' });
+    expect(live.length).toBeGreaterThanOrEqual(2);
   });
 
   test('flood during pending-admin promotion stops replacement and top-up work', async () => {

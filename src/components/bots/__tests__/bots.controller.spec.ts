@@ -209,3 +209,23 @@ describe('UNWANTED_UPDATES category (bot channel, same handling as UNVDS)', () =
     expect(values).toContain('UNWANTED_UPDATES');
   });
 });
+
+describe('DB_BACKUPS category (encrypted DB backup channel, same bot handling as every category)', () => {
+  test('reconcile-pending accepts category=DB_BACKUPS', async () => {
+    const s = makeService({ reconcilePendingAdminBotsNow: jest.fn().mockResolvedValue({ failures: [], proposedActions: [], dryRun: true }) });
+    const c = new BotsController(s as any);
+    await c.reconcilePending('1', 'DB_BACKUPS', 'true');
+    expect(s.reconcilePendingAdminBotsNow).toHaveBeenCalledWith({ dryRun: true, pendingLimit: 1, pendingCategory: 'DB_BACKUPS' });
+  });
+
+  test('POST /bots DTO validation accepts DB_BACKUPS', async () => {
+    const ok = await validate(plainToInstance(CreateBotDto, { token: 't', category: 'DB_BACKUPS', channelId: '-1001234567890' }));
+    expect(ok).toHaveLength(0);
+  });
+
+  test('existing categories keep their order (DB_BACKUPS is appended last)', () => {
+    const values = Object.values(ChannelCategory) as string[];
+    expect(values.indexOf('UNWANTED_UPDATES')).toBe(22);
+    expect(values[values.length - 1]).toBe('DB_BACKUPS');
+  });
+});
