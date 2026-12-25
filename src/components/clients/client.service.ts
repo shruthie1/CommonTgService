@@ -139,6 +139,8 @@ const SPAM_FREE_FRESH_MS = 6 * 60 * 60 * 1000;
 /** M4: the cutover's backup login: one attempt, at most 30 s (it runs while the cutover holds the pool key). */
 const CUTOVER_BACKUP_OPTS = { attempts: 1, timeoutMs: 30_000 } as const;
 const MAX_SETUP_PROBES = 3;
+/** Old-main self hide call (POST <repl>/privacy/hide): one try. tg-aut reads and writes five privacy rules. */
+const OLD_MAIN_HIDE_TIMEOUT_MS = 45_000;
 /**
  * Rows per tier scan that may run assertDistinctUserBackupSession (it may connect and create a backup session). The
  * old 10-row scan bounded this; the scan now reads SETUP_SCAN_LIMIT rows, so the checks stay at 10 per scan. Never
@@ -1553,6 +1555,9 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
       // Parked responder (tg-platform design 2026-11-05 §7.3.1, P2): before tg-aut connects the new main,
       // stop its open parking episode and wait ≤ 20 s (PARKED_PREEMPT_WAIT_MS) for any parked pass on it to let go. Never throws.
       await this.prepareNewMainForLive(clientId, newMobile);
+      // Old-main self hide (owner 2026-12-25, docs/design/2026-12-25-old-main-self-hide.md): the old main's tg-aut is
+      // still connected on it, so it hides itself before the restart. Never throws; the restart below always runs.
+      const hidByTgAut = formalities && await this.oldMainHidItself(existingClient, existingMobile);
       try {
         if (existingClient.deployKey) {
           this.logger.info(`[${clientId}] Triggering deploy restart after cutover`, { deployKeyPresent: true });
@@ -1570,7 +1575,8 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
         formalities,
         days,
       });
-      await this.handleReplacedClient(existingClient, existingMobile, formalities, returnOldToPool, days, reason, {
+      // Today's users.session formalities unless tg-aut confirmed the hide.
+      await this.handleReplacedClient(existingClient, existingMobile, formalities && !hidByTgAut, returnOldToPool, days, reason, {
         swappedAt: committedClient?.swappedAt ? new Date(committedClient.swappedAt) : null,
         persona: existingClient.dbcoll || '',
       });
@@ -1598,6 +1604,22 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
       this.telegramService.clearActiveClientSetup(newMobile);
       this.logger.debug(`[${clientId}] Cleared active setup state`, { newMobile: maskMobile(newMobile) });
     }
+  }
+
+  /**
+   * POST <repl>/privacy/hide {mobile} to the old main's tg-aut: one call, OLD_MAIN_HIDE_TIMEOUT_MS, no retry. True only
+   * for the route's JSON {hidden:true} (all five rules hold DisallowAll; AllowUsers call exceptions may remain).
+   * Anything else (hidden:false, 409, 404, nginx 5xx, timeout, no repl) is false: today's users-session formalities
+   * run. validateStatus keeps every status a plain answer (no bypass, retry or throw); fetchWithTimeout never throws.
+   * Decided on every swap, never cached.
+   */
+  private async oldMainHidItself(client: Client, oldMobile: string): Promise<boolean> {
+    const response = await fetchWithTimeout(`${client.repl}/privacy/hide`, {
+      method: 'POST', data: { mobile: oldMobile }, timeout: OLD_MAIN_HIDE_TIMEOUT_MS, validateStatus: () => true,
+    }, 0);
+    const hidden = (response?.data as { hidden?: unknown } | undefined)?.hidden === true;
+    this.logger.info(`[${client.clientId}] Old-main self hide mobile=${maskMobile(oldMobile)}: ${hidden ? 'hidden by tg-aut' : `path=users-session (status ${response?.status ?? 'none'})`}`);
+    return hidden;
   }
 
   /**
