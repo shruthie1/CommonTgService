@@ -1,6 +1,7 @@
 import { TelegramService } from '../Telegram/Telegram.service';
 import {
   BadRequestException,
+  ConflictException,
   Inject,
   Injectable,
   InternalServerErrorException,
@@ -267,6 +268,10 @@ export class UsersService {
       await this.clientsService.updateClientSession(userData.session, canonicalMobile);
     } else {
       await this.botsService.sendHtmlByCategory(ChannelCategory.ACCOUNT_LOGINS, accountLoginHtml(userData, canonicalMobile));
+      // session is no longer unique-indexed (hashed index): keep the old E11000 outcome, reject and insert nothing.
+      if (userData.session && (await this.userModel.exists({ session: userData.session }).exec())) {
+        throw new ConflictException('duplicate key: a users doc already holds this session');
+      }
       const newUser = new this.userModel(userData);
       const saved = await newUser.save();
       // When TgSignup is still holding the live MTProto client for "Yes, it's me" confirmation
@@ -854,7 +859,7 @@ export class UsersService {
       return null;
     }
 
-    // Only session is unique-indexed, but a backfill must never add a second doc for an account
+    // No field is unique-indexed (session is hashed), and a backfill must never add a second doc for an account
     // that already exists under any of mobile/tgId/session — check all three before inserting.
     const conflictQuery = { $or: [{ mobile: canonicalMobile }, { tgId }, { session }] };
     try {
@@ -892,11 +897,21 @@ export class UsersService {
     if (updateData.mobile !== undefined) {
       updateData.mobile = this.canonicalMobile(updateData.mobile);
     }
+    // A tgId can have several docs (one per login session); this writes the lowest _id so the target never depends
+    // on index order. Rotation and backup repair do not use this for sessions: they name their row
+    // (replaceSessionOfRow). PATCH /user/:tgId still writes here (pre-existing).
+    let filter: QueryFilter<UserDocument> = { tgId };
+    if (updateData.session !== undefined) {
+      // session is not unique-indexed (hashed): refuse a session ANOTHER doc holds, like create(). A failed lookup throws: no write.
+      const target = await this.userModel.findOne({ tgId }).sort({ _id: 1 }).select('_id').lean().exec();
+      if (!target) throw new NotFoundException(`User with tgId ${tgId} not found`);
+      if (await this.userModel.exists({ session: updateData.session, _id: { $ne: target._id } }).exec()) {
+        throw new ConflictException('duplicate key: another users doc already holds this session');
+      }
+      filter = { _id: target._id, tgId };
+    }
     const updated = await this.userModel
-      // A tgId can have several docs (one per login session); this writes the lowest _id so the target never depends
-      // on index order. Rotation and backup repair do not use this for sessions: they name their row
-      // (replaceSessionOfRow). PATCH /user/:tgId still writes here (pre-existing).
-      .findOneAndUpdate({ tgId }, { $set: updateData }, { returnDocument: 'after', sort: { _id: 1 } })
+      .findOneAndUpdate(filter, { $set: updateData }, { returnDocument: 'after', sort: { _id: 1 } })
       .exec();
     if (!updated) {
       throw new NotFoundException(`User with tgId ${tgId} not found`);
@@ -905,8 +920,8 @@ export class UsersService {
   }
 
   /**
-   * Replaces the session of ONE named row: the row of this mobile that holds `priorSession` (session is unique, so
-   * this names exactly one doc and doubles as a compare-and-set). A tgId or mobile has several docs (one per login
+   * Replaces the session of ONE named row: the row of this mobile that holds `priorSession` (one doc per session:
+   * create() rejects a held session, writers store only fresh keys; updateOne doubles as a compare-and-set). A tgId or mobile has several docs (one per login
    * session); writing "the first doc of the tgId" could hit a sibling session row while rotation read and verified
    * another (schema audit 2026-11-21). Returns false, with one greppable line, when no row matched.
    */

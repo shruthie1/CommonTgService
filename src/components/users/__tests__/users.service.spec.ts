@@ -38,6 +38,8 @@ describe('UsersService', () => {
         MockUserModel.updateMany = jest.fn().mockReturnValue({
             exec: jest.fn().mockResolvedValue({ matchedCount: 1, modifiedCount: 1 }),
         });
+        // create() looks up the session before inserting (session index is hashed, not unique).
+        MockUserModel.exists = jest.fn().mockReturnValue({ exec: jest.fn().mockResolvedValue(null) });
 
         const telegramService = {
             getActiveClientSetup: jest.fn(() => null),

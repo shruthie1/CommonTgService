@@ -1,4 +1,6 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
+import { InjectConnection } from '@nestjs/mongoose';
+import type { Connection } from 'mongoose';
 import { ChannelCategory } from '../bots/channel-category.enum';
 import type { RichNotificationInput } from '../../utils/rich-message';
 import { tryGetBotsServiceInstance } from '../../utils/bot.service.instance';
@@ -29,6 +31,17 @@ export const HISTORY_JOB_MAX_AGE_MS = 26 * 60 * 60 * 1000;
  * budget until its retention catches up) from paging every night.
  */
 export const HISTORY_REALERT_DAYS = 7;
+/**
+ * Mongo free plan (M0) quota: data + index size against "512 MB". The unit is not confirmed: 512 MiB, or
+ * 512,000,000 bytes = 488.3 MiB, so critical sits below 488.3 MiB. Measured on this database only (dbStats): the
+ * quota counts every database on the cluster, but the others total about 1 MiB and listing them needs privileges
+ * the CMS user may lack (2026-12-25).
+ */
+export const MONGO_SIZE_WARN_MIB = 450;
+export const MONGO_SIZE_CRITICAL_MIB = 475;
+const MIB = 1024 * 1024;
+/** Mongo size condition keys live in the same dedupe state as the Postgres guardrails. */
+const MONGO_KEY_PREFIX = 'mongo:';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
@@ -90,7 +103,7 @@ export interface AnalyticsCronRun {
 /** One guardrail condition. `key` identifies the condition across nights (no numbers that drift daily). */
 export interface HistoryFinding {
   key: string;
-  kind: 'size' | 'ledger' | 'job';
+  kind: 'size' | 'ledger' | 'job' | 'mongo';
   level: 'warn' | 'critical';
   text: string;
   /** Ledger only: grouping fields for the compact summary. */
@@ -234,6 +247,35 @@ export function decideHistoryFindings(input: AnalyticsHealthInput): HistoryFindi
   return out;
 }
 
+export interface MongoSizeReading {
+  dbName: string;
+  dataBytes: number;
+  indexBytes: number;
+}
+
+/** dbStats failed: alerted like any other condition (key without the message, so it repeats weekly). */
+export interface MongoSizeError {
+  error: string;
+}
+
+/** Pure decision: Mongo data + index size against the free plan quota (empty = under warn, or not measured). */
+export function decideMongoSizeFindings(reading: MongoSizeReading | MongoSizeError | undefined): HistoryFinding[] {
+  if (!reading) return [];
+  if ('error' in reading) {
+    return [{ key: `${MONGO_KEY_PREFIX}unreadable`, kind: 'mongo', level: 'warn', text: `Mongo size could not be read: ${reading.error.slice(0, 200)}` }];
+  }
+  const mib = (reading.dataBytes + reading.indexBytes) / MIB;
+  const level = mib >= MONGO_SIZE_CRITICAL_MIB ? 'critical' : mib >= MONGO_SIZE_WARN_MIB ? 'warn' : undefined;
+  if (!level) return [];
+  // Keyed by level only: a persisting warn repeats weekly, warn -> critical is a new key and alerts at once.
+  return [{
+    key: `${MONGO_KEY_PREFIX}size:${level}`,
+    kind: 'mongo',
+    level,
+    text: `Mongo ${reading.dbName} data + index ${mib.toFixed(1)} MiB (${level}; warn ${MONGO_SIZE_WARN_MIB} MiB, critical ${MONGO_SIZE_CRITICAL_MIB} MiB; free plan quota "512 MB")`,
+  }];
+}
+
 function istDayIndex(day: string): number {
   return Math.round(Date.parse(`${day}T00:00:00Z`) / DAY_MS);
 }
@@ -316,7 +358,25 @@ export class AnalyticsHealthCheck {
   /** Overridable in tests. */
   sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
-  constructor(private readonly pg: AnalyticsPgReader) {}
+  constructor(
+    private readonly pg: AnalyticsPgReader,
+    @Optional() @InjectConnection() private readonly mongo?: Connection,
+  ) {}
+
+  /** dbStats of the CMS database (read-only). undefined = no Mongo connection injected; a failed read = { error }. */
+  async collectMongoSize(): Promise<MongoSizeReading | MongoSizeError | undefined> {
+    if (!this.mongo) return undefined;
+    try {
+      const db = this.mongo.db;
+      if (!db) throw new Error('Mongo connection has no database handle');
+      const stats = await db.stats();
+      return { dbName: String(stats.db ?? db.databaseName), dataBytes: Number(stats.dataSize) || 0, indexBytes: Number(stats.indexSize) || 0 };
+    } catch (error) {
+      const message = (error as Error)?.message ?? String(error);
+      this.logger.warn(`Mongo size check failed: ${message}`);
+      return { error: message };
+    }
+  }
 
   /** One query with ITS OWN error (never shared reader state). */
   private async probe<T>(sql: string, params: unknown[]): Promise<Probe<T>> {
@@ -485,16 +545,23 @@ export class AnalyticsHealthCheck {
     }
     if (input.disabled) {
       this.logger.log(`Analytics health check skipped for ${input.day}: ANALYTICS_DB_URL not set`);
-      return { problems: [], suppressed: [], historyAlerts: previous };
     }
+    // Mongo size runs whatever the state of Postgres.
+    const mongoFindings = decideMongoSizeFindings(await this.collectMongoSize());
     const base = decideAnalyticsHealth(input);
-    // Unreachable: the guardrail probes did not run, so keep the previous state untouched.
-    const findings = input.pgError !== undefined ? [] : decideHistoryFindings(input);
+    const pgSkipped = input.disabled === true || input.pgError !== undefined;
     const today = istDay(now, 0);
-    const dedupe =
-      input.pgError !== undefined
-        ? { alert: [], suppressed: [], state: previous }
-        : dedupeHistoryFindings(findings, previous, today);
+    let dedupe: ReturnType<typeof dedupeHistoryFindings>;
+    if (pgSkipped) {
+      // Postgres guardrail probes did not run: keep their previous state untouched, dedupe only the Mongo keys.
+      const kept: HistoryAlertState = {};
+      const prevMongo: HistoryAlertState = {};
+      for (const [k, v] of Object.entries(previous)) (k.startsWith(MONGO_KEY_PREFIX) ? prevMongo : kept)[k] = v;
+      const m = dedupeHistoryFindings(mongoFindings, prevMongo, today);
+      dedupe = { ...m, state: { ...kept, ...m.state } };
+    } else {
+      dedupe = dedupeHistoryFindings([...decideHistoryFindings(input), ...mongoFindings], previous, today);
+    }
     const historyLines = summariseHistoryFindings(dedupe.alert);
     const suppressed = summariseHistoryFindings(dedupe.suppressed);
     if (suppressed.length) {
@@ -502,6 +569,7 @@ export class AnalyticsHealthCheck {
     }
     const problems = [...base, ...historyLines];
     if (!problems.length) {
+      if (input.disabled) return { problems, suppressed, historyAlerts: dedupe.state };
       this.logger.log(
         `Analytics health OK for ${input.day}: promotion_send=${input.promotionSendRows} daily_client=${input.dailyClientRows} daily_mobile=${input.dailyMobileRows ?? 'n/a'} parity_rows=${input.parityRows?.length ?? 'n/a'} size_rows=${input.sizeRows?.length ?? 'n/a'} ledger_bad=${input.ledgerRows?.length ?? 'n/a'} history_job=${input.historyJob?.status ?? (input.historyJob === null ? 'never' : 'n/a')}`,
       );
@@ -518,7 +586,9 @@ export class AnalyticsHealthCheck {
           { label: 'parity mismatches', value: String(input.parityRows?.length ?? 'n/a') },
         ]
       : [];
-    if (historyLines.length) {
+    const mongoAlerts = dedupe.alert.filter((f) => f.kind === 'mongo');
+    if (mongoAlerts.length) fields.push({ label: 'Mongo size', value: mongoAlerts.map((f) => f.level).join(', ') });
+    if (historyLines.length && !pgSkipped) {
       fields.push(
         { label: 'size warn/critical', value: String(dedupe.alert.filter((f) => f.kind === 'size').length) },
         { label: 'ledger mismatch/error', value: String(dedupe.alert.filter((f) => f.kind === 'ledger').length) },
@@ -528,7 +598,7 @@ export class AnalyticsHealthCheck {
     if (dedupe.suppressed.length) fields.push({ label: 'already reported', value: String(dedupe.suppressed.length) });
     const sent = await this.notify({
       severity: critical ? 'critical' : 'error',
-      title: base.length ? 'Analytics Postgres health check failed' : 'Analytics history guardrails',
+      title: base.length ? 'Analytics Postgres health check failed' : mongoAlerts.length === dedupe.alert.length ? 'Mongo size' : 'Analytics history guardrails',
       summary: `IST day ${input.day}`,
       fields,
       details: problems,

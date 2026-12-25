@@ -17,12 +17,13 @@ export class User {
   // --- Identity ---
   @ApiProperty({ description: 'Mobile number' })
   // Not unique: a number re-registers after expiry/ban (live DB has ~12k mobiles with >1 doc).
-  // `session` is the unique key.
   @Prop({ required: true, index: true, set: canonicalizeMobile })
   mobile: string;
 
   @ApiProperty({ description: 'Telegram session string' })
-  @Prop({ required: true, unique: true })
+  // Hashed, not unique (2026-12-25, Mongo size): the old unique `session_1` index was ~62 MiB. create() and update() look up
+  // the session before inserting. Index declared below; rollout: docs/2026-12-25-users-session-hashed-index-rollout.md.
+  @Prop({ required: true })
   session: string;
 
   @ApiProperty({ description: 'Telegram user ID' })
@@ -220,5 +221,6 @@ export class User {
 
 export const UserSchema = SchemaFactory.createForClass(User);
 
+UserSchema.index({ session: 'hashed' });
 UserSchema.index({ 'relationships.bestScore': -1 });
 UserSchema.index({ lastActive: -1 });

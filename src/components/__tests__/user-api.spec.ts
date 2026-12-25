@@ -98,7 +98,7 @@ describe('Users API', () => {
             expect(result.relationships).toEqual({ score: 0, bestScore: 0, computedAt: null, top: [] });
         });
 
-        // Live DB: only `session` is unique. A number re-registers after expiry/ban, so the same
+        // create() rejects a second doc with the same session (lookup, 2026-12-25). A number re-registers after expiry/ban, so the same
         // mobile (and, on re-login, the same tgId) legitimately appears in several docs.
         it('should allow a second doc for the same mobile', async () => {
             const data = makeUserData();
