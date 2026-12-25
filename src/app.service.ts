@@ -30,6 +30,8 @@ import {
 import type { SetupClientQueryDto } from './components/clients/dto/setup-client.dto';
 import { fetchWithTimeout, parseError } from './utils';
 import { sendBotNotice } from './utils/bot-notice';
+import { maskDigitRuns } from './utils/redact-secrets';
+import { UserDataRetentionService } from './components/user-data/user-data.retention';
 import { sendNoticeBatched } from './utils/notice-batch';
 import { joinRowFromResponse } from './utils/channel-cycle';
 import { BUFFER_RECONNECT_RUN } from './components/shared/base-client.service';
@@ -116,6 +118,7 @@ export class AppService implements OnModuleInit, OnModuleDestroy {
     private readonly runtimeConfig: RuntimeConfigService,
     private readonly bufferClientService: BufferClientService,
     private readonly maintenance: AccountMaintenanceService,
+    private readonly userDataRetention: UserDataRetentionService,
   ) {
     console.log('App Module Constructor initiated !!');
   }
@@ -169,15 +172,7 @@ export class AppService implements OnModuleInit, OnModuleDestroy {
         if (channelJoinJob) this.scheduledJobs.push(channelJoinJob);
       }
 
-      if (this.runtimeConfig.enabled('UMS_SCHEDULER')) {
-        const retentionJob = schedule.scheduleJob(
-          'ums-user-data-retention',
-          '0 3 * * * ',
-          'Asia/Kolkata',
-          () => this.runUserDataRetention(),
-        );
-        if (retentionJob) this.scheduledJobs.push(retentionJob);
-      }
+      // ums-user-data-retention is registered by ScheduledJobsService (UMS scheduler, claimed once per IST day).
 
       // schedule.scheduleJob('test3', '25 2,9 * * * ', 'Asia/Kolkata', async () => {
       //   const now = new Date();
@@ -252,12 +247,14 @@ export class AppService implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
-   * Nightly retention: clears the timestamps heartbeat only. The userData step
-   * (removeRedundantData: idle never-paid rows) was removed 2026-11-08 under the
-   * owner rule 2026-10-26 "never delete records from db".
+   * Nightly retention (ScheduledJobsService 'ums-user-data-retention', UMS scheduler, claimed once per IST day):
+   * clears the timestamps heartbeat, then the userData clean-up of idle people who never paid
+   * (UserDataRetentionService; owner 2026-12-25 exception to "never delete records": archive first, every persona
+   * and payment store checked). A clean-up failure is alerted on the notif channel and rethrown so the run claim
+   * records it.
    */
-  private async runUserDataRetention(): Promise<void> {
-    this.logger.log('Starting UMS timestamp retention (userData delete disabled: never delete records)');
+  async runUserDataRetention(): Promise<Record<string, unknown>> {
+    this.logger.log('Starting UMS retention: timestamps clear, then userData clean-up');
     try {
       await this.timestampService.clear();
       this.logger.log('Completed UMS timestamps clear');
@@ -265,6 +262,19 @@ export class AppService implements OnModuleInit, OnModuleDestroy {
       this.logger.error(
         `UMS timestamps clear failed: ${parseError(e, 'timestamps clear', false).message}`,
       );
+    }
+    try {
+      const summary = await this.userDataRetention.run();
+      return { userDataRetention: summary };
+    } catch (e) {
+      const message = maskDigitRuns((e as Error)?.message ?? e).slice(0, 300);
+      this.logger.error(`userdata-retention kind=failed error=${message}`);
+      await sendBotNotice('notif', {
+        severity: 'error',
+        title: 'userData clean-up failed',
+        summary: message,
+      }).catch(() => undefined);
+      throw e;
     }
   }
 

@@ -38,6 +38,14 @@ export const SWAP_MAINTENANCE_CLAIM_TTL_MS = 60 * 60 * 1000;
  * are dropped from it first (schema audit A1, owner 2026-11-21): a task can never overwrite the lease state.
  */
 export const JOB_RUN_RESERVED_KEYS = ['_id', 'startedAt', 'completedAt', 'leaseOwner', 'leaseExpiresAt', 'claimToken', 'failedAt', 'error'] as const;
+/** userData retention: 05:13 IST daily (UMS scheduler). */
+export const USER_DATA_RETENTION_CRON = '13 5 * * *';
+/**
+ * userData retention claim. Estimated worst case (not measured live): scan + 10,000 rows in 50 batches of 200 with a
+ * 3 s pause and five check reads each, plus reading the full rows for the archive at ~95 KB/s: about 15-25 min. 2 h
+ * leaves margin; the claim key is per IST day, so the next night is never blocked.
+ */
+export const USER_DATA_RETENTION_CLAIM_TTL_MS = 2 * 60 * 60 * 1000;
 /** Daily user reset: payers (payAmount > 10) whose reply window passed this many messages get it reopened. */
 export const DAILY_RESET_WINDOW_ABOVE = 30;
 /** ...at this windowCount (tg-platform @tg/parked/constants WINDOW_COUNT_ESTABLISHED; the old totalCount reset value). */
@@ -235,6 +243,14 @@ export class ScheduledJobsService implements OnModuleInit, OnModuleDestroy {
     );
     this.register('maintenance-daily-promote-stats-reset', '25 0 * * *', () =>
       this.runDailyPromoteReset(),
+    );
+    // Timestamps clear + userData clean-up of idle never-paid people (owner 2026-12-25). UMS scheduler only (one
+    // process), and run-claimed per IST day so a second process or a restart never runs it twice. 05:13 IST: after
+    // the 00:25-00:45 resets, 02:30 analytics health, 03:00/03:20 joins and 03:30 bot repair; off the */10 and :03/:07
+    // marks of the CMS jobs.
+    this.register('ums-user-data-retention', USER_DATA_RETENTION_CRON, () =>
+      this.runClaimed(`user-data-retention:${this.istDateKey()}`, 'userData retention',
+        () => this.appService.runUserDataRetention(), { ttlMs: USER_DATA_RETENTION_CLAIM_TTL_MS }),
     );
     this.register(
       'maintenance-daily-promote-stats-reset-recovery',
