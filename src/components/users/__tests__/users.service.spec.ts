@@ -1336,29 +1336,41 @@ describe('UsersService', () => {
     // ── create: background scoring catch (line 123) ───────────────────────────
     describe('create background scoring catch', () => {
         test('computeRelationshipScore rejection in setTimeout is logged, not thrown', async () => {
-            jest.useFakeTimers();
+            // Catch only the 5 s scoring timer. A frozen clock (useFakeTimers) stalls the Mongo driver
+            // now that create() makes two round trips (session lookup, then insert).
+            const realSetTimeout = global.setTimeout;
+            const scoringTimers: Array<() => void> = [];
+            const timerSpy = jest.spyOn(global, 'setTimeout').mockImplementation(((cb: any, ms?: number, ...args: any[]) => {
+                if (ms === 5000) {
+                    scoringTimers.push(cb);
+                    return realSetTimeout(() => undefined, 0);
+                }
+                return realSetTimeout(cb, ms, ...args);
+            }) as any);
+            const scoreSpy = jest
+                .spyOn(service, 'computeRelationshipScore')
+                .mockRejectedValue(new Error('bg scoring boom'));
+            const errSpy = jest.spyOn((service as any).logger, 'error');
             try {
                 const mobile = '919999000110';
-                const scoreSpy = jest
-                    .spyOn(service, 'computeRelationshipScore')
-                    .mockRejectedValue(new Error('bg scoring boom'));
-                const errSpy = jest.spyOn((service as any).logger, 'error');
-
                 await service.create({
                     mobile, session: 'sess-bg', tgId: 'tg-bg', username: 'ubg', firstName: 'F',
                 } as any);
+                expect(scoreSpy).not.toHaveBeenCalled();
 
-                // fire the scheduled setTimeout(…, 5000) and let the rejected promise settle
-                await jest.advanceTimersByTimeAsync(5000);
+                // fire the scoring timer (the last one create() scheduled) and let the rejection settle
+                scoringTimers[scoringTimers.length - 1]();
+                await new Promise((resolve) => setImmediate(resolve));
 
                 expect(scoreSpy).toHaveBeenCalledWith(mobile);
                 expect(errSpy).toHaveBeenCalledWith(
                     expect.stringContaining('Background scoring failed'),
                     expect.any(Error),
                 );
-                scoreSpy.mockRestore();
             } finally {
-                jest.useRealTimers();
+                timerSpy.mockRestore();
+                scoreSpy.mockRestore();
+                errSpy.mockRestore();
             }
         });
     });
