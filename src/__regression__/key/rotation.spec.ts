@@ -167,6 +167,33 @@ describe('key/repair-expired-backup (keep)', () => {
         expect(w.server.minted).toHaveLength(0);
     });
 
+    test('a live-marked backup Telegram already removed: expired, replaced with a NEW key, pool doc untouched', async () => {
+        // Own mobile: the fake server keeps earlier tests' keys, and every live key of a mobile is in its login list.
+        const GONE_MOBILE = '919000000719';
+        const pool = makeSession('rep-gone');
+        const gone = makeSession('rep-gone-b');
+        w.server.addAccount(GONE_MOBILE, [pool, gone]);
+        w.server.killKey(gone, 'AUTH_KEY_UNREGISTERED');
+        await w.bufferModel.collection.insertOne({ mobile: GONE_MOBILE, session: pool, status: 'active', inUse: false } as any);
+        await w.userModel.collection.insertOne({ mobile: GONE_MOBILE, session: gone, expired: false, tgId: '7000001' } as any);
+        const client = await poolClient(pool);
+
+        await expect(w.buffer.repairExpiredBackup(GONE_MOBILE, pool, client as any)).resolves.toBe('repaired');
+
+        const rows = await w.userModel.collection.find({ mobile: GONE_MOBILE }).toArray();
+        expect(rows).toHaveLength(1);
+        expect(rows[0].expired).toBe(false);
+        expect(rows[0].session).toBe(w.server.minted[0].session);
+        expect(keyIdOf(rows[0].session)).not.toBe(keyIdOf(pool));
+        // No connect on the dead backup key.
+        expect(w.server.log.filter((e) => e.type === 'connect' && e.keyId === keyIdOf(gone))).toHaveLength(0);
+        const doc = await w.bufferModel.collection.findOne({ mobile: GONE_MOBILE });
+        expect(doc?.session).toBe(pool);
+        expect(doc?.status).toBe('active');
+        w.server.assertNoDuplicate('keep');
+        await client.destroy();
+    });
+
     test('no users row: nothing is invented', async () => {
         const pool = makeSession('rep-orphan');
         w.server.addAccount(MOBILE, [pool]);

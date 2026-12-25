@@ -1,8 +1,8 @@
 /**
  * Backup (users) key exclusion (design 9.4 D1.3, D5.2). Both pinned: no lease guards a users key today.
  *
- * Real: UsersService.defaultConnectVerdict, connectionManager, BaseClientService.touchBackupKey /
- * createVerifiedSessionClient, the lease filters, on the in-memory replica set. Edge: GramJS (fake server; two open
+ * Real: UsersService.defaultConnectVerdict, connectionManager, BaseClientService.createVerifiedSessionClient (a
+ * standalone connect on the backup key, then destroy), the lease filters, on the in-memory replica set. Edge: GramJS (fake server; two open
  * sockets on one key is AUTH_KEY_DUPLICATED, rule 4). Two CMS processes = two module registries (jest.isolateModules).
  */
 jest.mock('telegram', () => ({
@@ -56,7 +56,9 @@ pinnedBug('D1.3', 'one backup key, one socket across processes', '1', async () =
     w.server.scriptRpc({ session: B, method: 'getMe' }, { hang: true, times: 2 });
     const other = secondCmsBufferService();
     let settled = 0;
-    const runs = [w.buffer.touchBackupKey(MOBILE, B), other.touchBackupKey(MOBILE, B)].map((p) => Promise.resolve(p).finally(() => { settled++; }));
+    // One standalone connect on the backup key, then destroy (what any standalone backup connect does).
+    const touch = async (svc: any): Promise<void> => { const c = await svc.createVerifiedSessionClient(MOBILE, B); await c?.destroy(); };
+    const runs = [touch(w.buffer), touch(other)].map((p) => Promise.resolve(p).finally(() => { settled++; }));
     const end = Date.now() + 15_000;
     while (Date.now() < end && !(w.server.hungCount() === 2 || (w.server.hungCount() === 1 && settled === 1))) {
         await new Promise((r) => setTimeout(r, 10));

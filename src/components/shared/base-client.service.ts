@@ -64,6 +64,7 @@ import { accountRoleEventsCollectionOf, classifyRoleEventReason, recordAccountRo
 import { accountFacetReadCollectionOf, type AccountHealthView } from './account-facet-read';
 import { ACCOUNT_HEALTH_COLLECTION } from './account-health';
 import { checkPoolSessionInUse } from './pool-session-in-use';
+import { withTimeout } from '../../utils/withTimeout';
 import { listPoolAuthorizations, type PoolAuthorizationsResult } from './pool-authorizations';
 import { canonMobile, clearChannelTtlOnOwner, createChannelOnOwner, ownerMobileForms, type DbLike, type OwnerChannelDeps, type OwnerChannelResult, type OwnerChannelSpec, type OwnerTtlResult } from '../client-channels/client-channel-create';
 import { channelOwnerExclusion } from '../client-channels/channel-owner-guard';
@@ -300,6 +301,9 @@ export function rotateAfterCursor<T extends { mobile?: unknown }>(docs: readonly
 
 /** M5: accounts healDeadSessions connects per run unless the caller passes `limit`. */
 export const HEAL_DEFAULT_LIMIT = 50;
+
+/** Cap on reading the account's login list before a backup repair. A slow reply changes nothing. */
+const LOGIN_LIST_TIMEOUT_MS = 10_000;
 
 /**
  * Weekly reconnect (owner 2026-12-02: "reconnects of every entry at least once a week"). An entry is
@@ -2671,8 +2675,6 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
 
     /** Codex b2-r3 P2: last mobile a capped healDeadSessions run reached; the next run starts after it. */
     protected healCursor: string | undefined;
-    /** Codex b2-r5 P2: last mobile a capped repairInUseMainBackups run attempted; the next run starts after it. */
-    protected mainBackupCursor: string | undefined;
 
     /** Fills `stats` as it goes (the caller logs them even on a throw); returns why the run stopped. */
     private async runPeriodicHealthChecksInner(
@@ -2857,9 +2859,9 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
     }
 
     /**
-     * The pool check passed and the pool client is open: no live backup distinct from the pool key (dead or missing)
-     * -> log in a fresh one on this client (owner 2026-11-30). The backup keepalive itself is the users maintenance
-     * job (account-maintenance.service.ts), not this check. Never throws, never touches the pool doc.
+     * The pool check passed and the pool client is open: no live backup distinct from the pool key (missing, expired, or
+     * absent from the pool's login list) -> log in a fresh one on this client (owner 2026-11-30). Nothing else keeps a
+     * pool backup alive: the users maintenance job skips pool mobiles. Never throws, never touches the pool doc.
      */
     protected async ensureBackupOnPoolClient(mobile: string, poolSession: string, poolClient: TelegramClient, budget?: { left: number }): Promise<void> {
         try {
@@ -2868,19 +2870,6 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
             if (result !== 'repaired' && result !== 'none_needed') this.logger.warn(`users-session kind=backup_retry_needed mobile=${maskMobile(mobile)} reason=${result}`);
         } catch (error) {
             this.logger.warn(`users-session kind=backup_retry_needed mobile=${maskMobile(mobile)} reason=error: ${parseError(error, `backupEnsure:${maskMobile(mobile)}`, false).message.split('\n')[0].slice(0, 120)}`);
-        }
-    }
-
-    /**
-     * One keepalive connect on a users backup key: a standalone client (no connection manager, so no retire cascade),
-     * getMe, disconnect. True = live, false = inconclusive (transient). A permanent error is thrown for the caller.
-     */
-    async touchBackupKey(mobile: string, session: string): Promise<boolean> {
-        const client = await this.createVerifiedSessionClient(mobile, session);
-        try {
-            return !!client;
-        } finally {
-            try { await client?.destroy(); } catch { /* cleanup */ }
         }
     }
 
@@ -5411,14 +5400,28 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
         const pool = poolSession.trim();
         const live = users.filter((u) => u?.expired !== true);
         // A distinct auth key, not string inequality: a re-serialised pool key is not a backup (MEDIUM-6 / L2).
-        if (live.some((u) => u.session?.trim() && !sameSessionKey(u.session, pool))) return 'none_needed';
-        // No live distinct backup: a live row holding the pool key itself (or blank), else the newest expired row.
-        const row = live[0] ?? users[0];
-        // M5 (review 2026-11-30): a run's new-login budget (health check / heal). Spent: retried next run, no login now.
-        if (opts.budget) {
-            if (opts.budget.left <= 0) return 'deferred';
-            opts.budget.left--;
+        const distinct = live.filter((u) => u.session?.trim() && !sameSessionKey(u.session, pool));
+        let row: User;
+        if (distinct.length) {
+            // 2026-12-26: a live-marked backup can be dead (Telegram removed it; nothing connected it since). The pool
+            // client lists the account's logins: only the pool login itself = the stored backup is gone. 0 connects.
+            if (!(await this.onlyPoolLoginListed(client))) return 'none_needed';
+            // M5: spent budget -> change nothing; the next run sees the same list.
+            if (opts.budget && opts.budget.left <= 0) return 'deferred';
+            this.logger.warn(`users-session kind=backup_dead mobile=${maskMobile(mobile)} rows=${distinct.length}: not in the pool's login list`);
+            for (const u of distinct) {
+                // Conditional expire (users row only, never the pool doc). 0 = the row changed meanwhile: no login.
+                const expired = await this.usersService.expireSessionRow(mobile, u.session, 'Backup login missing from pool authorizations');
+                if (!expired) return 'write_failed';
+            }
+            row = { ...distinct[0], expired: true } as User;
+        } else {
+            // No live distinct backup: a live row holding the pool key itself (or blank), else the newest expired row.
+            row = live[0] ?? users[0];
+            if (opts.budget && opts.budget.left <= 0) return 'deferred';
         }
+        // M5 (review 2026-11-30): a run's new-login budget (health check / heal). Spent: retried next run, no login now.
+        if (opts.budget) opts.budget.left--;
         const fresh = await this.createDistinctSessionString(mobile, [pool, row.session], opts.attempts ?? 2, 'heal_backup', client, opts.timeoutMs);
         if (!fresh) return 'create_failed';
         const written = row.expired === true
@@ -5429,20 +5432,33 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
     }
 
     /**
+     * True only when account.GetAuthorizations on the open pool client returns a valid list holding exactly one login,
+     * the current one (the pool key). An error, an empty or odd list, or any other login listed: false. One RPC, no connect.
+     */
+    private async onlyPoolLoginListed(client: TelegramClient): Promise<boolean> {
+        try {
+            // Capped: a swap waits on this read (ensureCutoverBackup).
+            const res = await withTimeout(() => client.invoke(new Api.account.GetAuthorizations()), { timeout: LOGIN_LIST_TIMEOUT_MS, errorMessage: 'login list timeout' });
+            const list = (res as { authorizations?: unknown })?.authorizations;
+            return Array.isArray(list) && list.length === 1 && (list[0] as { current?: unknown })?.current === true;
+        } catch {
+            return false;
+        }
+    }
+
+    /**
      * One mobile (owner go 2026-11-30, for the buffers reactivated with only expired users rows): under the CMS lease,
      * log in a NEW backup key on the live pool client (code from 777000), revive the users row with it, then connect
      * the new key once (getMe, 2FA on). confirm: mark the new authorization confirmed from the pool session
      * (account.changeAuthorizationSettings confirmed=true). Busy (inUse, parked, leased): skipped, nothing connected.
      * poolError = the pool key itself failed (the caller stops its run).
      */
-    async repairBackupForMobile(mobile: string, opts: { confirm?: boolean; allowInUse?: boolean } = {}): Promise<{
+    async repairBackupForMobile(mobile: string, opts: { confirm?: boolean } = {}): Promise<{
         mobile: string; result: string; poolError?: boolean; newSessionOk?: boolean; twoFA?: boolean; confirmed?: string; detail?: string;
     }> {
         const out: { mobile: string; result: string; poolError?: boolean; newSessionOk?: boolean; twoFA?: boolean; confirmed?: string; detail?: string } = { mobile: maskMobile(mobile), result: 'skipped' };
         const doc = await this.findOne(mobile, false);
-        // allowInUse (MEDIUM-6): a main whose cutover backup failed. Still only under the CMS lease below, so it runs only
-        // while the key is free (no live / parked / CMS holder, no live holder renewed in the last 30 min).
-        if (!doc?.session?.trim() || doc.status !== 'active' || (doc.inUse === true && !opts.allowInUse)) return { ...out, detail: 'not an active, idle pool row' };
+        if (!doc?.session?.trim() || doc.status !== 'active' || doc.inUse === true) return { ...out, detail: 'not an active, idle pool row' };
         const parked = await this.parkedSessionVerdict(mobile);
         if (parked.busy) return { ...out, detail: describeParkedVerdict(parked) };
         const lease = await this.acquirePoolLease(mobile);
@@ -5489,45 +5505,6 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
             await this.destroyVerified(fresh); // the backup key: not leased
             await this.endPoolLease(lease.lease, await this.destroyVerified(pool), mobile);
         }
-    }
-
-    /** Most mains whose backup is retried per run (each is one pool-key connect under the CMS lease). */
-    protected readonly MAIN_BACKUP_REPAIR_LIMIT = 5;
-
-    /**
-     * MEDIUM-6 (2026-11-30): a cutover never waits for the backup, so a failed one (create_failed, write_failed, an
-     * error) leaves the main (inUse) without a live distinct backup, and the pool health check skips inUse rows. Retry
-     * here: mains with no live users row on a distinct auth key get repairBackupForMobile, which takes the CMS lease
-     * first. While tg-aut holds the main's key the lease is refused and nothing connects; the next run tries again.
-     * At most MAIN_BACKUP_REPAIR_LIMIT connects per run. Never throws.
-     */
-    async repairInUseMainBackups(limit: number = this.MAIN_BACKUP_REPAIR_LIMIT): Promise<{ checked: number; attempted: number; repaired: number }> {
-        const out = { checked: 0, attempted: 0, repaired: 0 };
-        try {
-            const docs = await this.model.find({ status: 'active', inUse: true }).select('mobile session').lean<Array<{ mobile?: unknown; session?: unknown }>>().exec();
-            // Codex b2-r5 P2: rows that keep failing must not use the whole budget every run. Resume after the last
-            // attempted mobile (mobile order, wraps; in memory only).
-            const queue = rotateAfterCursor(docs ?? [], this.mainBackupCursor);
-            let lastAttempted: string | undefined;
-            let capped = false;
-            for (const doc of queue) {
-                if (out.attempted >= limit) { capped = true; break; }
-                const mobile = doc.mobile;
-                const pool = typeof doc.session === 'string' ? doc.session.trim() : '';
-                if (typeof mobile !== 'string' || !pool) continue;
-                out.checked++;
-                const users = ((await this.usersService.findByMobileAnyStatus(mobile)) ?? []) as User[];
-                if (users.some((u) => u?.expired !== true && u.session?.trim() && !sameSessionKey(u.session, pool))) continue;
-                const r = await this.repairBackupForMobile(mobile, { allowInUse: true });
-                if (r.result !== 'skipped') { out.attempted++; lastAttempted = mobile; }
-                if (r.result === 'repaired') out.repaired++;
-                this.logger.log(`users-session kind=main_backup_retry mobile=${maskMobile(mobile)} result=${r.result}${r.detail ? ` detail=${String(r.detail).split('\n')[0].slice(0, 120)}` : ''}`);
-            }
-            this.mainBackupCursor = capped ? lastAttempted ?? this.mainBackupCursor : undefined;
-        } catch (error) {
-            this.logger.warn(`users-session kind=main_backup_retry_error error=${parseError(error, 'repairInUseMainBackups', false).message.split('\n')[0].slice(0, 160)}`);
-        }
-        return out;
     }
 
     async healDeadSessions(opts: { limit?: number; dryRun?: boolean } = {}): Promise<{

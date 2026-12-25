@@ -1202,8 +1202,6 @@ export class BufferClientService extends BaseClientService<BufferClientDocument>
         const primaryClientMobiles = await this.getPrimaryClientMobiles();
         // Same sizing as the 4-hourly cms-buffer-reconnect run: this run replaces the one in progress (newest wins).
         await this.runPeriodicHealthChecks(primaryClientMobiles, BUFFER_RECONNECT_RUN);
-        // Mains are skipped above: a failed cutover backup is retried here, only while the main's key is free.
-        await this.repairInUseMainBackups();
     }
 
     // ---- Buffer-specific: Channel joining entry point ----

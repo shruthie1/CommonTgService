@@ -234,7 +234,8 @@ export class UsersService {
 
   /**
    * Expire only the users docs of `mobile` that hold `session`. No pool cascade, whatever the reason (owner 2026-11-30:
-   * a pool mobile's dead backup never touches the pool row). Returns the number of docs expired.
+   * a pool mobile's dead backup never touches the pool row). Returns the number of docs this call expired: 0 when the
+   * row no longer holds `session` or was already expired.
    */
   async expireSessionRow(mobile: string, session: string, reason: string): Promise<number> {
     const canonicalMobile = this.canonicalMobile(mobile);
@@ -243,13 +244,15 @@ export class UsersService {
     const ids = (docs as unknown as Array<{ _id: Types.ObjectId; session?: string }>)
       .filter((d) => sameSessionKey(d.session, session))
       .map((d) => d._id);
+    let expired = 0;
     if (ids.length) {
-      await this.userModel
+      const res = await this.userModel
         .updateMany({ _id: { $in: ids }, expired: { $ne: true } }, { $set: this.buildFirstExpirySet(reason) })
         .exec();
+      expired = Number((res as { modifiedCount?: number })?.modifiedCount ?? 0);
     }
-    this.logger.warn(`users-session kind=row_expired mobile=${maskMobile(canonicalMobile)} expired=${ids.length} of=${docs.length} reason=${reason.split('\n')[0].slice(0, 120)}`);
-    return ids.length;
+    this.logger.warn(`users-session kind=row_expired mobile=${maskMobile(canonicalMobile)} expired=${expired} of=${docs.length} reason=${reason.split('\n')[0].slice(0, 120)}`);
+    return expired;
   }
 
   /** Caller evidence, else the session the connection manager last used for this mobile (30 min), else undefined. */

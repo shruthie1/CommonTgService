@@ -647,55 +647,103 @@ describe('MEDIUM-4: getOrEnsureDistinctUsersBackupSession makes a fresh key unde
     });
 });
 
-// MEDIUM-6 (2026-11-30): a failed cutover backup was only logged; the pool health check skips inUse mains.
-describe('MEDIUM-6: failed main backups are retried under the CMS lease', () => {
-    function setup(mains: any[], rows: any[], opts: { leaseFree?: boolean } = {}) {
-        const { db, leases } = makeDb({ leaseFree: opts.leaseFree });
-        const model = { db, find: jest.fn(() => ({ select: () => ({ lean: () => ({ exec: async () => mains }) }) })) };
-        const svc = new HoleService(model, { mobile: M, status: 'active', session: POOL, inUse: true });
+// 2026-12-26: a live-marked backup that Telegram already removed was kept as "none_needed" for ever. The pool client's
+// login list (account.GetAuthorizations, no extra connect) shows it is gone: expire that row, log in a fresh one.
+describe('dead backup found in the pool login list', () => {
+    const LIVE_BACKUP = { mobile: M, session: USERS, tgId: '77' };
+    const onlyPool = { authorizations: [{ current: true, hash: 0 }] };
+    const poolClient = (reply: unknown) => ({
+        invoke: jest.fn(async () => { if (reply instanceof Error) throw reply; return reply; }),
+        destroy: jest.fn(async () => undefined),
+    });
+
+    function setup(rows: unknown[] = [LIVE_BACKUP], expireResult = 1) {
+        const { db } = makeDb();
+        const svc = new HoleService({ db }, { mobile: M, status: 'active', session: POOL });
         svc.users.findByMobileAnyStatus.mockResolvedValue(rows);
-        return { svc, leases, model };
+        const expireRow = jest.fn(async () => expireResult);
+        (svc.users as any).expireSessionRow = expireRow;
+        const login = jest.spyOn(svc as any, 'createDistinctSessionString').mockResolvedValue('fresh-Z');
+        return { svc, expireRow, login };
     }
 
-    it('a main with only the pool key in users: retried with allowInUse', async () => {
-        const { svc } = setup([{ mobile: M, session: POOL }], [{ mobile: M, tgId: '77', session: POOL }]);
-        const repair = jest.spyOn(svc, 'repairBackupForMobile').mockResolvedValue({ mobile: M, result: 'repaired' });
-        await expect(svc.repairInUseMainBackups()).resolves.toEqual({ checked: 1, attempted: 1, repaired: 1 });
-        expect(repair).toHaveBeenCalledWith(M, { allowInUse: true });
+    it('only the pool login listed: the dead row is expired, a fresh login revives it; pool doc never written', async () => {
+        const { svc, expireRow, login } = setup();
+        const client = poolClient(onlyPool);
+        await expect(svc.repairExpiredBackup(M, POOL, client as any)).resolves.toBe('repaired');
+        expect(client.invoke).toHaveBeenCalledTimes(1);
+        expect(expireRow).toHaveBeenCalledWith(M, USERS, expect.stringContaining('Backup login missing'));
+        expect(login).toHaveBeenCalledWith(M, [POOL, USERS], 2, 'heal_backup', client, undefined);
+        expect(svc.users.replaceSessionOfRow).toHaveBeenCalledWith(M, USERS, 'fresh-Z', '77', { revive: true });
+        expect(svc.users.expireAccount).not.toHaveBeenCalled();
+        expect(svc.updateMock).not.toHaveBeenCalled();
     });
 
-    it('a main with a live distinct backup: nothing to do', async () => {
-        const { svc } = setup([{ mobile: M, session: POOL }], [{ mobile: M, tgId: '77', session: USERS }]);
-        const repair = jest.spyOn(svc, 'repairBackupForMobile');
-        await svc.repairInUseMainBackups();
-        expect(repair).not.toHaveBeenCalled();
+    it.each([
+        ['another login listed', { authorizations: [{ current: true }, { current: false }] }],
+        ['the call fails', rpc('AUTH_KEY_UNREGISTERED')],
+        ['an empty list', { authorizations: [] }],
+        ['an odd reply', { className: 'account.GetAuthorizationsResult' }],
+        ['one login, not current', { authorizations: [{ current: false }] }],
+    ])('%s: none_needed, nothing expired, no login', async (_name, reply) => {
+        const { svc, expireRow, login } = setup();
+        await expect(svc.repairExpiredBackup(M, POOL, poolClient(reply) as any)).resolves.toBe('none_needed');
+        expect(expireRow).not.toHaveBeenCalled();
+        expect(login).not.toHaveBeenCalled();
+        expect(svc.users.replaceSessionOfRow).not.toHaveBeenCalled();
     });
 
-    it('at most `limit` connects per run; lease-held skips do not count', async () => {
-        const mains = [1, 2, 3, 4].map((i) => ({ mobile: `91900000020${i}`, session: POOL }));
-        const { svc } = setup(mains, []);
-        const repair = jest.spyOn(svc, 'repairBackupForMobile')
-            .mockResolvedValueOnce({ mobile: 'x', result: 'skipped', detail: 'cms lease held' })
-            .mockResolvedValue({ mobile: 'x', result: 'failed' });
-        await expect(svc.repairInUseMainBackups(2)).resolves.toMatchObject({ attempted: 2, repaired: 0 });
-        expect(repair).toHaveBeenCalledTimes(3);
+    it('no reply within 10 s: none_needed, nothing expired, no login (a swap waits on this read)', async () => {
+        jest.useFakeTimers();
+        try {
+            const { svc, expireRow, login } = setup();
+            const client = { invoke: jest.fn(() => new Promise(() => undefined)), destroy: jest.fn() };
+            const result = svc.repairExpiredBackup(M, POOL, client as any);
+            await jest.advanceTimersByTimeAsync(10_000);
+            await expect(result).resolves.toBe('none_needed');
+            expect(expireRow).not.toHaveBeenCalled();
+            expect(login).not.toHaveBeenCalled();
+        } finally {
+            jest.useRealTimers();
+        }
     });
 
-    it('codex b2-r5 P2: rows that keep failing do not starve later mains; capped runs advance and wrap', async () => {
-        const mains = ['919000000215', '919000000211', '919000000213', '919000000212', '919000000214'].map((m) => ({ mobile: m, session: POOL }));
-        const { svc } = setup(mains, []);
-        const seen: string[][] = [];
-        let run: string[] = [];
-        jest.spyOn(svc, 'repairBackupForMobile').mockImplementation(async (m: string) => { run.push(m.slice(-1)); return { mobile: m, result: 'failed' }; });
-        for (let i = 0; i < 3; i++) { run = []; await svc.repairInUseMainBackups(2); seen.push(run); }
-        expect(seen).toEqual([['1', '2'], ['3', '4'], ['5', '1']]);
+    it('no budget left: nothing expired, no login', async () => {
+        const { svc, expireRow, login } = setup();
+        const budget = { left: 0 };
+        await expect(svc.repairExpiredBackup(M, POOL, poolClient(onlyPool) as any, { budget })).resolves.toBe('deferred');
+        expect(expireRow).not.toHaveBeenCalled();
+        expect(login).not.toHaveBeenCalled();
+        expect(budget.left).toBe(0);
     });
 
-    it('repairBackupForMobile: an inUse main is skipped unless allowInUse; with it, nothing connects while the lease is held', async () => {
-        const { svc } = setup([], [], { leaseFree: false });
+    it('a dead backup uses one unit of budget', async () => {
+        const { svc } = setup();
+        const budget = { left: 2 };
+        await expect(svc.repairExpiredBackup(M, POOL, poolClient(onlyPool) as any, { budget })).resolves.toBe('repaired');
+        expect(budget.left).toBe(1);
+    });
+
+    it('the row changed meanwhile (conditional expire hits 0): no login', async () => {
+        const { svc, login } = setup([LIVE_BACKUP], 0);
+        await expect(svc.repairExpiredBackup(M, POOL, poolClient(onlyPool) as any)).resolves.toBe('write_failed');
+        expect(login).not.toHaveBeenCalled();
+        expect(svc.users.replaceSessionOfRow).not.toHaveBeenCalled();
+    });
+
+    it('no live distinct row: the login list is not read (existing path)', async () => {
+        const { svc, login } = setup([{ mobile: M, session: 'dead-backup-X', tgId: '77', expired: true }]);
+        const client = poolClient(onlyPool);
+        await expect(svc.repairExpiredBackup(M, POOL, client as any)).resolves.toBe('repaired');
+        expect(client.invoke).not.toHaveBeenCalled();
+        expect(login).toHaveBeenCalledTimes(1);
+    });
+
+    it('repairBackupForMobile: an inUse main is skipped, nothing connected', async () => {
+        const { db } = makeDb();
+        const svc = new HoleService({ db }, { mobile: M, status: 'active', session: POOL, inUse: true });
         const verify = jest.spyOn(svc as any, 'createVerifiedSessionClient');
         await expect(svc.repairBackupForMobile(M)).resolves.toMatchObject({ result: 'skipped', detail: 'not an active, idle pool row' });
-        await expect(svc.repairBackupForMobile(M, { allowInUse: true })).resolves.toMatchObject({ result: 'skipped', detail: expect.stringContaining('cms lease held') });
         expect(verify).not.toHaveBeenCalled();
     });
 });

@@ -297,6 +297,11 @@ export class FakeTelegramServer {
 
     mobileOf(keyId: string): string | undefined { return this.keys.get(keyId)?.mobile; }
 
+    /** Live keys of a mobile: what account.GetAuthorizations lists (a dead key is gone from the list). */
+    liveKeysOf(mobile: string): string[] {
+        return [...this.keys.entries()].filter(([, k]) => k.mobile === mobile && k.state === 'live').map(([id]) => id);
+    }
+
     chat(mobile: string, chatId: string): ChatState {
         const k = `${mobile}:${chatId}`;
         let c = this.chats.get(k);
@@ -468,6 +473,13 @@ export class FakeTelegramClient {
                 c.readInboxMaxId = Math.max(c.readInboxMaxId, top);
                 return { className: 'messages.AffectedMessages' };
             });
+        }
+        if (method === 'account.GetAuthorizations') {
+            return this.call(method, () => ({
+                className: 'account.Authorizations',
+                authorizations: this.server.liveKeysOf(this.server.mobileOf(this.keyId) ?? '')
+                    .map((id, i) => ({ className: 'Authorization', current: id === this.keyId, hash: i + 1 })),
+            }));
         }
         return this.call(method, () => ({ className: `${method}Result` }));
     }

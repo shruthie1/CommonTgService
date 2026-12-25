@@ -132,11 +132,8 @@ describe('AccountMaintenanceService lifecycle ownership', () => {
         { mobile: POOL_M, tgId: '77', session: 'backup-key' },
         { mobile: '10000000009', tgId: '99', session: 'raw-key' },
       ]);
-      const touch = jest.fn(async () => true);
-      Object.assign(ctx.bufferClientService as any, { touchBackupKey: touch });
       const update = jest.spyOn(ctx.service as any, 'updateUser').mockResolvedValue(undefined);
       await ctx.service.processEligibleUsers(400, 0);
-      expect(touch).not.toHaveBeenCalled();
       expect(update).toHaveBeenCalledTimes(1);
       expect(update.mock.calls[0][0]).toMatchObject({ mobile: '10000000009' });
       expect(ctx.usersService.executeQuery.mock.calls[0][0].mobile).toEqual({ $nin: [POOL_M] });

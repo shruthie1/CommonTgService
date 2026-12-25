@@ -131,6 +131,22 @@ describe('UsersService', () => {
         expect(update.$set.expiredReason).toBe('401: AUTH_KEY_UNREGISTERED');
         expect(update.$set.expiredAt).toBeInstanceOf(Date);
     });
+
+    test('expireSessionRow returns what it expired (0 = row changed meanwhile) and never touches a pool doc', async () => {
+        const updateMany = jest.fn().mockReturnValue({ exec: jest.fn().mockResolvedValue({ matchedCount: 0, modifiedCount: 0 }) });
+        const find = jest.fn().mockReturnValue({
+            select: () => ({ lean: () => ({ exec: jest.fn().mockResolvedValue([{ _id: 'doc-1', session: 'backup-key' }]) }) }),
+        });
+        const buffer = { markAsInactive: jest.fn(), update: jest.fn(), findOne: jest.fn() };
+        const promote = { markAsInactive: jest.fn(), update: jest.fn(), findOne: jest.fn() };
+        const service = new UsersService({ find, updateMany } as any, {} as any, {} as any, {} as any, buffer as any, promote as any);
+
+        await expect(service.expireSessionRow('91999990001', 'backup-key', 'Backup login missing from pool authorizations')).resolves.toBe(0);
+        await expect(service.expireSessionRow('91999990001', 'other-key', 'Backup login missing from pool authorizations')).resolves.toBe(0);
+
+        expect(updateMany).toHaveBeenCalledTimes(1);
+        for (const m of [...Object.values(buffer), ...Object.values(promote)]) expect(m).not.toHaveBeenCalled();
+    });
 });
 
 // ─── Real-Mongo backed coverage ──────────────────────────────────────────────
@@ -220,6 +236,15 @@ describe('UsersService', () => {
             expect(docs.find((d: any) => d.session === 'pool-key')!.expired).toBe(false);
             expect(bufferClientService.markAsInactive).not.toHaveBeenCalled();
             expect(promoteClientService.markAsInactive).not.toHaveBeenCalled();
+        });
+
+        test('returns 0 when the row was already expired or no longer holds that session', async () => {
+            const mobile = '919999000072';
+            await model.collection.insertOne({ mobile, session: 'backup-key', tgId: 't-a', expired: true });
+            await model.collection.insertOne({ mobile, session: 'new-key', tgId: 't-a', expired: false });
+            await expect(service.expireSessionRow(mobile, 'backup-key', 'Backup login missing from pool authorizations')).resolves.toBe(0);
+            await expect(service.expireSessionRow(mobile, 'gone-key', 'Backup login missing from pool authorizations')).resolves.toBe(0);
+            expect((await model.findOne({ mobile, session: 'new-key' }).lean() as any).expired).toBe(false);
         });
     });
 
