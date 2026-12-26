@@ -76,6 +76,38 @@ describe('PaymentProofsService views', () => {
         expect(e.stamp).toBeNull();
     });
 
+    it('cold window load reads secondaryPreferred; a stamp re-reads its chat from the primary (prod 2026-12-26: primary 22 s)', async () => {
+        const mode = (rp: any): string => (rp === undefined ? 'primary' : typeof rp === 'string' ? rp : rp.mode);
+        const reads: string[] = [];
+        const record = (op: string) => function (this: any, filterOrKey: any, ...rest: any[]) {
+            const opts = op === 'distinct' ? rest[1] : rest[0];
+            reads.push(`${this.collectionName}.${op}=${mode(opts?.readPreference)}`);
+        };
+        // Every read reaches the driver's Collection.find / distinct with the options mongoose built.
+        const C = mongoose.mongo.Collection.prototype as any;
+        const realFind = C.find;
+        const realDistinct = C.distinct;
+        const f = jest.spyOn(C, 'find').mockImplementation(function (this: any, ...a: any[]) { record('find').apply(this, a as any); return realFind.apply(this, a); } as any);
+        const d = jest.spyOn(C, 'distinct').mockImplementation(function (this: any, ...a: any[]) { record('distinct').apply(this, a as any); return realDistinct.apply(this, a); } as any);
+        try {
+            const r = await service.views({ view: 'check' }, NOW);
+            expect(r.counts.check).toBe(1);
+            const windowReads = reads.filter((x) => !x.startsWith('clients.'));
+            expect(windowReads).toEqual(expect.arrayContaining([
+                'paymentProofs.find=secondaryPreferred', 'userData.distinct=secondaryPreferred', 'webChatUsers.distinct=secondaryPreferred',
+                'userData.find=secondaryPreferred', 'userIdentity.find=secondaryPreferred',
+            ]));
+            expect(windowReads.filter((x) => !x.endsWith('=secondaryPreferred'))).toEqual([]);
+
+            reads.length = 0;
+            const e = (r.entries as any[]).find((x) => x.chatId === '100');
+            await service.stampChat('100', { decision: 'fine', proofIds: e.history.map((h: any) => h.proofId) });
+            expect(reads).toEqual(['paymentProofs.find=primary']);
+        } finally {
+            f.mockRestore(); d.mockRestore();
+        }
+    });
+
     it('view=check&count=1 (2026-12-26): today-IST count of the same entries, no entries; default unchanged', async () => {
         const IST = 330 * 60_000;
         const day = (ms: number) => new Date(ms + IST).toISOString().slice(0, 10);

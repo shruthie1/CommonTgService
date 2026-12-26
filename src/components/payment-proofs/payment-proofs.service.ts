@@ -28,6 +28,16 @@ const CLIENT_ID_RE = /^[A-Za-z0-9_.-]{1,40}$/;
  * 0 = off), then served stale while one background reload runs. stampChat() and the fake-payment mark patch it in place.
  */
 export const DEFAULT_LIST_CACHE_MS = 60_000;
+/**
+ * Read preference of the whole-window load (proofs, marked chats, chatInfo). Prod 2026-12-26 (same 2,322 rows, same
+ * 1.5 MB): primary 15.6 s for the proofs read + 5.2 s for the userData join (the plan throttles primary transfer to
+ * ~100 KB/s; server time 11 ms), secondary 0.14-0.28 s + 0.05-0.11 s from VM2. Writes re-read their chat from the
+ * primary (rereadChat, chatChanged), and a window load re-reads the chats written in the last RECENT_WRITE_MS from the
+ * primary, so a secondary that is behind never brings back a card the operator just handled.
+ */
+export const WINDOW_READ_PREFERENCE = 'secondaryPreferred' as const;
+/** How long after a write a window load re-reads that chat from the primary (far above normal replication lag). */
+const RECENT_WRITE_MS = 2 * 60_000;
 /** Entries: the default 7-day window plus a few explicit older `since` windows. */
 export const MAX_CACHED_WINDOWS = 4;
 const DEFAULT_WINDOW_KEY = 'default';
@@ -163,6 +173,8 @@ export class PaymentProofsService {
     private readonly loading = new Map<string, { gen: number; promise: Promise<WindowData> }>();
     /** Bumped by every write; a load started before a write is neither joined nor stored after it. */
     private gen = 0;
+    /** chatId -> time of its last write through this process, for RECENT_WRITE_MS. */
+    private readonly recentWrites = new Map<string, number>();
     /** chatId -> the last logged details-page ask decision (logAskDecisions logs only changes). */
     private readonly askDecisions = new Map<string, string>();
 
@@ -341,21 +353,42 @@ export class PaymentProofsService {
             .find({ createdAt: { $gte: new Date(from) } }, CLASSIFY_PROJECTION)
             .sort({ createdAt: -1, _id: -1 })
             .limit(MAX_WINDOW_ROWS + 1)
+            .read(WINDOW_READ_PREFERENCE)
             .lean<PaymentProofRow[]>()
             .exec();
         const truncated = rows.length > MAX_WINDOW_ROWS;
         if (truncated) rows.length = MAX_WINDOW_ROWS;
         // Every marked chat is in the "Fake & muted" view, also with no proof left in the window (23 chats on
         // 2026-11-07; the distinct read took 95 ms).
-        const tgMarkedIds = (await this.userDataModel.distinct('chatId', { fakePaymentAt: { $ne: null } }).exec()).map(String);
+        const tgMarkedIds = (await this.userDataModel.distinct('chatId', { fakePaymentAt: { $ne: null } }).read(WINDOW_READ_PREFERENCE).exec()).map(String);
         let webMarkedIds: string[] = [];
         if (typeof this.userDataModel.db?.collection === 'function') {
-            const rawWeb = await this.userDataModel.db.collection('webChatUsers').distinct('webChatId', { blocked: true, webChatId: { $exists: true, $ne: null } });
+            const rawWeb = await this.userDataModel.db.collection('webChatUsers').distinct(
+                'webChatId', { blocked: true, webChatId: { $exists: true, $ne: null } }, { readPreference: WINDOW_READ_PREFERENCE });
             webMarkedIds = Array.isArray(rawWeb) ? rawWeb.filter((v): v is string => typeof v === 'string' && v.length > 0) : [];
         }
         const markedIds = [...tgMarkedIds, ...webMarkedIds];
-        const chats = await this.chatInfo([...new Set([...rows.map((row) => String(row.chatId)), ...markedIds])]);
-        return this.derive({ loadedAt: now, rows, truncated, chats });
+        const chats = await this.chatInfo([...new Set([...rows.map((row) => String(row.chatId)), ...markedIds])], WINDOW_READ_PREFERENCE);
+        return this.derive({ loadedAt: now, truncated, ...(await this.withRecentWrites(rows, chats)) });
+    }
+
+    /** The loaded window with the recently written chats replaced by a primary read (no read when there are none). */
+    private async withRecentWrites(rows: PaymentProofRow[], chats: Map<string, ChatEntry>): Promise<Pick<WindowData, 'rows' | 'chats'>> {
+        const cutoff = Date.now() - RECENT_WRITE_MS;
+        for (const [id, at] of this.recentWrites) if (at < cutoff) this.recentWrites.delete(id);
+        const ids = [...this.recentWrites.keys()];
+        if (!ids.length) return { rows, chats };
+        const [written, info] = await Promise.all([
+            this.proofModel.find({ chatId: { $in: ids } }, CLASSIFY_PROJECTION).lean<PaymentProofRow[]>().exec(),
+            this.chatInfo(ids),
+        ]);
+        const fresh = new Map(written.map((r) => [String(r._id), r]));
+        const nextChats = new Map(chats);
+        for (const id of ids) {
+            const e = info.get(id);
+            if (e) nextChats.set(id, e); else nextChats.delete(id);
+        }
+        return { rows: rows.map((r) => fresh.get(String(r._id)) ?? r), chats: nextChats };
     }
 
     /** classify + review model from rows + chats (cheap; re-run after a patch since buildReviewModel sets c.repeat). */
@@ -393,8 +426,9 @@ export class PaymentProofsService {
      * Re-reads what one write changed and patches every cached window in place, so the operator's next list shows it.
      * If the re-read fails the cache is dropped (the next list reloads) and the error is logged.
      */
-    private async patchWindows(what: string, apply: () => Promise<(w: WindowData) => WindowData | null>): Promise<void> {
+    private async patchWindows(what: string, chatId: string, apply: () => Promise<(w: WindowData) => WindowData | null>): Promise<void> {
         this.gen++;
+        this.recentWrites.set(chatId, Date.now());
         if (!this.windows.size) return;
         try {
             const patch = await apply();
@@ -411,13 +445,13 @@ export class PaymentProofsService {
     /** Called by PaymentUncreditService after it wrote a proof of the chat (journal, review stamp). */
     async proofsChanged(chatId: string): Promise<void> {
         const id = String(chatId);
-        await this.patchWindows(`uncredit ${id}`, () => this.rereadChat(id));
+        await this.patchWindows(`uncredit ${id}`, id, () => this.rereadChat(id));
     }
 
     /** Called by FakePaymentService after a mark / unmark wrote userData for the chat. */
     async chatChanged(chatId: string): Promise<void> {
         const id = String(chatId);
-        await this.patchWindows(`fake-payment ${id}`, async () => {
+        await this.patchWindows(`fake-payment ${id}`, id, async () => {
             const fresh = (await this.chatInfo([id])).get(id);
             return (w) => {
                 // Also a chat with no proof in the window: a marked chat is listed in the muted view regardless.
@@ -429,20 +463,24 @@ export class PaymentProofsService {
         });
     }
 
-    /** userData rows of the chats (index chatId_Profile): per-persona info + chat-level fake mark. */
-    private async chatInfo(chatIds: string[]) {
+    /**
+     * userData rows of the chats (index chatId_Profile): per-persona info + chat-level fake mark. readPreference:
+     * the window load passes WINDOW_READ_PREFERENCE; chatChanged (after a write) reads the primary.
+     */
+    private async chatInfo(chatIds: string[], readPreference: typeof WINDOW_READ_PREFERENCE | 'primary' = 'primary') {
         const out = new Map<string, ChatEntry>();
         for (let i = 0; i < chatIds.length; i += USERDATA_IN_CHUNK) {
             const chunk = chatIds.slice(i, i + USERDATA_IN_CHUNK);
             const docs = await this.userDataModel
                 .find({ chatId: { $in: chunk } }, CHAT_USER_PROJECTION)
+                .read(readPreference)
                 .lean<ChatUser[]>()
                 .exec();
             // Display name (owner 2026-11-07): tg-aut stores userData.username as `@username || firstName`, so it is a
             // first name exactly when the person has no Telegram handle (userIdentity.handle; index chatId_unique). Live
             // 2026-11-07, 1,000 newest chats: username = handle on 425/426 with a handle, a first name on 574/574 without.
             const handles = new Map((await this.proofModel.db.collection('userIdentity')
-                .find({ chatId: { $in: chunk } }, { projection: { _id: 0, chatId: 1, handle: 1 } }).toArray())
+                .find({ chatId: { $in: chunk } }, { projection: { _id: 0, chatId: 1, handle: 1 }, readPreference }).toArray())
                 .map((x) => [String(x.chatId), typeof x.handle === 'string' && x.handle ? x.handle : null]));
             for (const d of docs) {
                 const key = String(d.chatId);
@@ -461,7 +499,7 @@ export class PaymentProofsService {
                 const webDocs = await this.proofModel.db.collection('webChatUsers')
                     .find(
                         { webChatId: { $in: webIds } },
-                        { projection: { webChatId: 1, clientId: 1, blocked: 1, blockedAt: 1, blockedBy: 1, blockedReason: 1, updatedAt: 1, totalPaid: 1, highestPaid: 1 } },
+                        { projection: { webChatId: 1, clientId: 1, blocked: 1, blockedAt: 1, blockedBy: 1, blockedReason: 1, updatedAt: 1, totalPaid: 1, highestPaid: 1 }, readPreference },
                     )
                     .toArray();
                 for (const w of webDocs) {
@@ -568,7 +606,7 @@ export class PaymentProofsService {
         const review: ProofReview = { decision, at: now };
         const res = await this.proofModel.updateMany(filter, { $set: { review } }).exec();
         if (!res.matchedCount) throw new NotFoundException('no such proof of this chat');
-        await this.patchWindows(`stamp chat ${id}`, () => this.rereadChat(id));
+        await this.patchWindows(`stamp chat ${id}`, id, () => this.rereadChat(id));
         return { chatId: id, decision, stamped: res.matchedCount };
     }
 
@@ -585,7 +623,7 @@ export class PaymentProofsService {
             { _id: { $in: open.map((r) => r._id) }, 'ask.state': 'open' },
             { $set: { 'ask.state': 'resolved', 'ask.resolvedAt': now, 'ask.closedAt': now, 'ask.closedBy': by } },
         ).exec();
-        await this.patchWindows(`close fraud asks ${chatId}`, () => this.rereadChat(chatId));
+        await this.patchWindows(`close fraud asks ${chatId}`, chatId, () => this.rereadChat(chatId));
         return { proofIds: open.map((r) => proofIdOf(r)), blocked: open.filter((r) => !!r.ask?.blockedAt).length };
     }
 

@@ -37,9 +37,9 @@ class FakePg {
     }
 }
 
-/** A find() chain whose exec rejects (the window read is find().sort().limit().lean().exec()). */
+/** A find() chain whose exec rejects (the window read is find().sort().limit().read().lean().exec()). */
 const failingFind = (err: Error): any => {
-    const q: any = { sort: () => q, limit: () => q, lean: () => q, exec: () => Promise.reject(err) };
+    const q: any = { sort: () => q, limit: () => q, read: () => q, lean: () => q, exec: () => Promise.reject(err) };
     return q;
 };
 
@@ -129,6 +129,31 @@ describe('PaymentProofsService list cache', () => {
         expect(unmarked.counts.marked).toBe(0);
         expect(unmarked.items.find((i) => i.chatId === '333')?.fakePaymentAt).toBeNull();
         expect(windowFinds()).toBe(1);
+    });
+
+    it('(c) a reload that reads a lagging secondary right after a write keeps the stamp and the mark', async () => {
+        const fake = new FakePaymentService(userData as any, new FakePg() as any, service);
+        await service.list({ state: 'all' }, NOW);
+        // The secondary stays at the state before the writes: the window read and its chat rows return this snapshot.
+        const oldRows = await proofs.find({}).sort({ createdAt: -1, _id: -1 }).lean().exec();
+        const oldChats = await (service as any).chatInfo(['111', '333']);
+        findSpy.mockRestore();
+        const realFind = proofs.find.bind(proofs);
+        findSpy = jest.spyOn(proofs, 'find').mockImplementation(((...args: any[]) => {
+            if (!args[0] || !('createdAt' in args[0])) return (realFind as any)(...args);
+            const q: any = { sort: () => q, limit: () => q, read: () => q, lean: () => q, exec: async () => oldRows.map((r) => ({ ...r })) };
+            return q;
+        }) as any);
+        const realInfo = (service as any).chatInfo.bind(service);
+        jest.spyOn(service as any, 'chatInfo').mockImplementation((ids: any, pref: any) => (pref === 'secondaryPreferred' ? Promise.resolve(new Map(oldChats)) : realInfo(ids, pref)));
+
+        await service.stampChat('111', { decision: 'fine', proofIds: ['ramya1-111-2'] }, new Date(NOW));
+        await fake.mark('333', { by: 'ops', reason: 'edited' });
+        await service.list({ state: 'all' }, NOW + 61_000); // starts the background reload
+        await until(async () => (service as any).windows.get('default').loadedAt === NOW + 61_000);
+        const after = await service.list({ state: 'all' }, NOW + 62_000);
+        expect(after.items.find((i) => i.telegramMsgId === 2)?.stamp?.decision).toBe('fine');
+        expect(after.items.find((i) => i.chatId === '333')?.fakePaymentAt).toBeInstanceOf(Date);
     });
 
     it('(d) a stale copy is served at once while one background reload runs, then the reload is used', async () => {
