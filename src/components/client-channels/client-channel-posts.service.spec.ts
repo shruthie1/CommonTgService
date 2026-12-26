@@ -1,3 +1,4 @@
+import { Logger } from '@nestjs/common';
 import { Model } from 'mongoose';
 import { ClientChannelPostsService, clientChannelPostIntervalMs, nextChannelPostAt, formatClientChannelPost } from './client-channel-posts.service';
 import { ClientChannelSchema } from './client-channel.schema';
@@ -454,25 +455,44 @@ describe('durable client channel publishing', () => {
 
     it('strips an optional model-supplied Team prefix without adding a sender label', async () => {
         generation = 'Team: Koi sawaal hai?';
-        expect(await service().generateTeamReply('Post')).toBe('Koi sawaal hai?');
+        expect(await service().generateTeamReply('Post', 'client')).toBe('Koi sawaal hai?');
     });
 
     it.each(['x'.repeat(141), 'First\nSecond', 'https://unapproved.test', '@someone', '**bold**', '<i>text</i>'])(
         'preserves custom generated comment text without imposing formatting restrictions: %s', async (body) => {
             generation = body;
-            expect(await service().generateTeamReply('Post')).toBe(body);
+            expect(await service().generateTeamReply('Post', 'client')).toBe(body);
             expect(sends()).toHaveLength(0);
         },
     );
 
     it('skips without AI keys or post text, with no fixed-text fallback', async () => {
-        expect(await service().generateTeamReply(' ')).toBeNull();
+        expect(await service().generateTeamReply(' ', 'client')).toBeNull();
         const keys = Object.fromEntries(Object.entries(process.env).filter(([name]) => name.startsWith('GEMINI_KEY_') || name === 'GROQ_API_KEYS'));
         try {
             for (const name of Object.keys(keys)) delete process.env[name];
-            expect(await service().generateTeamReply('Post')).toBeNull();
+            expect(await service().generateTeamReply('Post', 'client')).toBeNull();
             expect(requests).not.toHaveBeenCalled();
         } finally { Object.assign(process.env, keys); }
+    });
+
+    it('gives the comment prompt the persona name of the client that owns the channel, and logs it', async () => {
+        const log = jest.spyOn(Logger.prototype, 'log').mockImplementation();
+        await service().generateTeamReply('Post', 'persona1');
+        expect(clients.findOne).toHaveBeenCalledWith('persona1', false);
+        const ai = requests.mock.calls.find(([url]) => url.includes('generativelanguage.googleapis.com'));
+        expect(ai[1].body).toContain('\\"persona\\":\\"Persona\\"');
+        expect(log).toHaveBeenCalledWith('client-channel kind=comment_context client=persona1 persona=Persona');
+        log.mockRestore();
+    });
+
+    it.each([null, {}, { name: ' ' }])('skips the comment and logs why when the client has no name: %p', async (client) => {
+        const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+        clients.findOne.mockResolvedValue(client);
+        expect(await service().generateTeamReply('Post', 'persona1')).toBeNull();
+        expect(requests).not.toHaveBeenCalled();
+        expect(warn).toHaveBeenCalledWith('client-channel kind=comment_skipped client=persona1 reason=no_persona_name');
+        warn.mockRestore();
     });
 
     it('stops team generation at its total budget instead of starting another slow model', async () => {
@@ -481,7 +501,7 @@ describe('durable client channel publishing', () => {
             now.mockReturnValue(10_001);
             return { ok: false, headers: { get: () => null } };
         });
-        await expect(service().generateTeamReply('Post')).rejects.toThrow('Channel post request failed');
+        await expect(service().generateTeamReply('Post', 'client')).rejects.toThrow('Channel post request failed');
         expect(requests).toHaveBeenCalledTimes(1);
         expect(sends()).toHaveLength(0);
     });

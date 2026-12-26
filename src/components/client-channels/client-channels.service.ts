@@ -49,10 +49,10 @@ export class ClientChannelsService {
 
     /** `outcome` is filled as the pick runs (logging only), so a caller that catches an error still has it. */
     async engageRandomChannel(client: TelegramClient, userTgId: string, outcome: EngageOutcome = newEngageOutcome(), allowComment = true): Promise<EngageOutcome> {
-        const [channel] = await this.model.aggregate<Pick<ClientChannelDocument, '_id' | 'channelId' | 'username'>>([
+        const [channel] = await this.model.aggregate<Pick<ClientChannelDocument, '_id' | 'clientId' | 'channelId' | 'username'>>([
             { $match: { status: 'active', channelId: { $type: 'string', $ne: '' }, username: { $type: 'string', $ne: '' } } },
             { $sample: { size: 1 } },
-            { $project: { _id: 1, channelId: 1, username: 1 } },
+            { $project: { _id: 1, clientId: 1, channelId: 1, username: 1 } },
         ]);
         if (!channel) { outcome.reason = 'no_channel'; return outcome; }
         const stateId = `${userTgId}:${normalizeTelegramChannelId(channel.channelId)}`;
@@ -77,7 +77,7 @@ export class ClientChannelsService {
                     throw error;
                 }
                 // Reserve before AI too, so competing refreshes cannot multiply model calls.
-                const body = await this.postText.generateTeamReply(postText);
+                const body = await this.postText.generateTeamReply(postText, channel.clientId);
                 if (!body || !await active()) return;
                 await send(body);
                 await this.commentState.updateOne({

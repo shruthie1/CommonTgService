@@ -160,7 +160,7 @@ describe('raw-user client-channel engagement', () => {
         expect(model.aggregate).toHaveBeenCalledWith([
             { $match: { status: 'active', channelId: { $type: 'string', $ne: '' }, username: { $type: 'string', $ne: '' } } },
             { $sample: { size: 1 } },
-            { $project: { _id: 1, channelId: 1, username: 1 } },
+            { $project: { _id: 1, clientId: 1, channelId: 1, username: 1 } },
         ]);
         expect(client.getEntity).not.toHaveBeenCalled();
     });

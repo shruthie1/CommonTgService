@@ -47,6 +47,7 @@ describe('durable per-user comment reservation', () => {
         });
         expect((await run()).reaction).toBe('👍');
         expect(send).toHaveBeenCalledTimes(1);
+        expect(ai.generateTeamReply).toHaveBeenCalledWith('Post', 'client');
         expect(ai.generateTeamReply).toHaveBeenCalledTimes(1);
         expect(await state.countDocuments()).toBe(1);
         await run();
