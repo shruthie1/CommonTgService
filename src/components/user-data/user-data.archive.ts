@@ -44,9 +44,12 @@ export async function readArchive(file: string): Promise<{ docs: Record<string, 
     return { docs: decodeArchive(raw), sha256: sha256Of(raw) };
 }
 
-/** Archive file name of a run: UTC time + pid, so two runs never share a name (`wx` refuses an existing file anyway). */
-export function archiveFileName(now: number): string {
-    return `userData-${new Date(now).toISOString().replace(/[:.]/g, '-')}-${process.pid}.ejson.gz`;
+/**
+ * Archive file name of a run: UTC time + pid, so two runs never share a name (`wx` refuses an existing file anyway).
+ * `part` (1-based) names each file of a run that archives in parts.
+ */
+export function archiveFileName(now: number, part?: number): string {
+    return `userData-${new Date(now).toISOString().replace(/[:.]/g, '-')}-${process.pid}${part ? `-p${part}` : ''}.ejson.gz`;
 }
 
 export interface FreeSpaceCheck {
@@ -72,7 +75,8 @@ export async function writeVerifiedArchive(
     now: number,
     minFreeBytes: number,
     space: FreeSpaceCheck = statfsFreeSpace,
-    onOpen?: (file: string) => void,
+    onOpen?: (file: string, sha256: string) => void,
+    part?: number,
 ): Promise<ArchiveResult> {
     await fs.mkdir(dir, { recursive: true, mode: 0o700 });
     const raw = encodeArchive(docs);
@@ -82,10 +86,10 @@ export async function writeVerifiedArchive(
     if (!(free - gz.length >= minFreeBytes)) {
         throw new Error(`archive refused: ${free} bytes free, archive ${gz.length} bytes, minimum free ${minFreeBytes}`);
     }
-    const file = path.join(dir, archiveFileName(now));
+    const file = path.join(dir, archiveFileName(now, part));
     const handle = await fs.open(file, 'wx', 0o600);
     // Named as soon as it exists, so a run killed mid-write still leaves its file name in the log.
-    onOpen?.(file);
+    onOpen?.(file, sha256);
     try {
         await handle.writeFile(gz);
         await handle.sync();

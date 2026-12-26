@@ -20,8 +20,11 @@ import { FreeSpaceCheck, statfsFreeSpace, writeVerifiedArchive } from './user-da
  * paymentProofLedger row, no `<clientId>::owed` events row and no Postgres payment_event row exists for the chatId.
  * A check that cannot be read throws: before the first delete that removes nothing; later it stops the run.
  *
- * Order: choose (all checks) -> archive the full rows to one verified file -> per batch of chats: recheck everything,
- * then delete each row by _id + the archived lastMsgTimeStamp + updatedAt + the full row predicate again.
+ * Order: choose (all checks; only ids are held) -> per part of at most RETENTION_ARCHIVE_ROWS rows (whole chats):
+ * archive the part's full rows to its own verified file, then per batch of chats: recheck everything, then delete each
+ * row by _id + the archived lastMsgTimeStamp + updatedAt + the full row predicate again. Parts bound the memory: the
+ * first live run (2026-12-26) held all 10,000 full rows plus their archive copies at once and pm2 killed ums over its
+ * 300 MB limit after the first delete batch.
  * Remaining window: a write to another persona row, or a new payment record, between a batch's recheck and its
  * bulkWrite; and a write to the row itself that leaves lastMsgTimeStamp, updatedAt and every predicate field unchanged
  * between the batch's full-row re-read and its bulkWrite (one round trip, milliseconds). A row that differs in any
@@ -45,6 +48,11 @@ export const RETENTION_NIGHTLY_CAP = 10_000;
 export const RETENTION_BATCH_ROWS = 200;
 /** Pause between delete batches: the database is throttled and serves live payments. */
 export const RETENTION_BATCH_PAUSE_MS = 3_000;
+/**
+ * Full rows archived and deleted per part (whole chats; one archive file per part). Measured in-process on 10,000
+ * synthetic rows shaped like the live archive: one 10,000-row part peaked ~77 MB heap / ~100-130 MB RSS above base.
+ */
+export const RETENTION_ARCHIVE_ROWS = 1_000;
 /** Chats checked per read while choosing. */
 export const RETENTION_CHECK_CHATS = 200;
 /** Disk that must stay free after the archive write. */
@@ -202,9 +210,13 @@ export interface RetentionSummary {
     /** Rows of removed people kept on their own: active within 30 days (or odd-typed) on that persona. */
     rowsKept: number;
     capReached: boolean;
-    /** Archive file name (no path, no personal data), null when nothing was archived. */
+    /** First archive file name of the run (no path, no personal data), null when nothing was archived. */
     file: string | null;
+    /** Archive files written (one per part; each named and checksummed in its archive_open line). */
+    files: number;
+    /** sha256 of the first file. */
     sha256: string | null;
+    /** Compressed bytes of all files. */
     archiveBytes: number;
     ms: number;
     error?: string;
@@ -229,8 +241,26 @@ type AnyCollection = {
 export function formatRetentionSummary(s: RetentionSummary): string {
     const kept = Object.entries(s.kept).map(([k, n]) => `kept_${k}=${n}`).join(' ');
     return `userdata-retention kind=summary scanned=${s.scanned} chats=${s.chats}${kept ? ` ${kept}` : ''} archived=${s.archived} `
-        + `deleted=${s.deleted} race_kept=${s.raceKept} rows_kept_active=${s.rowsKept} cap_reached=${s.capReached} file=${s.file ?? '-'} `
+        + `deleted=${s.deleted} race_kept=${s.raceKept} rows_kept_active=${s.rowsKept} cap_reached=${s.capReached} file=${s.file ?? '-'} files=${s.files} `
         + `bytes=${s.archiveBytes} sha256=${s.sha256 ? s.sha256.slice(0, 16) : '-'} ms=${s.ms}${s.error ? ` error=${s.error}` : ''}`;
+}
+
+/** Chosen chats split into parts of at most RETENTION_ARCHIVE_ROWS rows (whole chats; a part may hold fewer). */
+function archiveParts(chosen: Map<string, ChatCheck>): Map<string, ChatCheck>[] {
+    const parts: Map<string, ChatCheck>[] = [];
+    let current = new Map<string, ChatCheck>();
+    let rows = 0;
+    for (const [chatId, c] of chosen) {
+        if (current.size && rows + c.ids.length > RETENTION_ARCHIVE_ROWS) {
+            parts.push(current);
+            current = new Map();
+            rows = 0;
+        }
+        current.set(chatId, c);
+        rows += c.ids.length;
+    }
+    if (current.size) parts.push(current);
+    return parts;
 }
 
 @Injectable()
@@ -257,19 +287,23 @@ export class UserDataRetentionService {
         return this.userDataModel.db.collection(name) as unknown as AnyCollection;
     }
 
-    /** One run. Throws on any failure after logging the summary line; deletes nothing before the archive is verified. */
+    /** One run. Throws on any failure after logging the summary line; deletes no row before its part's archive is verified. */
     async run(now: number = Date.now()): Promise<RetentionSummary> {
         const started = Date.now();
         const s: RetentionSummary = {
             scanned: 0, chats: 0, kept: {}, archived: 0, deleted: 0, raceKept: 0, rowsKept: 0, capReached: false,
-            file: null, sha256: null, archiveBytes: 0, ms: 0,
+            file: null, files: 0, sha256: null, archiveBytes: 0, ms: 0,
         };
         try {
             await this.preflight();
             const chosen = await this.choose(now, s);
             if (chosen.size === 0) return s;
-            const archived = await this.archive(chosen, now, s);
-            await this.deleteBatches(archived, now, s);
+            const parts = archiveParts(chosen);
+            for (let p = 0; p < parts.length; p++) {
+                if (p > 0) await this.pause(RETENTION_BATCH_PAUSE_MS);
+                const archived = await this.archive(parts[p], now, s, p + 1);
+                await this.deleteBatches(archived, now, s);
+            }
             return s;
         } catch (error) {
             s.error = String((error as Error)?.message ?? error).replace(/\d{6,}/g, (r) => `****${r.slice(-4)}`).slice(0, 200);
@@ -410,8 +444,8 @@ export class UserDataRetentionService {
         return out;
     }
 
-    /** Read the full chosen rows (BSON types kept), drop chats that changed, write + verify the archive file. */
-    private async archive(chosen: Map<string, ChatCheck>, now: number, s: RetentionSummary): Promise<Map<string, Record<string, unknown>[]>> {
+    /** Read one part's full rows (BSON types kept), drop chats that changed, write + verify the part's archive file. */
+    private async archive(chosen: Map<string, ChatCheck>, now: number, s: RetentionSummary, part: number): Promise<Map<string, Record<string, unknown>[]>> {
         const byId = new Map<string, Record<string, unknown>>();
         const rawIds = [...chosen.values()].flatMap((c) => c.raw);
         for (let i = 0; i < rawIds.length; i += 500) {
@@ -433,11 +467,13 @@ export class UserDataRetentionService {
         const all = [...archived.values()].flat();
         if (all.length === 0) return archived;
         const result = await writeVerifiedArchive(this.archiveDir, all, now, RETENTION_MIN_FREE_BYTES, this.space,
-            (file) => this.logger.log(`userdata-retention kind=archive_open file=${path.basename(file)}`));
-        s.archived = result.count;
-        s.file = path.basename(result.file);
-        s.sha256 = result.sha256;
-        s.archiveBytes = result.bytes;
+            (file, sha256) => this.logger.log(`userdata-retention kind=archive_open file=${path.basename(file)} sha256=${sha256.slice(0, 16)}`),
+            part);
+        s.archived += result.count;
+        s.files++;
+        s.file ??= path.basename(result.file);
+        s.sha256 ??= result.sha256;
+        s.archiveBytes += result.bytes;
         return archived;
     }
 

@@ -305,6 +305,14 @@ export const HEAL_DEFAULT_LIMIT = 50;
 /** Cap on reading the account's login list before a backup repair. A slow reply changes nothing. */
 const LOGIN_LIST_TIMEOUT_MS = 10_000;
 
+/** A login-list read error as one short name: `timeout`, the Telegram RPC code (e.g. AUTH_KEY_UNREGISTERED), or the class name. */
+function loginListErrorName(error: unknown): string {
+    const e = error as { errorMessage?: unknown; message?: unknown; name?: unknown } | null;
+    if (typeof e?.message === 'string' && e.message.startsWith('login list timeout')) return 'timeout';
+    const name = typeof e?.errorMessage === 'string' && e.errorMessage ? e.errorMessage : typeof e?.name === 'string' && e.name ? e.name : 'unknown';
+    return name.replace(/\s+/g, '_').replace(/\d{6,}/g, (r) => `****${r.slice(-4)}`).slice(0, 60);
+}
+
 /**
  * Weekly reconnect (owner 2026-12-02: "reconnects of every entry at least once a week"). An entry is
  * due once its last connect (lastConnectedAt, lastChecked or organicActivityAt, whichever is latest)
@@ -5405,7 +5413,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
         if (distinct.length) {
             // 2026-12-26: a live-marked backup can be dead (Telegram removed it; nothing connected it since). The pool
             // client lists the account's logins: only the pool login itself = the stored backup is gone. 0 connects.
-            if (!(await this.onlyPoolLoginListed(client))) return 'none_needed';
+            if (!(await this.onlyPoolLoginListed(client, mobile))) return 'none_needed';
             // M5: spent budget -> change nothing; the next run sees the same list.
             if (opts.budget && opts.budget.left <= 0) return 'deferred';
             this.logger.warn(`users-session kind=backup_dead mobile=${maskMobile(mobile)} rows=${distinct.length}: not in the pool's login list`);
@@ -5434,14 +5442,16 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
     /**
      * True only when account.GetAuthorizations on the open pool client returns a valid list holding exactly one login,
      * the current one (the pool key). An error, an empty or odd list, or any other login listed: false. One RPC, no connect.
+     * A failed or timed-out read logs one `login_list_failed` warning (the backup is then left as it is).
      */
-    private async onlyPoolLoginListed(client: TelegramClient): Promise<boolean> {
+    private async onlyPoolLoginListed(client: TelegramClient, mobile: string): Promise<boolean> {
         try {
             // Capped: a swap waits on this read (ensureCutoverBackup).
             const res = await withTimeout(() => client.invoke(new Api.account.GetAuthorizations()), { timeout: LOGIN_LIST_TIMEOUT_MS, errorMessage: 'login list timeout' });
             const list = (res as { authorizations?: unknown })?.authorizations;
             return Array.isArray(list) && list.length === 1 && (list[0] as { current?: unknown })?.current === true;
-        } catch {
+        } catch (error) {
+            this.logger.warn(`users-session kind=login_list_failed mobile=${maskMobile(mobile)} error=${loginListErrorName(error)}`);
             return false;
         }
     }

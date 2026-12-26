@@ -515,8 +515,60 @@ describe('UserDataRetentionService.run', () => {
         expect(s.capReached).toBe(true);
         expect(w.users.docs).toHaveLength(5);
         expect(w.users.bulkCalls).toBe(50);
-        // 49 between choose chunks (50 x 200 chats) + 19 between archive reads (20 x 500 rows) + 49 between deletes.
-        expect((w.svc as any).pause).toHaveBeenCalledTimes(49 + 19 + 49);
+        // 49 between choose chunks (50 x 200 chats) + 9 between the 10 parts of 1,000 rows + per part 1 between its
+        // 2 archive reads (500 rows) and 4 between its 5 delete batches.
+        expect((w.svc as any).pause).toHaveBeenCalledTimes(49 + 9 + 10 * (1 + 4));
+    }, 60_000);
+
+    it('archives and deletes in parts of at most 1,000 rows: each part is deleted before the next is read (memory bound)', async () => {
+        // 2026-12-26: one 10,000-row archive (all full rows + their copies held at once) pushed ums over its pm2 limit.
+        const rows = Array.from({ length: 2_500 }, (_, i) => row(String(9_100_000 + i), 'p1'));
+        const w = await world(rows);
+        const events: string[] = [];
+        const log = (w.svc as any).logger.log as jest.Mock;
+        log.mockImplementation((m: string) => { if (/archive_open/.test(m)) events.push('archive'); });
+        w.users.beforeBulk = () => { if (events[events.length - 1] !== 'delete') events.push('delete'); };
+        const s = await w.svc.run(NOW);
+        expect(s.deleted).toBe(2_500);
+        expect(s.archived).toBe(2_500);
+        const files = archiveFiles(w).sort();
+        expect(files).toHaveLength(3);
+        expect((s as any).files).toBe(3);
+        const counts = await Promise.all(files.map(async (f) => (await readArchive(path.join(w.svc.archiveDir, f))).docs.length));
+        expect(Math.max(...counts)).toBeLessThanOrEqual(1_000);
+        expect(counts.reduce((a, b) => a + b, 0)).toBe(2_500);
+        expect(s.file).toBe(files[0]);
+        // archive writes and deletes alternate per part: never every row archived (held) before the first delete
+        expect(events.join(',')).toBe('archive,delete,archive,delete,archive,delete');
+        const opens = (w.svc as any).logger.log.mock.calls.map(([m]: [string]) => m).filter((m: string) => /archive_open/.test(m));
+        expect(opens).toHaveLength(3);
+        for (const m of opens) expect(m).toMatch(/ sha256=[0-9a-f]{16}$/);
+    }, 60_000);
+
+    it('the restore script restores every part file; each checksum matches its archive_open line', async () => {
+        // eslint-disable-next-line @typescript-eslint/no-var-requires
+        const restore = require('../../../../scripts/restore-userdata-archive.cjs');
+        const rows = Array.from({ length: 2_100 }, (_, i) => row(String(9_200_000 + i), 'p1'));
+        const w = await world(rows.map((r) => ({ ...r })));
+        await w.svc.run(NOW);
+        expect(w.users.docs).toHaveLength(0);
+        const opens = ((w.svc as any).logger.log.mock.calls as [string][]).map(([m]) => m).filter((m) => /archive_open/.test(m));
+        expect(opens).toHaveLength(3);
+        const col = {
+            docs: [] as any[],
+            async findOne(f: any) { return this.docs.find((d) => (f._id ? String(d._id) === String(f._id) : d.chatId === f.chatId && d.profile === f.profile)) ?? null; },
+            async insertOne(d: any) { this.docs.push(d); },
+        };
+        for (const line of opens) {
+            const [, file, sha] = /file=(\S+) sha256=([0-9a-f]{16})$/.exec(line)!;
+            const { docs, sha256 } = restore.readArchive(path.join(w.svc.archiveDir, file), mongoose.mongo);
+            expect(sha256.slice(0, 16)).toBe(sha);
+            expect(await restore.restoreRows(col, docs, { apply: true })).toMatchObject({ inserted: docs.length, failed: 0 });
+        }
+        expect(col.docs.map((d) => String(d._id)).sort()).toEqual(rows.map((r) => String(r._id)).sort());
+        // a second pass over the same files inserts nothing (rows already present)
+        const again = restore.readArchive(path.join(w.svc.archiveDir, /file=(\S+) /.exec(opens[0])![1]), mongoose.mongo);
+        expect(await restore.restoreRows(col, again.docs, { apply: true })).toMatchObject({ inserted: 0, present: again.docs.length });
     }, 60_000);
 
     it('one summary line without chat ids', async () => {
@@ -524,14 +576,14 @@ describe('UserDataRetentionService.run', () => {
         await w.svc.run(NOW);
         const lines = (w.svc as any).logger.log.mock.calls.map(([m]: [string]) => m);
         expect(lines).toHaveLength(2);
-        expect(lines[0]).toMatch(/^userdata-retention kind=archive_open file=userData-\S+\.ejson\.gz$/);
+        expect(lines[0]).toMatch(/^userdata-retention kind=archive_open file=userData-\S+\.ejson\.gz sha256=[0-9a-f]{16}$/);
         expect(lines[1]).toMatch(/^userdata-retention kind=summary scanned=1 chats=1 archived=1 deleted=1 /);
         expect(lines.join(' ')).not.toMatch(/99123456/);
     });
 
     it('idle window is 30 days', () => {
         expect(RETENTION_IDLE_MS).toBe(30 * DAY);
-        expect(formatRetentionSummary({ scanned: 0, chats: 0, kept: {}, archived: 0, deleted: 0, raceKept: 0, rowsKept: 0, capReached: false, file: null, sha256: null, archiveBytes: 0, ms: 0 }))
+        expect(formatRetentionSummary({ scanned: 0, chats: 0, kept: {}, archived: 0, deleted: 0, raceKept: 0, rowsKept: 0, capReached: false, file: null, files: 0, sha256: null, archiveBytes: 0, ms: 0 }))
             .toContain('file=-');
     });
 });

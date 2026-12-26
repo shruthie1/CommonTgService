@@ -3,9 +3,12 @@
  * Restore rows from a userData retention archive (src/components/user-data/user-data.retention.ts).
  *
  * Where the files are: on the UMS host (VM1, process `ums`), ~/tg-archives/userdata-retention/ of the process user
- * (/root/tg-archives/userdata-retention/), one `userData-<UTC time>-<pid>.ejson.gz` per nightly run. The log lines
- * `userdata-retention kind=archive_open file=<name>` (at open) and `kind=summary ... file=<name> sha256=<16 hex>` name
- * it. Files are never deleted by code.
+ * (/root/tg-archives/userdata-retention/). A nightly run writes one file per part of at most 1,000 rows,
+ * `userData-<UTC time>-<pid>-p<N>.ejson.gz` (runs before 2026-12-27 wrote one file without `-p<N>`). Each file's log line
+ * `userdata-retention kind=archive_open file=<name> sha256=<16 hex>` names it with its checksum; the summary line gives
+ * the first file and `files=<count>`. Restore a run by running this script once per part file (each run reads one
+ * file). A row already present (same _id) is skipped, so a row archived by two runs is inserted once. Files are never
+ * deleted by code.
  *
  * Format: gzip of one canonical EJSON document per line (BSON types kept: Int32 / Double / Long / ObjectId / Date).
  *
@@ -22,7 +25,7 @@
  *   node /root/tg-archives/restore-userdata-archive.cjs /root/tg-archives/userdata-retention/<file> --apply    # write
  *
  * Steps:
- *   1. Check the printed sha256 prefix against the run's summary log line.
+ *   1. Check the printed sha256 prefix against the file's archive_open log line.
  *   2. Dry run: rows to insert, rows already present (same _id), rows skipped because the person came back and a newer
  *      row exists for the same chatId + profile (unique index chatId_Profile). A skipped row is never merged or
  *      overwritten. Running it again after an apply inserts nothing.

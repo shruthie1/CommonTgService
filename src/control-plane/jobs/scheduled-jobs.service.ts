@@ -475,18 +475,55 @@ export class ScheduledJobsService implements OnModuleInit, OnModuleDestroy {
         .sort({ completedAt: -1 })
         .limit(1)
         .next();
+      const retentionKilled = await this.checkKilledRetention(runs, previous?.retentionKilled ?? null);
       const { problems, suppressed, historyAlerts } = await this.analyticsHealth.runWithState(
         Date.now(),
         previous?.historyAlerts ?? {},
       );
       await this.finishRun(runs, jobId, token, 'complete', {
-        $set: { completedAt: new Date(), problems, suppressed, historyAlerts },
+        $set: { completedAt: new Date(), problems, suppressed, historyAlerts, retentionKilled },
         $unset: { leaseOwner: '', leaseExpiresAt: '' },
       });
     } catch (error) {
       await this.finishRun(runs, jobId, token, 'fail', this.failureUpdate(error));
       throw error;
     }
+  }
+
+  /**
+   * A userData retention run that died without a terminal write (pm2 kill, crash: 2026-12-26) sends nothing itself.
+   * Checked from the 02:30 IST analytics health run: the latest `user-data-retention:<IST day>` row before today (the
+   * most recent day whose 05:13 run should be over) with startedAt, no completedAt, no failedAt and an ended lease is
+   * alerted once on the notif channel, the path a failed run uses (AppService.runUserDataRetention). Returns that
+   * row's _id for the run doc; `alreadyAlerted` (the previous analytics health run's value) is not sent again. A read
+   * error is logged and does not stop the analytics check.
+   */
+  private async checkKilledRetention(runs: any, alreadyAlerted: string | null, now: Date = new Date()): Promise<string | null> {
+    let row: any;
+    try {
+      row = await runs
+        .find({ _id: { $regex: /^user-data-retention:/, $lt: `user-data-retention:${this.istDateKey(now)}` } })
+        .sort({ _id: -1 })
+        .limit(1)
+        .next();
+    } catch (error) {
+      this.logger.warn(`userdata-retention kind=killed_check_failed error=${(error as Error)?.message ?? error}`);
+      return null;
+    }
+    const lease = row?.leaseExpiresAt ? new Date(row.leaseExpiresAt).getTime() : 0;
+    const killed = row && row.startedAt && !row.completedAt && !row.failedAt && lease < now.getTime();
+    if (!killed) return null;
+    const id = String(row._id);
+    if (id === alreadyAlerted) return id;
+    const startedAt = new Date(row.startedAt).toISOString();
+    this.logger.error(`userdata-retention kind=killed job=${id} started=${startedAt} owner=${row.leaseOwner ?? '-'}`);
+    const sent = await sendBotNotice('notif', {
+      severity: 'error',
+      title: 'userData clean-up did not finish',
+      summary: `${id} started ${startedAt} and never completed or failed (process killed?). Check the ums log and the archive folder.`,
+    }).catch(() => ({ sent: false }));
+    // Not delivered: not recorded, so the next night sends it again.
+    return sent?.sent === true ? id : alreadyAlerted;
   }
 
   private async runDailyPromoteReset(): Promise<void> {
