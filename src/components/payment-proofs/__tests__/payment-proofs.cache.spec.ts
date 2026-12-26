@@ -1,5 +1,5 @@
 /**
- * PaymentProofsService list cache (prod 2026-11-03: every list re-read the whole 7-day window, ~8.5 s on VM2):
+ * PaymentProofsService list cache (prod 2026-11-03: every list re-read the whole 7-day window (15 days since 2026-12-26), ~8.5 s on VM2):
  * single-flight, 60 s fresh, stale-while-revalidate, patched in place by stampChat() and the fake-payment mark.
  * Real Mongo (mongodb-memory-server) + real services; the window read is counted on proofModel.find.
  */
@@ -107,6 +107,17 @@ describe('PaymentProofsService list cache', () => {
         expect(client.counts.all).toBe(1);
     });
 
+    it('(b) alertSnapshot (review alerts) shares the cached window: no read of its own', async () => {
+        await service.list({}, NOW);
+        const snap = await service.alertSnapshot(NOW + 30_000);
+        expect(windowFinds()).toBe(1);
+        expect(snap.loadedAt).toBe(NOW);
+        expect(snap.items).toHaveLength(4);
+        expect([...snap.users.keys()].sort()).toEqual(['111', '333']);
+        expect(snap.marked.size).toBe(0);
+        expect(Array.isArray(snap.check)).toBe(true);
+    });
+
     it('(c) stampChat() is reflected by the next list without a window re-read', async () => {
         const before = await service.list({}, NOW);
         expect(before.counts.reviewed).toBe(0);
@@ -194,7 +205,7 @@ describe('PaymentProofsService list cache', () => {
     });
 
     it('older explicit since windows are cached separately and capped at 4 entries', async () => {
-        for (let d = 8; d <= 13; d++) await service.list({ since: new Date(NOW - d * 86400_000).toISOString() }, NOW);
+        for (let d = 16; d <= 21; d++) await service.list({ since: new Date(NOW - d * 86400_000).toISOString() }, NOW);
         await service.list({}, NOW);
         expect(windowFinds()).toBe(7);
         expect((service as any).windows.size).toBe(4);

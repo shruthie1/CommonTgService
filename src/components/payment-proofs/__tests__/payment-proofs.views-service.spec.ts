@@ -108,7 +108,7 @@ describe('PaymentProofsService views', () => {
         }
     });
 
-    it('view=check&count=1 (2026-12-26): today-IST count of the same entries, no entries; default unchanged', async () => {
+    it('view=check&count=1 (2026-12-26): today-IST count of the likely-fake entries, no entries; default unchanged', async () => {
         const IST = 330 * 60_000;
         const day = (ms: number) => new Date(ms + IST).toISOString().slice(0, 10);
         // the tg-chats badge rule (reviewModel rangeCount 'today'): newest card's IST day >= today
@@ -116,12 +116,14 @@ describe('PaymentProofsService views', () => {
             const latest = e.history.map((h: any) => h.createdAt).sort().pop();
             return latest && day(Date.parse(latest)) >= day(now);
         }).length;
+        // 100 (large amounts) is listed but not counted; 500 (a credited edited picture) is.
+        await proofs.collection.insertOne(credited('500', 50, { verdict: { outcome: 'credited', reasons: ['EDITED_PICTURE'], payee: 'ours', fakeScore: 0 } }) as any);
         for (const now of [NOW, NOW + 24 * 3_600_000]) {
             const full = await service.views({ view: 'check' }, now);
             expect(full).not.toHaveProperty('count');
             expect(Object.keys(full).sort()).toEqual(['counts', 'entries', 'truncated', 'view']);
             const c = await service.views({ view: 'check', count: '1' }, now);
-            expect(c).toEqual({ view: 'check', count: badge(full.entries as any[], now), day: day(now), counts: full.counts, truncated: full.truncated });
+            expect(c).toEqual({ view: 'check', count: badge((full.entries as any[]).filter((e) => e.group === 'fake'), now), day: day(now), counts: full.counts, truncated: full.truncated });
             expect(c).not.toHaveProperty('entries');
         }
         expect(((await service.views({ view: 'check', count: '1' }, NOW)) as any).count).toBe(1);

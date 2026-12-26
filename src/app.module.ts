@@ -39,6 +39,7 @@ import { PaymentHealthModule } from './components/payment-health/payment-health.
 import { FileModule } from './components/files/file.module';
 import { ClientChannelsModule } from './components/client-channels/client-channels.module';
 import { WebPushModule } from './components/web-push/web-push.module';
+import { ReviewAlertsModule } from './components/review-alerts/review-alerts.module';
 import { WebChatModule } from './components/web-chat/web-chat.module';
 import { AppService } from './app.service';
 import { RuntimeConfigService } from './control-plane/config/runtime-config.service';
@@ -81,6 +82,7 @@ import { AccountMaintenanceService } from './control-plane/maintenance/account-m
     CollectionInsightsModule,
     ClientChannelsModule,
     WebPushModule,
+    ReviewAlertsModule,
     WebChatModule,
     FileModule.register(),
   ],

@@ -1,5 +1,6 @@
 import { PaymentProofRow } from './schemas/payment-proof.schema';
-import { REVIEW_FAKE_SCORE, ReviewItem, ReviewOptions, ReviewStamp, istDay } from './payment-proofs.classify';
+import { REVIEW_FAKE_SCORE, ReviewItem, ReviewOptions, ReviewStamp, istDay, normUtr } from './payment-proofs.classify';
+import { FakeSign, FakeSignKey, HumanAnswer, countAnswers, fakeChance, fakeCutoff } from './payment-proofs.fake-chance';
 
 /**
  * Payments review views (tg-chats redesign phase 1, owner approved 2026-11-07). Pure; reads only what tg-aut and the
@@ -36,6 +37,10 @@ const REAL_FAKE_PREFIXES = ['LLM_FAKE_', 'FUTURE_', 'DISCLAIMER_', 'BLOCKLIST_',
 export function isRealFakeReason(code: string): boolean {
     return REAL_FAKE_CODES.has(code) || REAL_FAKE_PREFIXES.some((p) => code.startsWith(p));
 }
+
+/** Codes that say the picture itself is made up or edited; the other real fake codes can come from a misread. */
+const HARD_FAKE_CODES: ReadonlySet<string> = new Set(['LAXMI_PAYEE', 'FAKE_TEXT', 'EDITED_PICTURE', 'AI_WATERMARK']);
+const isHardFakeReason = (code: string) => HARD_FAKE_CODES.has(code) || code.startsWith('DISCLAIMER_') || code.startsWith('BLOCKLIST_');
 
 export interface FakePaymentHistoryEntry {
     action: 'mark' | 'unmark' | 'unmute';
@@ -89,6 +94,12 @@ export interface ProofCard {
 /** `asked`: a details-page ask of the chat is unanswered (proofId = the asked screenshot). */
 export interface CheckReason { kind: 'fake' | 'high' | 'asked'; label: string; proofId: string }
 
+/**
+ * Why a check entry is listed: `fake` = fakeChance reached fakeCutoff, else `large` (high value / top risk), else
+ * `details` (details page not sent), else `weak` (some sign, below the line).
+ */
+export type CheckGroup = 'fake' | 'large' | 'details' | 'weak';
+
 export interface CheckEntry {
     chatId: string;
     username: string | null;
@@ -98,6 +109,10 @@ export interface CheckEntry {
     reasons: CheckReason[];
     fakeSignal: boolean;
     highValue: boolean;
+    group: CheckGroup;
+    /** 0..1, and the line it is compared with (lower for more ₹). See payment-proofs.fake-chance. */
+    fakeChance: number;
+    fakeCutoff: number;
     /** Non-repeat proofs of the chat, oldest first (repeated equal amounts stand out). */
     history: ProofCard[];
     totalCredited: number;
@@ -207,7 +222,7 @@ const SKEW_MS = 5 * MIN_MS;
  * already credited on another client. These are never "looks genuine".
  */
 const NOT_A_MISSED_CREDIT_OUTCOMES: ReadonlySet<string> = new Set(['not_receipt', 'over_limit', 'cross_client', 'not_ours', 'repeat']);
-const NOT_A_MISSED_CREDIT_CODES: ReadonlySet<string> = new Set([
+export const NOT_A_MISSED_CREDIT_CODES: ReadonlySet<string> = new Set([
     'FAILED_PAYMENT_TO_SCREEN', 'FAILED_PAYMENT', 'NOT_FINISHED', 'STATUS_UNCLEAR', 'NO_AMOUNT', 'OVER_1000', 'NOT_PAID_TO_US',
 ]);
 
@@ -266,23 +281,41 @@ export function buildViews(items: ReviewItem[], users: Map<string, ChatUser[]>, 
     /** In the muted view (which wins over check and refused). */
     const inMuted = (chat: string) => marked(chat) || (muted(chat) && (byChat.get(chat)?.length ?? 0) > 0);
 
-    /** This proof's own fake signs (labels); empty = none. */
-    const ownSigns = (x: ReviewItem): string[] => {
-        const out: string[] = [];
+    /** Credited proofs per transaction ID, oldest first. */
+    const creditedById = new Map<string, ReviewItem[]>();
+    for (const x of asc) {
+        const utr = x.c.credited ? normUtr(x.row.utr) : null;
+        if (utr) creditedById.set(utr, [...(creditedById.get(utr) ?? []), x]);
+    }
+    const creditsOfId = (x: ReviewItem) => creditedById.get(normUtr(x.row.utr) ?? '') ?? [];
+    /** The ID was credited in a chat other than this one. */
+    const creditedElsewhere = (x: ReviewItem) => creditsOfId(x).some((y) => String(y.row.chatId) !== String(x.row.chatId));
+    /** The ID was already credited with another amount in this chat, whatever the first upload of that ID got. */
+    const creditedOtherAmountBefore = (x: ReviewItem) => creditsOfId(x).some((y) => y !== x && String(y.row.chatId) === String(x.row.chatId)
+        && +new Date(y.row.createdAt) < +new Date(x.row.createdAt) && y.c.amount !== x.c.amount);
+
+    /** This proof's own fake signs; empty = none. */
+    const ownSigns = (x: ReviewItem): FakeSign[] => {
+        const out: FakeSign[] = [];
         const codes = x.c.reasons.filter(isRealFakeReason);
-        if (codes.length) out.push(`Fake sign: ${codes.join(', ')}`);
-        if (x.c.fakeScore !== null && x.c.fakeScore >= REVIEW_FAKE_SCORE) out.push(`Fake score ${x.c.fakeScore}`);
+        if (codes.length) out.push({ key: codes.some(isHardFakeReason) ? 'own_hard' : 'own_code', label: `Fake sign: ${codes.join(', ')}` });
+        if (x.c.fakeScore !== null && x.c.fakeScore >= REVIEW_FAKE_SCORE) out.push({ key: 'model', label: `Fake score ${x.c.fakeScore}`, chance: Math.min(x.c.fakeScore, 95) / 100 });
         const signals = Array.isArray(x.row.verdict?.fakeSignals) ? x.row.verdict!.fakeSignals!.filter((s) => typeof s === 'string' && s) : [];
-        if (signals.length) out.push(`Image model: ${signals.slice(0, 3).join(', ')}`);
+        if (signals.length) out.push({ key: 'model', label: `Image model: ${signals.slice(0, 3).join(', ')}` });
         const from = x.c.reusedFrom;
-        if (from && from.chatId !== String(x.row.chatId)) out.push('Reused UTR of another chat');
-        else if (from && from.amount !== null && from.amount !== x.c.amount) out.push(`Edited copy of an earlier receipt (₹${from.amount} before)`);
-        if (fromOtherChat(x)) out.push('Same image as another chat');
+        if (from && from.chatId !== String(x.row.chatId)) out.push({ key: creditedElsewhere(x) ? 'id_credited_elsewhere' : 'id_seen_elsewhere', label: 'Reused UTR of another chat' });
+        else if (from && from.amount !== null && from.amount !== x.c.amount) out.push({ key: creditedOtherAmountBefore(x) ? 'amount_changed' : 'amount_misread', label: `Edited copy of an earlier receipt (₹${from.amount} before)` });
+        if (fromOtherChat(x)) out.push({ key: 'image_elsewhere', label: 'Same image as another chat' });
         return out;
     };
+    const isFine = (x: ReviewItem) => x.c.stamp?.decision === 'fine' || x.c.stamp?.decision === 'unblocked';
+    /** An edited or made-up picture, or a changed copy of ANOTHER chat's receipt (a copy of its own can be a misread). */
+    const isHardSibling = (f: ReviewItem) => f.c.reasons.some(isHardFakeReason)
+        || (!!f.c.reusedFrom && f.c.reusedFrom.chatId !== String(f.row.chatId) && f.c.reasons.some((c) => c.startsWith('UTR_REUSED')));
     /** A sibling's real tamper evidence, as the code list for the label (null = weak or none). */
     const siblingTamper = (x: ReviewItem, f: ReviewItem): string | null => {
-        if (f === x) return null;
+        // A person already looked at it and said fine: it must not flag the chat's next payment.
+        if (f === x || isFine(f)) return null;
         // The edited copy of x itself says nothing about x, the genuine original (owner 2026-11-04).
         if (f.c.reusedFrom && f.c.reusedFrom.proofId === x.c.proofId) return null;
         const codes = f.c.reasons.filter(isRealFakeReason);
@@ -290,15 +323,25 @@ export function buildViews(items: ReviewItem[], users: Map<string, ChatUser[]>, 
         if (f.c.outcome === 'cross_client' && f.c.reasons.includes('SAME_FILE') && fromOtherChat(f)) return 'same file as another chat';
         return null;
     };
-    const fakeReasons = (x: ReviewItem): string[] => {
+    const fakeReasons = (x: ReviewItem): FakeSign[] => {
         const out = ownSigns(x);
-        const sib = (byChat.get(String(x.row.chatId)) ?? []).map((f) => siblingTamper(x, f)).find((s) => s !== null);
-        if (sib) out.push(`Chat sent a fake receipt: ${sib}`);
+        const list = byChat.get(String(x.row.chatId)) ?? [];
+        const bad = list.map((f) => ({ f, codes: siblingTamper(x, f) })).filter((s): s is { f: ReviewItem; codes: string } => s.codes !== null);
+        if (bad.length) {
+            const hard = bad.find((s) => isHardSibling(s.f));
+            out.push({ key: hard ? 'sibling_hard' : 'sibling_soft', label: `Chat sent a fake receipt: ${(hard ?? bad[0]).codes}` });
+        }
+        // The credited receipt's ID sent again in this chat with other amounts. By ID: a copy's reusedFrom is the FIRST
+        // upload, which is often an earlier uncredited one.
+        const utr = normUtr(x.row.utr);
+        const amounts = new Set(list.filter((f) => !!utr && f !== x && !f.c.credited && !isFine(f) && normUtr(f.row.utr) === utr && !!f.c.amount && f.c.amount !== x.c.amount)
+            .map((f) => f.c.amount));
+        if (amounts.size > 1) out.push({ key: 'edited_copies', label: 'Fake sign: UTR_REUSED_OTHER_AMOUNT' });
         return out;
     };
 
     // Per credited proof: fake signs, over the amount line, and the day's top-N by baseRisk among the rest.
-    const fake = new Map<ReviewItem, string[]>();
+    const fake = new Map<ReviewItem, FakeSign[]>();
     const over = new Set<ReviewItem>();
     const topN = new Set<ReviewItem>();
     const days = new Map<string, ReviewItem[]>();
@@ -348,6 +391,20 @@ export function buildViews(items: ReviewItem[], users: Map<string, ChatUser[]>, 
         });
     }
 
+    // What people answered, per kind of sign (see payment-proofs.fake-chance). Marks by the payment check do not count.
+    const signsOf = (xs: ReviewItem[]) => xs.flatMap((x) => fake.get(x) ?? []);
+    const answers: HumanAnswer[] = [];
+    for (const [chat, list] of byChat) {
+        const credited = list.filter((x) => x.c.credited);
+        const keys = new Set<FakeSignKey>(signsOf(credited).map((s) => s.key));
+        if (!keys.size) continue;
+        const mark = (users.get(chat) ?? []).find((u) => !!u.fakePaymentAt);
+        if (mark) {
+            if (mark.fakePaymentBy && !mark.fakePaymentBy.startsWith('system:')) answers.push({ fake: true, keys });
+        } else if (credited.every(isFine)) answers.push({ fake: false, keys });
+    }
+    const learned = countAnswers(answers);
+
     const check: CheckEntry[] = [];
     for (const [chat, list] of byChat) {
         if (inMuted(chat)) continue;
@@ -360,7 +417,7 @@ export function buildViews(items: ReviewItem[], users: Map<string, ChatUser[]>, 
         // Every credited proof, stamped or not: a stamped chat is still an entry (hidden by default), and a new
         // unstamped screenshot in it brings it back.
         for (const x of creditedRows) {
-            for (const label of fake.get(x) ?? []) reasons.push({ kind: 'fake', label, proofId: x.c.proofId });
+            for (const { label } of fake.get(x) ?? []) reasons.push({ kind: 'fake', label, proofId: x.c.proofId });
             if (over.has(x)) reasons.push({ kind: 'high', label: `High value: ₹${x.c.amount} (over ₹${options.alwaysAmount})`, proofId: x.c.proofId });
             else if (topN.has(x)) reasons.push({ kind: 'high', label: `Top risk today: ${x.c.baseReasons.join('; ')}`, proofId: x.c.proofId });
         }
@@ -372,6 +429,13 @@ export function buildViews(items: ReviewItem[], users: Map<string, ChatUser[]>, 
         const sum = (xs: ReviewItem[]) => xs.reduce((s, x) => s + x.c.atRiskAmount, 0);
         const reviewedCount = creditedRows.filter(reviewedHere).length;
         const history = list.filter((x) => x.c.credited || !x.c.repeat);
+        // Judge what is still to review; a fully reviewed chat is judged on all its credits.
+        const judged = pending.length ? pending : creditedRows;
+        const ownIds = judged.every((x) => !!normUtr(x.row.utr) && !x.c.reusedFrom && !creditedElsewhere(x));
+        const chance = fakeChance(signsOf(judged), learned, ownIds);
+        const cutoff = fakeCutoff(sum(judged));
+        const group: CheckGroup = chance >= cutoff ? 'fake'
+            : reasons.some((r) => r.kind === 'high') ? 'large' : asked ? 'details' : 'weak';
         check.push({
             chatId: chat,
             username: usernameOf(chat),
@@ -381,6 +445,9 @@ export function buildViews(items: ReviewItem[], users: Map<string, ChatUser[]>, 
             reasons,
             fakeSignal: reasons.some((r) => r.kind === 'fake'),
             highValue: reasons.some((r) => r.kind === 'high'),
+            group,
+            fakeChance: chance,
+            fakeCutoff: cutoff,
             history: history.map(proofCard),
             totalCredited: sum(creditedRows),
             unreviewedCredited: sum(pending),
@@ -396,7 +463,7 @@ export function buildViews(items: ReviewItem[], users: Map<string, ChatUser[]>, 
             if (d) d.decision = 'stamped';
         }
     }
-    check.sort((a, b) => Number(b.fakeSignal) - Number(a.fakeSignal) || b.unreviewedCredited - a.unreviewedCredited || (a.chatId < b.chatId ? -1 : 1));
+    check.sort((a, b) => Number(b.group === 'fake') - Number(a.group === 'fake') || Number(b.fakeSignal) - Number(a.fakeSignal) || b.unreviewedCredited - a.unreviewedCredited || (a.chatId < b.chatId ? -1 : 1));
 
     const mutedEntries: MutedEntry[] = [];
     for (const [chat, rows] of users) {

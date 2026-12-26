@@ -4,16 +4,20 @@ import { Model } from 'mongoose';
 import { UserData, UserDataDocument } from '../user-data/schemas/user-data.schema';
 import { PAYMENT_PROOF_MODEL, PaymentProofRow, ProofReview, REVIEW_DECISIONS, ReviewDecision } from './schemas/payment-proof.schema';
 import {
-    ClassifiedProof, PROOF_STATES, ProofCounts, ProofState, addToCounts, buildReviewModel, classify,
-    decodeCursor, emptyCounts, encodeCursor, isAfterCursor, istDay, parseProofId, proofIdOf, reviewOptionsFromEnv,
+    ClassifiedProof, PROOF_RESULTS, PROOF_STATES, ProofCounts, ProofResult, ProofState, addToCounts, buildReviewModel, classify,
+    decodeCursor, emptyCounts, encodeCursor, hasResult, isAfterCursor, istDay, parseProofId, proofIdOf, reviewOptionsFromEnv,
 } from './payment-proofs.classify';
 import { DOUBLE_CREDIT_PROJECTION, DOUBLE_CREDIT_WINDOW_MS, DoubleCreditRow, doubleCreditIndex, findDoubleCredits } from './payment-proofs.double-credit';
-import { AskDecision, ChatUser, REVIEW_VIEWS, ReviewView, ReviewViews, buildViews, checkTodayCount, isHiddenEntry } from './payment-proofs.views';
+import { AskDecision, ChatUser, CheckEntry, REVIEW_VIEWS, ReviewView, ReviewViews, buildViews, checkTodayCount, isHiddenEntry } from './payment-proofs.views';
 
 export const DEFAULT_LIMIT = 50;
 export const MAX_LIMIT = 100;
-/** The default list window: the last 7 days of the 60-day collection (rows live 60 days since 2026-12-01). */
-export const DEFAULT_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+/**
+ * The default list window: the last 15 days (owner 2026-12-26, was 7). It matches the paymentProofs TTL that tg-aut
+ * owns (createdAt_ttl, 15 days once raised live; while the live index is still 7 days the window simply holds 7 days).
+ * Prod 2026-12-26: 2,322 rows / 1.5 MB in 7 days, so about 5,000 rows / 3.2 MB in 15 days, far under MAX_WINDOW_ROWS.
+ */
+export const DEFAULT_WINDOW_MS = 15 * 24 * 60 * 60 * 1000;
 /**
  * Rows read per list call (the review model needs the whole collection). Prod 2026-11-03: 1,756 rows in total at ~617 B,
  * so one call reads ~1 MB; the cap only guards against a runaway collection and sets `truncated`.
@@ -38,7 +42,7 @@ export const DEFAULT_LIST_CACHE_MS = 60_000;
 export const WINDOW_READ_PREFERENCE = 'secondaryPreferred' as const;
 /** How long after a write a window load re-reads that chat from the primary (far above normal replication lag). */
 const RECENT_WRITE_MS = 2 * 60_000;
-/** Entries: the default 7-day window plus a few explicit older `since` windows. */
+/** Entries: the default 15-day window plus a few explicit older `since` windows. */
 export const MAX_CACHED_WINDOWS = 4;
 const DEFAULT_WINDOW_KEY = 'default';
 
@@ -86,6 +90,8 @@ export interface ListQuery {
     chat?: string;
     /** all (the default; the only state since 2026-11-07). */
     state?: string;
+    /** One of PROOF_RESULTS (additive 2026-12-26); absent = every result. */
+    result?: string;
     minAmount?: string | number;
     limit?: string | number;
     cursor?: string;
@@ -125,6 +131,8 @@ export interface ListResult {
     counts: ProofCounts;
     /** true when the window held more than MAX_WINDOW_ROWS rows (counts then cover only the newest ones). */
     truncated: boolean;
+    /** The result filter that was applied; absent without ?result=. */
+    result?: ProofResult;
 }
 
 type ChatEntry = { rows: Map<string, ChatUser>; marked: boolean; fakePaymentAt: Date | null };
@@ -149,6 +157,16 @@ export interface ViewCountResult {
     day: string;
     counts: Record<ReviewView, number>;
     truncated: boolean;
+}
+
+/** What the review alert job reads from the cached window (alertSnapshot). */
+export interface AlertSnapshot {
+    loadedAt: number;
+    items: { row: PaymentProofRow; c: ClassifiedProof }[];
+    users: Map<string, ChatUser[]>;
+    /** Chats marked fake (userData fakePaymentAt, or a blocked web chat). */
+    marked: Set<string>;
+    check: CheckEntry[];
 }
 
 /** One whole-window read and what is derived from it (independent of the request's filters, sort and page). */
@@ -202,6 +220,8 @@ export class PaymentProofsService {
         }
         const state = (q.state === undefined || q.state === '' ? 'all' : String(q.state)) as ProofState;
         if (!PROOF_STATES.includes(state)) throw new BadRequestException(`state must be one of ${PROOF_STATES.join('|')}`);
+        const result = (q.result === undefined || q.result === '' ? null : String(q.result)) as ProofResult | null;
+        if (result && !PROOF_RESULTS.includes(result)) throw new BadRequestException(`result must be one of ${PROOF_RESULTS.join('|')}`);
         let minAmount: number | null = null;
         if (q.minAmount !== undefined && q.minAmount !== '') {
             minAmount = Number(q.minAmount);
@@ -220,7 +240,7 @@ export class PaymentProofsService {
             cursor = decodeCursor(q.cursor);
             if (!cursor) throw new BadRequestException('invalid cursor');
         }
-        return { since, client, chat, state, minAmount, limit, cursor, sort };
+        return { since, client, chat, state, result, minAmount, limit, cursor, sort };
     }
 
     async list(q: ListQuery, now = Date.now()): Promise<ListResult> {
@@ -235,11 +255,15 @@ export class PaymentProofsService {
             && (!p.chat || String(row.chatId) === p.chat)
             && (p.minAmount === null || (c.amount !== null && c.amount >= p.minAmount)));
 
+        const creditedChats = p.result === 'never_credited'
+            ? new Set(everything.filter(({ c }) => c.credited).map(({ row }) => String(row.chatId)))
+            : null;
         const counts = emptyCounts();
         const inPage: { row: PaymentProofRow; c: ClassifiedProof; marked: boolean; t: number }[] = [];
         for (const x of classified) {
             const marked = isMarked(String(x.row.chatId));
             addToCounts(counts, x.c, marked);
+            if (p.result && !hasResult(x.c, p.result, !!creditedChats?.has(String(x.row.chatId)))) continue;
             // rows are already (createdAt desc, _id desc), the page order.
             const t = new Date(x.row.createdAt).getTime();
             if (p.cursor && !isAfterCursor(t, String(x.row._id), p.cursor)) continue;
@@ -290,7 +314,7 @@ export class PaymentProofsService {
         if (p.chat && items.length) await this.markDoubleCredits(p.chat, p.since, items);
         const last = page[page.length - 1];
         const nextCursor = more && last ? encodeCursor({ t: last.t, id: String(last.row._id) }) : null;
-        return { items, nextCursor, counts, truncated };
+        return { items, nextCursor, counts, truncated, ...(p.result ? { result: p.result } : {}) };
     }
 
     /**
@@ -312,9 +336,20 @@ export class PaymentProofsService {
         }
     }
 
+    /**
+     * Review push alerts (2026-12-26): the cached default window as the alert job reads it. No read of its own: a stale
+     * copy is served while one background reload runs (window()).
+     */
+    async alertSnapshot(now = Date.now()): Promise<AlertSnapshot> {
+        const w = await this.window(now - DEFAULT_WINDOW_MS, now);
+        const users = new Map([...w.chats].map(([chatId, e]) => [chatId, [...e.rows.values()]]));
+        const marked = new Set([...w.chats].filter(([, e]) => e.marked).map(([chatId]) => chatId));
+        return { loadedAt: w.loadedAt, items: w.everything, users, marked, check: w.views.check };
+    }
+
     /** The shared whole-window data: cached, single-flight, stale-while-revalidate (see DEFAULT_LIST_CACHE_MS). */
     private async window(since: number, now: number): Promise<WindowData> {
-        // An explicit since older than 7 days widens the read (from = since); otherwise the window is the last 7 days.
+        // An explicit since older than 15 days widens the read (from = since); otherwise the window is the last 15 days.
         const wide = since < now - DEFAULT_WINDOW_MS;
         const ttl = listCacheMs();
         if (ttl <= 0) return this.loadWindow(wide ? since : now - DEFAULT_WINDOW_MS, now);
@@ -346,7 +381,7 @@ export class PaymentProofsService {
     }
 
     private async loadWindow(from: number, now: number): Promise<WindowData> {
-        // The whole window (default 7 days of the 60-day collection) is read so the review model (signals across chats, per-day thresholds) does
+        // The whole window (default 15 days, the whole collection under a 15-day TTL) is read so the review model (signals across chats, per-day thresholds) does
         // not change with the filters; since / client / minAmount are applied in memory. createdAt range on tg-aut's
         // TTL index createdAt_ttl; no new index (prod 2026-11-03: 1,767 rows).
         const rows = await this.proofModel
@@ -569,7 +604,7 @@ export class PaymentProofsService {
         const filtered = all ? mine : open;
         const counts = { check: open.check.length, muted: open.muted.length, refused: open.refused.length };
         if (view === 'check' && (q.count === '1' || q.count === 'true')) {
-            return { view, count: checkTodayCount(filtered.check, now), day: istDay(now), counts, truncated: w.truncated };
+            return { view, count: checkTodayCount(filtered.check.filter((e) => e.group === 'fake'), now), day: istDay(now), counts, truncated: w.truncated };
         }
         const hosts = await this.clientHostMap(now);
         const withHost = <T extends { clientId: string }>(c: T) => ({ ...c, clientHost: hosts.get(c.clientId) ?? null });

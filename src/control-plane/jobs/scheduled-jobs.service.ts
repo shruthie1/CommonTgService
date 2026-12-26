@@ -23,6 +23,7 @@ import { PoolSnapshotWriter } from '../../components/monitor/pool-snapshot.write
 import { PaymentHealthService } from '../../components/payment-health/payment-health.service';
 import { ClientChannelPostsService } from '../../components/client-channels/client-channel-posts.service';
 import { WebPushService } from '../../components/web-push/web-push.service';
+import { ReviewAlertsService } from '../../components/review-alerts/review-alerts.service';
 
 const IST = 'Asia/Kolkata';
 /**
@@ -74,6 +75,7 @@ export class ScheduledJobsService implements OnModuleInit, OnModuleDestroy {
     @Optional() private readonly paymentHealth?: PaymentHealthService,
     @Optional() private readonly channelPosts?: ClientChannelPostsService,
     @Optional() private readonly webPushService?: WebPushService,
+    @Optional() private readonly reviewAlerts?: ReviewAlertsService,
   ) {}
 
   onModuleInit(): void {
@@ -98,12 +100,14 @@ export class ScheduledJobsService implements OnModuleInit, OnModuleDestroy {
     name: string,
     cron: string,
     task: () => Promise<void>,
+    options: { quiet?: boolean } = {},
   ): void {
     const job = schedule.scheduleJob(name, cron, IST, async () => {
       try {
-        this.logger.log(`Starting scheduled job: ${name}`);
+        // quiet: a minute job logs only failures (and what the task logs itself), not start/complete lines.
+        if (!options.quiet) this.logger.log(`Starting scheduled job: ${name}`);
         await task();
-        this.logger.log(`Completed scheduled job: ${name}`);
+        if (!options.quiet) this.logger.log(`Completed scheduled job: ${name}`);
       } catch (error) {
         this.logger.error(
           `Scheduled job failed: ${name}`,
@@ -126,6 +130,12 @@ export class ScheduledJobsService implements OnModuleInit, OnModuleDestroy {
     this.register('cms-web-push-reminders', '*/30 * * * *', async () => {
       await this.webPushService?.dispatchDueReminders();
     });
+
+    // Review push alerts to operator phones (docs/design/2026-12-26-review-push-alerts.md). Every minute; with no
+    // subscription one read and done. One process per run by its own lease row (controlPlaneJobRuns 'review-alerts').
+    this.register('cms-review-alerts', '* * * * *', async () => {
+      await this.reviewAlerts?.runOnce();
+    }, { quiet: true });
 
     // Run buffer warmup advancement 4× daily (was once) at spread, non-round IST times so no
     // fixed-interval fingerprint and each run stays a SMALL batch. Throughput comes from

@@ -69,7 +69,7 @@ describe('view check ("Check these"): one entry per chat', () => {
             credited(50, { chatId: '2', verdict: { outcome: 'credited', reasons: [], payee: 'ours', fakeScore: 45, fakeSignals: [] } }),
             credited(50, { chatId: '3', verdict: { outcome: 'credited', reasons: [], payee: 'ours', fakeScore: 0, fakeSignals: ['font mismatch'] } }),
         ]);
-        expect(v.check.map((e) => [e.chatId, e.fakeSignal])).toEqual([['1', true], ['2', true], ['3', true]].sort());
+        expect(v.check.map((e) => [e.chatId, e.fakeSignal]).sort()).toEqual([['1', true], ['2', true], ['3', true]]);
         const labels = v.check.flatMap((e) => e.reasons.map((r) => `${r.kind}:${r.label}`));
         expect(labels).toEqual(expect.arrayContaining(['fake:Fake sign: FAKE_TEXT', 'fake:Fake score 45', 'fake:Image model: font mismatch']));
     });
@@ -421,5 +421,76 @@ describe('view check: details page asked, not sent', () => {
         const v = viewsAt([credited(50, { chatId: 'H', createdAt: new Date(ago(300)) }), asked('NOT_FINISHED', ago(120), { chatId: 'H', ask: { kind: 'held', state: 'open', openedAt: new Date(ago(120)), reasons: ['NOT_FINISHED'] } })]);
         expect(v.check).toHaveLength(0);
         expect(v.asks).toEqual([]);
+    });
+});
+
+describe('check groups: how likely fake, against a line that falls with the money at stake (owner 2026-12-26)', () => {
+    const bad = (code: string, over: Record<string, unknown> = {}) => refused('fraud_ask', [code], over);
+    const scored = (amount: number, fakeScore: number, over: Record<string, unknown> = {}) =>
+        credited(amount, { verdict: { outcome: 'credited', reasons: [], payee: 'ours', fakeScore, fakeSignals: [] }, ...over });
+    const one = (rows: any[], users: ChatUser[] = []) => views(rows, users).check[0];
+
+    it('a big payer on several clients and personas with own transaction IDs is large, never fake', () => {
+        const e = one([credited(300), credited(300, { profile: 'kavya', clientId: 'kavya1' }), credited(250, { profile: 'divya', clientId: 'divya1' })]);
+        expect(e).toMatchObject({ group: 'large', fakeChance: 0 });
+    });
+
+    it('the same transaction ID in another chat is fake only when that chat was credited for it', () => {
+        const utr = 'T2612251234567890';
+        const chance = (first: any) => views([first, credited(50, { chatId: '2', utr })]).check.find((e) => e.chatId === '2');
+        expect(chance(refused('old_time', [], { chatId: '1', utr, amount: 50 }))).toMatchObject({ group: 'weak' });
+        expect(chance(credited(50, { chatId: '1', utr }))).toMatchObject({ group: 'fake' });
+    });
+
+    it('a doubtful sibling does not flag a receipt with its own ID; an edited one does, with or without an ID', () => {
+        expect(one([bad('DATE_IN_FUTURE'), credited(50)]).group).toBe('weak');
+        expect(one([bad('EDITED_PICTURE'), credited(50, { utr: null })]).group).toBe('fake');
+        expect(one([bad('EDITED_PICTURE'), credited(50)]).group).toBe('fake');
+    });
+
+    it('an edited receipt, then a ₹200 credit with its own transaction ID, is likely fake (reported case 2026-12-26)', () => {
+        // Its own ID is not proof the money came: it halves only the doubtful sibling sign, not an edited picture.
+        expect(one([bad('EDITED_PICTURE'), credited(200)])).toMatchObject({ group: 'fake', fakeChance: 0.7, fakeCutoff: 0.45 });
+    });
+
+    it('own IDs still keep clean and doubtful-sibling chats under the line, up to ₹500', () => {
+        expect(one([bad('DATE_IN_FUTURE'), credited(500)])).toMatchObject({ group: 'large', fakeChance: 0.13 });
+        expect(one([bad('DATE_IN_FUTURE'), bad('FUTURE_TIME'), credited(200)])).toMatchObject({ group: 'weak', fakeChance: 0.13 });
+        expect(one([credited(300), credited(300)])).toMatchObject({ group: 'large', fakeChance: 0 });
+    });
+
+    it('one changed amount on the credited ID is a misread; two different ones are edits, also when the first upload was not credited', () => {
+        const utr = 'T2612229876543210';
+        const start = () => [refused('old_time', ['OLD_RECEIPT_TIME'], { utr, amount: 50 }), credited(50, { utr })];
+        expect(views([...start(), refused('old_time', [], { utr, amount: 100 })]).check).toHaveLength(0);
+        expect(one([...start(), refused('old_time', [], { utr, amount: 100 }), refused('old_time', [], { utr, amount: 340 })]).group).toBe('fake');
+    });
+
+    it('an ID credited at ₹50 and credited again at ₹500 is an edit, also when its first upload was not credited; a first credit at another amount is a misread', () => {
+        const utr = 'T2612229876543211';
+        const first = () => refused('old_time', ['OLD_RECEIPT_TIME'], { utr, amount: 50 });
+        const edited = one([first(), credited(50, { utr }), credited(500, { utr })]);
+        expect(edited).toMatchObject({ group: 'fake', fakeChance: 0.7 });
+        expect(one([first(), credited(500, { utr })])).toMatchObject({ group: 'large', fakeChance: 0.25 });
+    });
+
+    it('the line falls with the money: the same sign is weak at ₹50 and fake at ₹500', () => {
+        expect(one([scored(50, 45)])).toMatchObject({ group: 'weak', fakeCutoff: 0.5 });
+        expect(one([scored(500, 45)])).toMatchObject({ group: 'fake', fakeCutoff: 0.3 });
+    });
+
+    it('a screenshot a person called fine does not flag the next payment of the chat', () => {
+        const fine = { review: { decision: 'fine', at: new Date(T0 + 9e6) } };
+        expect(views([bad('EDITED_PICTURE', fine), credited(50, { ...fine, utr: null }), credited(50, { utr: null })]).check).toHaveLength(0);
+    });
+
+    it('learns from people only: Looks fine lowers a sign, a person\'s mark raises it, a payment-check mark does nothing', () => {
+        const chance = (others: any[], users: ChatUser[] = []) => views([...others, scored(50, 50, { chatId: 'x' })], users).check.find((e) => e.chatId === 'x')!.fakeChance;
+        const four = (over = {}) => ['a', 'b', 'c', 'd'].map((chatId) => scored(50, 50, { chatId, ...over }));
+        const marks = (by: string) => ['a', 'b', 'c', 'd'].map((c) => user(c, 'ramya', { canReply: 0, fakePaymentAt: new Date(T0), fakePaymentBy: by }));
+        expect(chance([])).toBe(0.5);
+        expect(chance(four({ review: { decision: 'fine', at: new Date(T0 + 9e6) } }))).toBe(0.33);
+        expect(chance(four(), marks('tg-chats'))).toBe(0.67);
+        expect(chance(four(), marks('system:proof-gate'))).toBe(0.5);
     });
 });

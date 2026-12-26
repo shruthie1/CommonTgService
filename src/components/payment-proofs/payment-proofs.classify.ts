@@ -178,6 +178,29 @@ export function inState(c: ClassifiedProof, marked: boolean, state: CountState):
     }
 }
 
+/**
+ * GET /payment-proofs?result= (the tg-chats All tab dropdown): the outcomes each choice keeps. not_credited is every
+ * uncredited proof; never_credited is one from a chat with no credited proof in the window, on any persona.
+ */
+const RESULT_OUTCOMES = {
+    details: ['old_time'],
+    fake: ['fraud_ask', 'fake_blocked', 'model_blocked'],
+    not_ours: ['not_ours', 'cross_client'],
+    repeat: ['repeat'],
+    not_receipt: ['not_receipt'],
+} as const;
+export const PROOF_RESULTS = ['credited', 'not_credited', 'never_credited', 'details', 'fake', 'not_ours', 'repeat', 'not_receipt'] as const;
+export type ProofResult = (typeof PROOF_RESULTS)[number];
+
+export function hasResult(c: ClassifiedProof, result: ProofResult, chatCredited: boolean): boolean {
+    switch (result) {
+        case 'credited': return c.credited;
+        case 'not_credited': return !c.credited;
+        case 'never_credited': return !c.credited && !chatCredited;
+        default: return (RESULT_OUTCOMES[result] as readonly string[]).includes(c.outcome);
+    }
+}
+
 export function emptyCounts(): ProofCounts {
     return { flagged: 0, not_credited: 0, credited: 0, marked: 0, reviewed: 0, all: 0 };
 }
@@ -272,7 +295,7 @@ export interface ReviewItem { row: PaymentProofRow; c: ClassifiedProof }
 /**
  * Review signals (redesign 2026-11-03: revenue correctness + long-term blocking, post-hoc only). Fills risk /
  * riskReasons / baseRisk / strong / repeat / reusedFrom on every item, in place; the views (payment-proofs.views)
- * rank on them. Pass ALL rows of the window (default 7 days) so the signals do not depend on the list filters. Pure and
+ * rank on them. Pass ALL rows of the window (default 15 days) so the signals do not depend on the list filters. Pure and
  * deterministic; no I/O. (The old per-day review queue, c.review + reviewModel.thresholds, was removed 2026-11-08:
  * nothing read it since the views replaced the review page.)
  */

@@ -36,7 +36,7 @@ describe('PaymentProofsService', () => {
         mongod = await MongoMemoryServer.create({ instance: { ip: '127.0.0.1' } });
         connection = await mongoose.createConnection(mongod.getUri(), { dbName: 'payment-proofs' }).asPromise();
         // tg-aut owns the collection and its TTL index; create them the way tg-aut does before CMS's model loads.
-        await connection.collection('paymentProofs').createIndex({ createdAt: 1 }, { name: 'createdAt_ttl', expireAfterSeconds: 604_800 });
+        await connection.collection('paymentProofs').createIndex({ createdAt: 1 }, { name: 'createdAt_ttl', expireAfterSeconds: 1_296_000 });
         proofs = connection.model('PaymentProofSvc', PaymentProofSchema, 'paymentProofs');
         userData = connection.model<UserDataDocument>('UserDataPaymentProofs', UserDataSchema, 'userData');
         await proofs.init();
@@ -64,7 +64,7 @@ describe('PaymentProofsService', () => {
     it('creates no index and keeps the tg-aut TTL index unchanged', async () => {
         const idx = await connection.collection('paymentProofs').indexes();
         expect(idx.map((i) => i.name).sort()).toEqual(['_id_', 'createdAt_ttl']);
-        expect(idx.find((i) => i.name === 'createdAt_ttl')?.expireAfterSeconds).toBe(604_800);
+        expect(idx.find((i) => i.name === 'createdAt_ttl')?.expireAfterSeconds).toBe(1_296_000);
         expect(PaymentProofSchema.indexes()).toEqual([]);
     });
 
@@ -81,10 +81,21 @@ describe('PaymentProofsService', () => {
             proof({ proofId: 'ramya1-111-6', telegramMsgId: 6, verdict: { outcome: 'not_ours', reasons: ['UPI_NOT_OURS'], payee: 'foreign', fakeScore: null, fakeSignals: [] }, amount: 100, payeeName: 'X STORES', image: { host: 'ramya1', bytes: 1234, mime: 'image/jpeg', stored: true }, ocr: { app: 'phonepe', note: 'hi' } }),
             proof({ proofId: 'kavya1-333-7', telegramMsgId: 7, clientId: 'kavya1', profile: 'kavya', chatId: '333', servedAt: at(7), creditAmount: 20, verdict: { outcome: 'credited', reasons: [], fakeScore: 55 } }),
             proof({ proofId: 'ramya1-111-8', telegramMsgId: 8, servedAt: at(8), creditAmount: 100, verdict: { outcome: 'credited', reasons: [] }, review: { decision: 'fine', at: at(1) } }),
-            // outside the default 7-day window
-            proof({ createdAt: new Date(NOW - 8 * 86400_000) }),
+            // outside the default 15-day window
+            proof({ createdAt: new Date(NOW - 16 * 86400_000) }),
         ]);
     }
+
+    it('default window is the last 15 days (owner 2026-12-26, was 7): an 8- and a 14-day-old row are listed, a 16-day-old one is not', async () => {
+        await proofs.collection.insertMany([
+            proof({ createdAt: new Date(NOW - 8 * 86400_000) }),
+            proof({ createdAt: new Date(NOW - 14 * 86400_000) }),
+            proof({ createdAt: new Date(NOW - 16 * 86400_000) }),
+        ]);
+        const res = await service.list({}, NOW);
+        expect(res.items.map((i) => i.telegramMsgId)).toEqual([1, 2]);
+        expect(res.counts.all).toBe(2);
+    });
 
     it('lists every proof newest first (default state=all); counts keep every key', async () => {
         await seed();
@@ -143,7 +154,7 @@ describe('PaymentProofsService', () => {
         // the review model sees the whole collection: msg 1 stays strong although its chat's fake (msg 3) is filtered out
         const recent = await service.list({ since: at(1.5).toISOString() }, NOW);
         expect(recent.items.map((i) => i.telegramMsgId)).toEqual([1]);
-        const old = await service.list({ since: new Date(NOW - 9 * 86400_000).toISOString(), state: 'all' }, NOW);
+        const old = await service.list({ since: new Date(NOW - 17 * 86400_000).toISOString(), state: 'all' }, NOW);
         expect(old.counts.all).toBe(9);
     });
 
