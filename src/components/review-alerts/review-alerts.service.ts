@@ -58,11 +58,8 @@ const str = (v: unknown) => (typeof v === 'string' ? v.trim() : '');
 export class ReviewAlertsService {
     private readonly logger = new Logger(ReviewAlertsService.name);
     private readonly owner = `${process.env.HOSTNAME || 'cms'}:${process.pid}`;
-    /** Newest screenshot time the rules ran on, in this process (0 = not yet: the first run looks once). */
     private seenUpTo = 0;
-    /** Lanes that send. 'credit' is held (2026-12-26): a credit starts an adult show and nothing yet stops under-18 chats. */
     lanes: AlertLane[] = ['block'];
-    /** Earliest credit alert not yet due when the rules last ran. */
     private nextDueAt: number | null = null;
 
     constructor(

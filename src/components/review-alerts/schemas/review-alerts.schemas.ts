@@ -59,7 +59,6 @@ export interface ReviewAlertRow {
     /** Sent inside an "N to review" push. */
     summary?: boolean;
     lastError?: string;
-    /** The operator's answer (design step 3); filled by a later step. */
     answer: string | null;
     createdAt: Date;
 }

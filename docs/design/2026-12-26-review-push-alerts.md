@@ -1,11 +1,10 @@
 # Review push alerts (design, 2026-12-26)
 
 Status 2026-12-26: build step 2 is built in CMS, local only, not deployed. Code: `src/components/review-alerts/`, job
-`cms-review-alerts` (every minute, CMS scheduler). **Only the Block lane sends. The Credit lane is off** and must stay
-off until the under-18 stop is live: `lanes = ['block']` in `review-alerts.service.ts`. The Credit rules exist in code
+`cms-review-alerts` (every minute, CMS scheduler). **O**
 and tests, but production never runs them. No env flag or route turns Credit on; it needs a code change.
 
-Not built: manual Credit and the under-18 stop (step 3), learning and the widget count (step 4), the ops-channel alert
+Not built: manual Credit, learning and the widget count (step 4), the ops-channel alert
 when every phone fails (only logged as `review-alert kind=all_failed`), user activity in the rank.
 
 The phone gets a push when a screenshot needs a person. Two alerts: **block it?** (on) and **credit it?** (off).
@@ -14,14 +13,14 @@ about 1 a day (6 chats in 7 days).
 
 ## What gets sent
 
-| | Block it? (on) | Credit it? (off) |
-|---|---|---|
-| Meaning | Bot credited, has a real fake sign | Looks paid to us, bot did not credit |
-| Rule | `check` view entry in group `fake` (chance reaches the line, `payment-proofs.fake-chance.ts`), not stamped, muted or marked | Payee ours, payment finished, ₹20 to under ₹1,000, no fake sign, not a reused receipt or image, UTR not credited elsewhere, chat not marked fake or `canReply` 0 |
-| Amount | Unreviewed credited ₹ of the chat | Screenshot amount (highest of the day) |
-| Wait | None | ₹300 and over: 3 min. Under ₹300: 10 min |
-| Age | Newest unreviewed credited screenshot under 1 hour old | Screenshot under 1 hour old |
-| Last 7 days | 6 chats | 57 alerts, ₹13,395 asked (28 were ₹300 and over) |
+|             | Block it? (on)                                                                                                                    | Credit it? (off)                                                                                                                                                     |
+| ----------- | --------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Meaning     | Bot credited, has a real fake sign                                                                                                | Looks paid to us, bot did not credit                                                                                                                                 |
+| Rule        | `check` view entry in group `fake` (chance reaches the line, `payment-proofs.fake-chance.ts`), not stamped, muted or marked | Payee ours, payment finished, ₹20 to under ₹1,000, no fake sign, not a reused receipt or image, UTR not credited elsewhere, chat not marked fake or `canReply` 0 |
+| Amount      | Unreviewed credited ₹ of the chat                                                                                                | Screenshot amount (highest of the day)                                                                                                                               |
+| Wait        | None                                                                                                                              | ₹300 and over: 3 min. Under ₹300: 10 min                                                                                                                           |
+| Age         | Newest unreviewed credited screenshot under 1 hour old                                                                            | Screenshot under 1 hour old                                                                                                                                          |
+| Last 7 days | 6 chats                                                                                                                           | 57 alerts, ₹13,395 asked (28 were ₹300 and over)                                                                                                                   |
 
 - The 1-hour age limit means the first run never sends a backlog.
 - Credit: ₹300+ with details asked (`NO_UTR_VELOCITY`, `DETAILS_PAGE_AWAITED`) is included, even with no details sent.
@@ -32,9 +31,8 @@ about 1 a day (6 chats in 7 days).
 
 1. One alert per chat, lane and IST day. A later screenshot sends a new push only if the amount is higher.
 2. Rank: ₹ amount, then the newest screenshot. More than 3 single pushes in 10 min: the rest go as one "N to review".
-3. Every alert row stores its reason codes. The `answer` field exists and stays empty until step 3.
-4. Planned (step 4), not built: answers move each fake sign's chance; the line falls from 50% at ₹100 to 30% at ₹500.
-   The payment check's own marks never count: it made 26 of the 34 marks from the same signs.
+3. Planned (step 4), not built: answers move each fake sign's chance; the line falls from 50% at ₹100 to 30% at ₹500.
+4. The payment check's own marks never count: it made 26 of the 34 marks from the same signs.
 5. Planned (step 4), not built: after 20 answers for a Credit reason code, 95% one way stops its push; 1 in 10 still goes.
 
 ## Flow
@@ -83,8 +81,7 @@ customer reminders, so it is not used.
 
 1. CMS job in log-only mode for a day: compare its picks with the tabs.
 2. Push, "Turn on alerts" button in Pulse, tap-through, Block lane. Undo: turn alerts off in Pulse, or `git revert`.
-3. Under-18 stop, then manual Credit in tg-aut and the Credit lane.
-4. Learning from answers, widget count.
+3. Learning from answers, widget count.
 
 ## Known gaps (review 2026-12-26)
 
