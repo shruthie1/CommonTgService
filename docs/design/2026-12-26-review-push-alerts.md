@@ -75,7 +75,7 @@ customer reminders, so it is not used.
 - **Block:** exists (`POST /fake-payment/:chatId/mark`). Sets `canReply` 0 and removes the revenue.
 - **Credit:** does not exist. New CMS route calls a new route on the client's tg-aut, which runs its normal credit claim.
   Refused when: already credited, same UTR credited, chat marked fake, `canReply` 0, ₹1,000 or more, over 24 h old.
-  Records who credited it and when. Ships only after the under-18 stop is live, with the Credit lane.
+  Records who credited it.
 
 ## Build order
 

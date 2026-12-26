@@ -137,7 +137,8 @@ export function stampOf(row: Pick<PaymentProofRow, 'review' | 'ask'>): ReviewSta
 export function classify(row: PaymentProofRow): ClassifiedProof {
     const verdict = row.verdict && typeof row.verdict === 'object' ? row.verdict : null;
     const legacy = !verdict || typeof verdict.outcome !== 'string' || !verdict.outcome;
-    const outcome = legacy ? deriveLegacyOutcome(row) : (verdict!.outcome as string);
+    // A hand credit (CMS POST /payment-proofs/:id/credit, owner 2026-12-26) leaves tg-aut's verdict as it was (a hold).
+    const outcome = row.handCredit?.state === 'done' ? 'credited' : legacy ? deriveLegacyOutcome(row) : (verdict!.outcome as string);
     const reasons = legacy
         ? [...new Set([...strings(row.reasons), ...strings(row.ask?.reasons)])]
         : strings(verdict!.reasons);

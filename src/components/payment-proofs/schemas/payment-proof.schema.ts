@@ -63,6 +63,8 @@ export interface PaymentProofRow {
     image?: { host?: string; bytes?: number; mime?: string; sha256?: string; stored?: boolean };
     ocr?: Record<string, unknown>;
     review?: ProofReview;
+    /** Credited by hand in tg-chats (CMS payment-uncredit credit(), owner 2026-12-26); 'done' = credited. */
+    handCredit?: { state?: 'pending' | 'done' | 'failed'; at?: Date; by?: string; amount?: number };
 }
 
 export const PaymentProofSchema = new mongoose.Schema(

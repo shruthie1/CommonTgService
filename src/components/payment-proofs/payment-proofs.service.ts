@@ -74,6 +74,8 @@ const CLASSIFY_PROJECTION = {
     'verdict.fakeSignals': 1, 'ocr.payerName': 1,
     // views (redesign 2026-11-07): genuine check, fraud-block source, card thumbnails
     'verdict.payee': 1, 'ask.state': 1, 'ask.openedAt': 1, 'ask.closedAt': 1, 'image.stored': 1, 'image.host': 1,
+    // hand credit (owner 2026-12-26): classify() reads it as credited
+    'handCredit.state': 1,
 } as const;
 /** userData fields the list join and the views read (index chatId_Profile). */
 const CHAT_USER_PROJECTION = {

@@ -12,6 +12,9 @@ import { PaymentProofsService } from '../payment-proofs/payment-proofs.service';
 import { moneyCredited, parseProofId, proofIdOf } from '../payment-proofs/payment-proofs.classify';
 import { PAYMENT_PROOF_MODEL } from '../payment-proofs/schemas/payment-proof.schema';
 import { amountOf, liveCall, planRecredit, planUncredit, UserDataUndo } from './uncredit.plan';
+import {
+    creditAmountOf, creditKeyOf, creditPipeline, creditRefusal, dailyPaidPipeline, HAND_CREDIT_SQL, istDayKey, servedRefsOf,
+} from './hand-credit.plan';
 
 /**
  * Uncredit = a supported void of ONE credited payment; Recredit undoes it (owner 2026-11-08;
@@ -65,10 +68,28 @@ export interface UncreditJournal {
     undo: { pg?: PgUndo; stats2?: Stats2Undo; userData?: UserDataUndo; webUser?: WebUserUndo; review?: unknown };
 }
 
+/**
+ * Credit by hand (owner 2026-12-26, Pulse "Credit" on a held screenshot): the proof's `handCredit` field is its
+ * journal. Each step records what it did before the next starts, and a repeat Credit resumes from it.
+ */
+export interface HandCreditJournal {
+    state: 'pending' | 'done' | 'failed';
+    at: Date;
+    by: string;
+    amount: number;
+    /** userData creditKeys entry (tg-aut screenshotCreditKey of this message and account). */
+    key: string;
+    stats2?: { day: string; payer: boolean; found: boolean };
+    pg?: { status: string; paymentId: string | null; day: string | null };
+    userData?: { status: 'applied' | 'duplicate' };
+}
+
 type ProofRow = {
-    _id: unknown; proofId?: string; chatId: string; profile: string; clientId: string; telegramMsgId: number; createdAt?: Date;
-    amount?: number; creditAmount?: number; servedAt?: Date; verdict?: { outcome?: string }; review?: unknown;
+    _id: unknown; proofId?: string; chatId: string; profile: string; clientId: string; mobile?: string; telegramMsgId: number; createdAt?: Date;
+    amount?: number; creditAmount?: number; servedAt?: Date; verdict?: { outcome?: string; reasons?: string[] }; review?: unknown;
+    reasons?: string[]; ask?: { kind?: string; reasons?: string[] }; utr?: string;
     uncredited?: UncreditJournal;
+    handCredit?: HandCreditJournal;
 };
 
 function clean(value: unknown, max: number): string {
@@ -96,6 +117,12 @@ function publicPart(j: UncreditJournal) {
 class StepError extends Error {
     constructor(readonly step: 'postgres' | 'stats2' | 'userData' | 'proof', message: string) { super(message); }
 }
+
+function creditPublic(j: HandCreditJournal) {
+    return { at: j.at, by: j.by, amount: j.amount };
+}
+
+const isDuplicateKey = (e: unknown): boolean => (e as { code?: unknown })?.code === 11000;
 
 @Injectable()
 export class PaymentUncreditService {
@@ -151,7 +178,7 @@ export class PaymentUncreditService {
      * Refuses a proof row older than 6 days, which a 7-day TTL may remove before the request ends (409
      * proof_too_old). One greppable line per branch, proof id masked to the chat's last 4.
      */
-    private refuseIfTooOld(proof: ProofRow, action: 'uncredit' | 'recredit', nowMs: number): void {
+    private refuseIfTooOld(proof: ProofRow, action: 'uncredit' | 'recredit' | 'credit', nowMs: number): void {
         const masked = `${proof.clientId}-****${String(proof.chatId).slice(-4)}-${proof.telegramMsgId}`;
         const created = proof.createdAt ? new Date(proof.createdAt).getTime() : NaN;
         if (!Number.isFinite(created)) {
@@ -164,7 +191,7 @@ export class PaymentUncreditService {
             this.logger.warn(`payment-uncredit kind=refused reason=proof_too_old action=${action} proof=${masked} age_h=${Math.floor(ageMs / 3_600_000)}`);
             throw new ConflictException({
                 code: 'proof_too_old',
-                message: `this payment proof is older than 6 days and expires at 7 days: ${action === 'uncredit' ? 'Uncredit' : 'Recredit'} refused; fix it by hand`,
+                message: `this payment proof is older than 6 days and expires at 7 days: ${action.charAt(0).toUpperCase()}${action.slice(1)} refused; fix it by hand`,
             });
         }
     }
@@ -384,6 +411,159 @@ export class PaymentUncreditService {
             { label: 'userData', value: `${userData.status}${userData.skipped.length ? `, kept ${userData.skipped.join(', ')}` : ''}` },
         ]);
         return { proofId, changed: true, postgres, stats2, userData };
+    }
+
+    /**
+     * Credit one held screenshot by hand (owner 2026-12-26): the owner checked the bank. Leaves what a tg-aut screenshot
+     * credit leaves, so tg-aut never credits this payment again and Uncredit works on it:
+     *   1. proof: servedAt / servedSha / servedUtr / servedRefs / creditAmount (tg-db markServed; claimed only while
+     *      servedAt is absent, so a race with the bot's own credit credits once; the unique servedSha / servedUtr /
+     *      servedRefs indexes refuse a file or UTR another screenshot was credited with), with the `handCredit` journal;
+     *   2. stats2 day marker (tg-db markDailyPaid); its pre-image decides the day's payer;
+     *   3. Postgres payment_event (source 'screenshot', ts = servedAt, proof_id) + daily_client / daily_mobile counters;
+     *   4. userData of the proof's persona: tg-db creditPayment (creditKeys, payAmount, lifetimePaid / lifetimeCredits,
+     *      first / lastPaidAt) and highestPayAmount raised to the payment (hand-credit.plan creditPipeline).
+     * Records money only: no message to the user, no call. Idempotent: a done credit answers changed:false; a failed one
+     * resumes on the next Credit. 409 already_credited | credit_in_progress | fake_marked | blocked | no_user_row |
+     * fake_verdict | not_held | amount_missing | over_limit | amount_too_small | proof_too_old; 502 step_failed.
+     */
+    async credit(rawProofId: string, body: { by?: unknown } = {}, nowMs = Date.now()) {
+        const by = clean(body.by, MAX_BY) || DEFAULT_BY;
+        const proof = await this.proofOrThrow(rawProofId);
+        this.refuseIfTooOld(proof, 'credit', nowMs);
+        const proofId = proofIdOf(proof);
+        const masked = `${proof.clientId}-****${String(proof.chatId).slice(-4)}-${proof.telegramMsgId}`;
+        const refuse = (code: string, message: string): never => {
+            this.logger.warn(`payment-credit kind=refused reason=${code} proof=${masked}`);
+            throw new ConflictException({ code, message });
+        };
+        if (this.isWebChatId(proof.chatId)) throw new BadRequestException('web chat payments are credited in the web chat tools, not here');
+        const held = proof.handCredit;
+        if (held?.state === 'done') return { proofId, changed: false, credited: creditPublic(held) };
+        if (held?.state === 'pending' && nowMs - new Date(held.at).getTime() < PENDING_STALE_MS) {
+            refuse('credit_in_progress', 'another Credit of this payment is running');
+        }
+        if (!held && (proof.servedAt || isCredited(proof) || proof.uncredited)) {
+            refuse('already_credited', 'this payment was already credited (Uncredit / Recredit it instead)');
+        }
+        if (!held) {
+            const why = creditRefusal(proof);
+            if (why) refuse(why.code, why.message);
+        }
+        if (!this.pg.isEnabled()) throw new ServiceUnavailableException('analytics Postgres is not configured (ANALYTICS_DB_URL)');
+        if (await this.chatMarked(proof.chatId)) refuse('fake_marked', 'the chat is marked fake: no payment of it counts');
+        const user = await this.users.findOne({ chatId: proof.chatId, profile: proof.profile }, { projection: { canReply: 1 } }) as Record<string, any> | null;
+        if (!user) refuse('no_user_row', "the persona has no conversation row for this user: nothing to credit");
+        if (user!.canReply === 0) refuse('blocked', 'the user is blocked: unblock first');
+        if (!held) {
+            const fake = await this.pgCall<{ fake: boolean }>('SELECT EXISTS (SELECT 1 FROM payment_event x WHERE x.chat_id = $1 AND x.is_fake) AS fake', [proof.chatId]);
+            if (!fake.row) throw new ServiceUnavailableException(`analytics Postgres: ${fake.error ?? 'no row'}`);
+            if (fake.row.fake) refuse('fake_marked', 'the chat is marked fake in Postgres: no payment of it counts');
+        }
+
+        // Claim: the same served fields tg-aut's claim writes, only while no credit holds the row.
+        let journal: HandCreditJournal;
+        if (held) {
+            journal = { ...held, state: 'pending', at: new Date(nowMs) };
+            await this.setJournal(proof._id, { 'handCredit.state': 'pending', 'handCredit.at': journal.at });
+        } else {
+            const A = creditAmountOf(proof);
+            journal = { state: 'pending', at: new Date(nowMs), by, amount: A, key: creditKeyOf(proof.telegramMsgId, { clientId: proof.clientId, mobile: proof.mobile }) };
+            const txn = await this.proofs.findOne({ _id: proof._id as any }, { projection: { 'ocr.txnId': 1 } }) as { ocr?: { txnId?: unknown } } | null;
+            const refs = servedRefsOf({ utr: proof.utr, txnId: txn?.ocr?.txnId });
+            let claimed = false;
+            try {
+                const r = await this.proofs.updateOne(
+                    { _id: proof._id as any, servedAt: { $exists: false }, uncredited: { $exists: false }, handCredit: { $exists: false } },
+                    [{ $set: {
+                        servedAt: journal.at, servedService: 'other', servedUtr: '$utr', servedSha: '$imageSha256',
+                        creditAmount: { $literal: A }, ...(refs.length ? { servedRefs: { $literal: refs } } : {}),
+                        handCredit: { $literal: journal },
+                    } }] as any,
+                );
+                claimed = r.modifiedCount > 0;
+            } catch (e) {
+                if (isDuplicateKey(e)) refuse('already_credited', 'another screenshot with this file or UTR was already credited');
+                throw e;
+            }
+            if (!claimed) {
+                const now = await this.proofs.findOne({ _id: proof._id as any }, { projection: { servedAt: 1, handCredit: 1 } }) as ProofRow | null;
+                refuse(now?.handCredit ? 'credit_in_progress' : 'already_credited', now?.handCredit ? 'another Credit of this payment is running' : 'the bot credited this payment a moment ago');
+            }
+        }
+
+        const servedAt = await this.proofs.findOne({ _id: proof._id as any }, { projection: { servedAt: 1 } }) as { servedAt?: Date } | null;
+        const servedMs = servedAt?.servedAt ? new Date(servedAt.servedAt).getTime() : nowMs;
+        const A = journal.amount;
+        let failedAt: StepError['step'] | null = null;
+        let failure = '';
+        try {
+            if (!journal.stats2) {
+                const day = istDayKey(servedMs);
+                const pre = await this.stats2.findOneAndUpdate(
+                    { chatId: proof.chatId, profile: proof.profile, client: proof.clientId },
+                    dailyPaidPipeline(day, A) as any,
+                    { upsert: false, returnDocument: 'before', projection: { dailyPaidCountedAt: 1, dailyRevenueCounted: 1 } },
+                ).catch((e) => { throw new StepError('stats2', (e as Error).message); }) as Record<string, any> | null;
+                // tg-aut: no stats2 row = first payment today by definition (recordPaymentAttribution).
+                journal.stats2 = { day, payer: !pre || pre.dailyPaidCountedAt !== day, found: !!pre };
+                await this.setJournal(proof._id, { 'handCredit.stats2': journal.stats2 });
+            }
+            if (!journal.pg) {
+                const pg = await this.pgCall<{ status: string; payment_id: string | null; day: string | null }>(HAND_CREDIT_SQL, [
+                    proof.chatId, proof.clientId, proof.profile, A, String(proof.mobile ?? '').trim() || null, proofId,
+                    new Date(servedMs).toISOString(), journal.stats2.payer ? 1 : 0,
+                ]);
+                if (!pg.row) throw new StepError('postgres', pg.error ?? 'no row');
+                if (pg.row.status === 'fake_marked') throw new StepError('postgres', 'the chat was marked fake in Postgres during the credit');
+                journal.pg = { status: pg.row.status, paymentId: pg.row.payment_id, day: pg.row.day };
+                this.logger.warn(`[payment-credit] ${pg.row.status} client ${proof.clientId} chat ****${String(proof.chatId).slice(-4)} msg ${proof.telegramMsgId} ₹${A} payment ${pg.row.payment_id ?? '-'} payer=${journal.stats2.payer}`);
+                await this.setJournal(proof._id, { 'handCredit.pg': journal.pg });
+            }
+            if (!journal.userData) {
+                const before = await this.users.findOneAndUpdate(
+                    { chatId: proof.chatId, profile: proof.profile },
+                    creditPipeline(journal.key, A, servedMs) as any,
+                    { upsert: false, returnDocument: 'before', projection: { creditKeys: 1 } },
+                ).catch((e) => { throw new StepError('userData', (e as Error).message); }) as Record<string, any> | null;
+                if (!before) throw new StepError('userData', 'no userData row for this persona');
+                const seen = Array.isArray(before.creditKeys) && before.creditKeys.includes(journal.key);
+                journal.userData = { status: seen ? 'duplicate' : 'applied' };
+                await this.setJournal(proof._id, { 'handCredit.userData': journal.userData });
+            }
+            const done = await this.proofs.updateOne(
+                { _id: proof._id as any, 'handCredit.state': 'pending' },
+                { $set: { 'handCredit.state': 'done' } },
+            ).catch((e) => { throw new StepError('proof', (e as Error).message); });
+            if (!done.matchedCount) throw new StepError('proof', 'journal changed during the credit');
+            journal.state = 'done';
+        } catch (err) {
+            if (!(err instanceof StepError)) throw err;
+            failedAt = err.step;
+            failure = err.message;
+        }
+
+        await this.cacheChanged(proof.chatId);
+        if (failedAt) {
+            this.logger.error(`credit ${proofId}: ${failedAt} failed: ${failure}`);
+            await this.setJournal(proof._id, { 'handCredit.state': 'failed' }).catch(() => undefined);
+            this.notify('error', `Credit FAILED at ${failedAt} (press Credit again to finish)`, proof, by, [{ label: 'Error', value: failure }]);
+            throw new HttpException(
+                { code: 'step_failed', message: `Credit failed at ${failedAt}: ${failure}; press Credit again to finish`, failedAt, compensated: false, proofId },
+                HttpStatus.BAD_GATEWAY,
+            );
+        }
+        const answer = {
+            postgres: { status: journal.pg?.status ?? null, paymentId: journal.pg?.paymentId ?? null, day: journal.pg?.day ?? null, payer: !!journal.stats2?.payer },
+            stats2: journal.stats2?.found ? 'marked' : 'missing',
+            userData: journal.userData?.status ?? null,
+        };
+        this.logger.warn(`credit ${proofId} by ${by} ₹${A}: ${JSON.stringify(answer)}`);
+        this.notify('info', `Payment credited by hand (₹${A})`, proof, by, [
+            { label: 'Postgres', value: `${answer.postgres.status}${answer.postgres.payer ? ', payer counted' : ''}` },
+            { label: 'userData', value: String(answer.userData) },
+        ]);
+        return { proofId, changed: true, credited: creditPublic(journal), ...answer };
     }
 
     private answerOf(j: UncreditJournal) {
