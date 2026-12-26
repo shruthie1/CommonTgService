@@ -45,6 +45,10 @@ function getErrorMessage(error: unknown): string {
     return String(error);
 }
 
+/** A Telegram flood wait: the run stops at once (no further privacy call during the wait); the caller sees the error. */
+const isFloodError = (err: unknown): boolean =>
+    /FLOOD/i.test(getErrorMessage(err)) || typeof (err as { seconds?: unknown })?.seconds === 'number';
+
 async function ensurePrivacy(ctx: TgContext, expectations: PrivacyExpectation[]): Promise<PrivacyResult> {
     let readFailures = 0;
     let writeFailures = 0;
@@ -67,6 +71,7 @@ async function ensurePrivacy(ctx: TgContext, expectations: PrivacyExpectation[])
                 mismatches.push(expectation);
             }
         } catch (err: unknown) {
+            if (isFloodError(err)) throw err;
             const errorMessage = getErrorMessage(err);
             ctx.logger.warn(ctx.phoneNumber, `Privacy ${label}: read failed — ${errorMessage}`);
             failureReasons.push(`${label} read: ${errorMessage}`);
@@ -90,6 +95,7 @@ async function ensurePrivacy(ctx: TgContext, expectations: PrivacyExpectation[])
             ctx.logger.info(ctx.phoneNumber, `Privacy ${label}: fixed → ${desired}`);
             updated++;
         } catch (err: unknown) {
+            if (isFloodError(err)) throw err;
             const errorMessage = getErrorMessage(err);
             ctx.logger.warn(ctx.phoneNumber, `Privacy ${label}: write failed — ${errorMessage}`);
             failureReasons.push(`${label} write: ${errorMessage}`);
@@ -113,7 +119,15 @@ const ACTIVE_PRIVACY: PrivacyExpectation[] = [
 ];
 
 export async function updatePrivacy(ctx: TgContext): Promise<void> {
-    const result = await ensurePrivacy(ctx, ACTIVE_PRIVACY);
+    let result: PrivacyResult;
+    try {
+        result = await ensurePrivacy(ctx, ACTIVE_PRIVACY);
+    } catch (err) {
+        // Flood: ensurePrivacy stopped at the first flood. This step never throws, so it only logs.
+        if (!isFloodError(err)) throw err;
+        ctx.logger.warn(ctx.phoneNumber, `Privacy activate stopped on flood wait: ${getErrorMessage(err)}`);
+        return;
+    }
     if (!result.allConfirmed) {
         ctx.logger.warn(ctx.phoneNumber, `Privacy activate incomplete: ${result.readFailures} read failure(s), ${result.writeFailures} write failure(s)`);
     }

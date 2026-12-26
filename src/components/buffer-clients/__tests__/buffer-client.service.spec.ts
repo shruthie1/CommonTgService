@@ -122,6 +122,14 @@ describe('BufferClientService (real Mongo)', () => {
       expect(inUseCount).toBe(1);
     });
 
+    test('clears a stored old-main hide state on the new main (picked as main again: tg-aut hides its own main at startup)', async () => {
+      const pending = { state: 'pending', attempts: 2, nextAt: new Date('2026-12-27T00:00:00Z'), lastError: 'flood_wait' };
+      await model.create(bufferDoc({ mobile: '15550000003', clientId: 'c3', inUse: false, privacyHide: pending } as any));
+      await service.setPrimaryInUse('c3', '15550000003');
+      const neu = await model.findOne({ mobile: '15550000003' }).lean();
+      expect((neu as any)?.privacyHide).toBeNull();
+    });
+
     test('does NOT revoke the old primary when the new target mobile does not exist (atomicity)', async () => {
       await model.create(bufferDoc({ mobile: '15550000010', clientId: 'c2', inUse: true }));
 

@@ -731,6 +731,8 @@ export class BufferClientService extends BaseClientService<BufferClientDocument>
                         inUse: true,
                         status: 'active',
                         lastUsed: now,
+                        // A main again: tg-aut shows it, so an owed old-main hide from an earlier swap is void.
+                        privacyHide: null,
                     },
                 },
                 { returnDocument: 'after', ...(session ? { session } : {}) },

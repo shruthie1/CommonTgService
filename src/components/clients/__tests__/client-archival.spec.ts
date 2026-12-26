@@ -128,7 +128,6 @@ describe('Client Pool Return', () => {
             await (service as any).handleReplacedClient(
                 existingClient,
                 '80001',
-                false,   // formalities
                 false,   // archiveOld
                 0,       // days
                 'AUTH_KEY_UNREGISTERED',  // reason from tg-aut (AUTH_KEY_DUPLICATED retires nothing since hotfix C)
@@ -148,7 +147,7 @@ describe('Client Pool Return', () => {
             const service = makeService({ bufferClientService: bufferService, usersService });
 
             await (service as any).handleReplacedClient(
-                existingClient, '80001', false, false, 0,
+                existingClient, '80001', false, 0,
                 'USER_DEACTIVATED_BAN',
             );
 
@@ -166,7 +165,7 @@ describe('Client Pool Return', () => {
 
             const reason = 'Promotion health check failed: failStreak=150, totalFailed=300';
             await (service as any).handleReplacedClient(
-                existingClient, '80001', false, false, 0, reason,
+                existingClient, '80001', false, 0, reason,
             );
 
             expect(bufferService.update).toHaveBeenCalledWith('80001', expect.objectContaining({
@@ -181,7 +180,7 @@ describe('Client Pool Return', () => {
 
             const reason = 'Account limited until 2026-06-15 (45 days)';
             await (service as any).handleReplacedClient(
-                existingClient, '80001', false, false, 0, reason,
+                existingClient, '80001', false, 0, reason,
             );
 
             expect(bufferService.update).toHaveBeenCalledWith('80001', expect.objectContaining({
@@ -195,7 +194,7 @@ describe('Client Pool Return', () => {
             const service = makeService({ bufferClientService: bufferService, usersService });
 
             await (service as any).handleReplacedClient(
-                existingClient, '80001', false, false, 0,
+                existingClient, '80001', false, 0,
                 undefined,  // no reason
             );
 
@@ -210,7 +209,7 @@ describe('Client Pool Return', () => {
             const service = makeService({ bufferClientService: bufferService, usersService });
 
             await (service as any).handleReplacedClient(
-                existingClient, '80001', false, false, 0, '',
+                existingClient, '80001', false, 0, '',
             );
 
             expect(bufferService.update).toHaveBeenCalledWith('80001', expect.objectContaining({
@@ -225,7 +224,7 @@ describe('Client Pool Return', () => {
 
             const beforeCall = new Date();
             await (service as any).handleReplacedClient(
-                existingClient, '80001', false, false, 0, 'some error',
+                existingClient, '80001', false, 0, 'some error',
             );
 
             const updateCall = bufferService.update.mock.calls[0];
@@ -243,7 +242,7 @@ describe('Client Pool Return', () => {
             const service = makeService({ bufferClientService: bufferService, usersService });
 
             await (service as any).handleReplacedClient(
-                existingClient, '80001', false, false, 0, 'AUTH_KEY_UNREGISTERED',
+                existingClient, '80001', false, 0, 'AUTH_KEY_UNREGISTERED',
             );
 
             expect(usersService.expireAccount).toHaveBeenCalledWith(
@@ -255,14 +254,14 @@ describe('Client Pool Return', () => {
             expect(bufferService.createOrUpdate).not.toHaveBeenCalled();
         });
 
-        it('permanent reason overrides archive and formalities flags', async () => {
+        it('permanent reason overrides the archive flag', async () => {
             const bufferService = makeBufferClientService();
             const telegramService = makeTelegramService();
             const usersService = makeUsersService([existingUser]);
             const service = makeService({ bufferClientService: bufferService, telegramService, usersService });
 
             await (service as any).handleReplacedClient(
-                existingClient, '80001', true, true, 10, 'FROZEN_METHOD_INVALID',
+                existingClient, '80001', true, 10, 'FROZEN_METHOD_INVALID',
             );
 
             expect(usersService.expireAccount).toHaveBeenCalledWith(
@@ -287,7 +286,7 @@ describe('Client Pool Return', () => {
             const service = makeService({ bufferClientService: bufferService, usersService });
 
             await (service as any).handleReplacedClient(
-                existingClient, '80001', false, true, 10,
+                existingClient, '80001', true, 10,
             );
 
             expect(bufferService.createOrUpdate).toHaveBeenCalledWith('80001', expect.objectContaining({
@@ -319,7 +318,7 @@ describe('Client Pool Return', () => {
             const service = makeService({ bufferClientService: bufferService, usersService });
 
             await (service as any).handleReplacedClient(
-                existingClient, '80001', false, true, 40,
+                existingClient, '80001', true, 40,
             );
 
             expect(bufferService.createOrUpdate).toHaveBeenCalledWith('80001', expect.objectContaining({
@@ -333,7 +332,7 @@ describe('Client Pool Return', () => {
             const service = makeService({ bufferClientService: bufferService, usersService });
 
             await (service as any).handleReplacedClient(
-                existingClient, '80001', false, true, 20,
+                existingClient, '80001', true, 20,
             );
 
             expect(bufferService.createOrUpdate).toHaveBeenCalledWith('80001', expect.objectContaining({
@@ -347,7 +346,7 @@ describe('Client Pool Return', () => {
             const service = makeService({ bufferClientService: bufferService, usersService });
 
             await (service as any).handleReplacedClient(
-                existingClient, '80001', false, true, 10,
+                existingClient, '80001', true, 10,
             );
 
             const callArgs = bufferService.createOrUpdate.mock.calls[0][1];
@@ -369,7 +368,7 @@ describe('Client Pool Return', () => {
             const service = makeService({ bufferClientService: bufferService, usersService });
 
             await (service as any).handleReplacedClient(
-                existingClient, '80001', false, true, 10,
+                existingClient, '80001', true, 10,
             );
 
             // Should have cascaded retirement because assertDistinctUserBackupSession threw permanent error
@@ -388,7 +387,7 @@ describe('Client Pool Return', () => {
             const service = makeService({ bufferClientService: bufferService, usersService });
 
             await (service as any).handleReplacedClient(
-                existingClient, '80001', false, true, 10,
+                existingClient, '80001', true, 10,
             );
 
             // Not a permanent error → must not retire the account.
@@ -403,55 +402,94 @@ describe('Client Pool Return', () => {
     });
 
     // ═══════════════════════════════════════════════════════════════════════
-    // FORMALITIES
+    // OLD-MAIN HIDE OUTCOME (owner 2026-12-26, shared/old-main-hide.ts)
     // ═══════════════════════════════════════════════════════════════════════
 
-    describe('Formalities', () => {
+    describe('Old-main hide outcome', () => {
+        const NOW = new Date('2026-12-26T06:00:00.000Z');
+        beforeEach(() => jest.useFakeTimers({ now: NOW, doNotFake: ['nextTick', 'setImmediate'] }));
+        afterEach(() => jest.useRealTimers());
+        const hideWrites = (buffer: any) => buffer.update.mock.calls.filter(([, dto]: any[]) => 'privacyHide' in dto).map(([m, dto]: any[]) => [m, dto.privacyHide]);
+        const swap = (hide: any) => ({ swappedAt: null, persona: 'p', hide });
 
-        it('runs updatePrivacyforDeletedAccount when formalities=true', async () => {
-            const telegramService = makeTelegramService();
-            const bufferService = makeBufferClientService();
-            const usersService = makeUsersService([existingUser]);
-            const service = makeService({ telegramService, bufferClientService: bufferService, usersService });
+        it.each(['FROZEN_METHOD_INVALID', 'USER_DEACTIVATED_BAN', 'AUTH_KEY_UNREGISTERED'])(
+            'tg-aut hit %s on its own connection while hiding: retired with the main session as evidence, never returned', async (code) => {
+                const bufferService = makeBufferClientService();
+                const usersService = makeUsersService([existingUser]);
+                const service = makeService({ bufferClientService: bufferService, usersService });
+                await (service as any).handleReplacedClient(existingClient, '80001', true, 2, 'POOL_REFILL', swap({ hidden: false, reason: code }));
+                expect(usersService.expireAccount).toHaveBeenCalledWith('80001', `Old-main hide: ${code}`, undefined, { failedSession: 'old-session' });
+                expect(bufferService.createOrUpdate).not.toHaveBeenCalled();
+                expect(hideWrites(bufferService)).toEqual([]);
+            });
 
-            await (service as any).handleReplacedClient(
-                existingClient, '80001', true, false, 0, 'some reason',
-            );
-
-            expect(telegramService.updatePrivacyforDeletedAccount).toHaveBeenCalledWith('80001');
+        it('a passing failure: handleReplacedClient returns it to the pool and writes no hide state (updateClientSession stored it before the restart)', async () => {
+            for (const reason of ['flood_wait', 'still the current main', 'status none', 'status 404', 'AUTH_KEY_DUPLICATED']) {
+                const bufferService = makeBufferClientService();
+                const usersService = makeUsersService([existingUser]);
+                const service = makeService({ bufferClientService: bufferService, usersService });
+                await (service as any).handleReplacedClient(existingClient, '80001', true, 2, 'POOL_REFILL', swap({ hidden: false, reason }));
+                expect(usersService.expireAccount).not.toHaveBeenCalled();
+                expect(bufferService.createOrUpdate).toHaveBeenCalled();
+                expect(hideWrites(bufferService)).toEqual([]);
+            }
         });
 
-        it('skips updatePrivacyforDeletedAccount when formalities=false', async () => {
-            const telegramService = makeTelegramService();
-            const bufferService = makeBufferClientService();
-            const usersService = makeUsersService([existingUser]);
-            const service = makeService({ telegramService, bufferClientService: bufferService, usersService });
-
-            await (service as any).handleReplacedClient(
-                existingClient, '80001', false, false, 0, 'some reason',
-            );
-
-            expect(telegramService.updatePrivacyforDeletedAccount).not.toHaveBeenCalled();
+        it('no buffer doc at the swap (hideStored=false): the pending hide is stored after the pool return creates the doc', async () => {
+            const order: string[] = [];
+            const bufferService = makeBufferClientService({
+                createOrUpdate: jest.fn(async () => { order.push('createOrUpdate'); return {}; }),
+                update: jest.fn(async (_m: string, dto: any) => { if ('privacyHide' in dto) order.push('storeHide'); return {}; }),
+            });
+            const service = makeService({ bufferClientService: bufferService, usersService: makeUsersService([existingUser]) });
+            await (service as any).handleReplacedClient(existingClient, '80001', true, 2, 'POOL_REFILL', { ...swap({ hidden: false, reason: 'flood_wait' }), hideStored: false });
+            expect(order).toEqual(['createOrUpdate', 'storeHide']);
+            expect(hideWrites(bufferService)).toEqual([['80001', { state: 'pending', attempts: 1, nextAt: new Date(NOW.getTime() + 60 * 60 * 1000), lastError: 'flood_wait' }]]);
         });
 
-        it('marks old buffer inactive when privacy formalities fail with a permanent frozen error', async () => {
-            const telegramService = makeTelegramService();
-            telegramService.updatePrivacyforDeletedAccount.mockRejectedValue(
-                new Error('Privacy deactivate incomplete: 5 read failure(s), 0 write failure(s) — PhoneCall read: FROZEN_METHOD_INVALID'),
-            );
+        describe('old main left outside the active pool with a failed hide: one warning', () => {
+            const unretried = (service: any) => {
+                const notify = jest.spyOn(service, 'notify').mockResolvedValue(undefined);
+                return () => notify.mock.calls.filter(([m]: any[]) => m.title === 'Old main not hidden').map(([m]: any[]) => m.summary);
+            };
+
+            it('archiveOld=false', async () => {
+                const service = makeService({ usersService: makeUsersService([existingUser]) });
+                const alerts = unretried(service);
+                await (service as any).handleReplacedClient(existingClient, '80001', false, 0, 'POOL_REFILL', swap({ hidden: false, reason: 'flood_wait' }));
+                expect(alerts()).toEqual(['No retry while inactive: pool return not requested (inactive)']);
+            });
+
+            it('inactive return (days > 35)', async () => {
+                const service = makeService({ usersService: makeUsersService([existingUser]) });
+                const alerts = unretried(service);
+                await (service as any).handleReplacedClient(existingClient, '80001', true, 40, 'POOL_REFILL', swap({ hidden: false, reason: 'flood_wait' }));
+                expect(alerts()).toEqual(['No retry while inactive: not returned to the active pool']);
+            });
+
+            it('no users doc and no tgId', async () => {
+                const bufferService = makeBufferClientService({ findOne: jest.fn().mockResolvedValue(null) });
+                const service = makeService({ bufferClientService: bufferService, usersService: makeUsersService([]) });
+                const alerts = unretried(service);
+                await (service as any).handleReplacedClient(existingClient, '80001', true, 2, 'POOL_REFILL', swap({ hidden: false, reason: 'flood_wait' }));
+                expect(alerts()).toEqual(['No retry while inactive: no users doc (inactive)']);
+            });
+
+            it('no warning when hidden, or when returned to the active pool', async () => {
+                for (const [days, hide] of [[40, { hidden: true }], [2, { hidden: false, reason: 'flood_wait' }]] as const) {
+                    const service = makeService({ usersService: makeUsersService([existingUser]) });
+                    const alerts = unretried(service);
+                    await (service as any).handleReplacedClient(existingClient, '80001', true, days, 'POOL_REFILL', swap(hide));
+                    expect(alerts()).toEqual([]);
+                }
+            });
+        });
+
+        it('no hide asked (formalities=false): no state written', async () => {
             const bufferService = makeBufferClientService();
-            const usersService = makeUsersService([existingUser]);
-            const service = makeService({ telegramService, bufferClientService: bufferService, usersService });
-
-            await (service as any).handleReplacedClient(
-                existingClient, '80001', true, true, 0,
-            );
-
-            expect(usersService.expireAccount).toHaveBeenCalledWith(
-                '80001',
-                expect.stringContaining('FROZEN_METHOD_INVALID'),
-            );
-            expect(bufferService.createOrUpdate).not.toHaveBeenCalled();
+            const service = makeService({ bufferClientService: bufferService, usersService: makeUsersService([existingUser]) });
+            await (service as any).handleReplacedClient(existingClient, '80001', true, 2, 'POOL_REFILL', swap(null));
+            expect(hideWrites(bufferService)).toEqual([]);
         });
     });
 
@@ -506,8 +544,8 @@ describe('Client Pool Return', () => {
             // If archival was called, verify reason was passed
             if (archivalSpy.mock.calls.length > 0) {
                 const archivalArgs = archivalSpy.mock.calls[0];
-                // 6th argument (index 5) is the reason
-                expect(archivalArgs[5]).toBe('AUTH_KEY_DUPLICATED');
+                // 5th argument (index 4) is the reason
+                expect(archivalArgs[4]).toBe('AUTH_KEY_DUPLICATED');
             }
         });
 
@@ -554,7 +592,7 @@ describe('Client Pool Return', () => {
 
             if (archivalSpy.mock.calls.length > 0) {
                 const archivalArgs = archivalSpy.mock.calls[0];
-                expect(archivalArgs[5]).toBeUndefined();
+                expect(archivalArgs[4]).toBeUndefined();
             }
         });
     });
@@ -571,7 +609,7 @@ describe('Client Pool Return', () => {
             const service = makeService({ bufferClientService: bufferService, usersService });
 
             await (service as any).handleReplacedClient(
-                existingClient, '80001', false, false, 0, 'AUTH_KEY_DUPLICATED',
+                existingClient, '80001', false, 0, 'AUTH_KEY_DUPLICATED',
             );
 
             // Hotfix C (2026-11-30): a key collision is not a dead account; the users rows stay, the row is not pickable.
@@ -585,7 +623,7 @@ describe('Client Pool Return', () => {
             const service = makeService({ bufferClientService: bufferService, usersService });
 
             await (service as any).handleReplacedClient(
-                existingClient, '80001', false, false, 0,
+                existingClient, '80001', false, 0,
                 'FLOOD_WAIT: A wait of 86400 seconds is required',
             );
 
@@ -601,7 +639,7 @@ describe('Client Pool Return', () => {
 
             // Promotion rotation uses archiveOld=true
             await (service as any).handleReplacedClient(
-                existingClient, '80001', true, true, 10,
+                existingClient, '80001', true, 10,
                 'Promotion health check failed: failStreak=150, totalFailed=300',
             );
 
@@ -619,7 +657,7 @@ describe('Client Pool Return', () => {
             const service = makeService({ bufferClientService: bufferService, usersService });
 
             await (service as any).handleReplacedClient(
-                existingClient, '80001', true, true, 45,
+                existingClient, '80001', true, 45,
                 'Account limited until 2026-06-15 (45 days)',
             );
 

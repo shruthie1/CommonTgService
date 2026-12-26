@@ -74,6 +74,7 @@ import { acquireCmsPoolLease, type CmsLeaseAcquire, type CmsPoolLease, type Leas
 import { createNewSession as createNewSessionFromContext } from '../Telegram/manager/auth-operations';
 import { TelegramLogger } from '../Telegram/utils/telegram-logger';
 import { applyAuthTtl, authTtlFresh, type AuthTtlFields } from './auth-ttl';
+import { privacyHideAfterFailure, privacyHideDue, privacyHideDueFilter, PRIVACY_HIDE_MAX_ATTEMPTS, type PrivacyHideState } from './old-main-hide';
 import {
     CHANNEL_SUPPLY,
     claimRejoins,
@@ -145,6 +146,8 @@ export interface BaseClientDocument extends Document {
     /** Last light touch of the users backup (its own key, never the pool key); orders the backup keepalive. */
     inUse?: boolean;
     privacyUpdatedAt?: Date;
+    /** Old-main privacy hide still owed after a swap (old-main-hide.ts); buffer pool only. */
+    privacyHide?: PrivacyHideState | null;
     twoFASetAt?: Date;
     otherAuthsRemovedAt?: Date;
     profilePicsUpdatedAt?: Date;
@@ -194,6 +197,7 @@ export type BaseClientUpdate = Partial<Pick<
     | 'authTtlCheckedAt'
     | 'inUse'
     | 'privacyUpdatedAt'
+    | 'privacyHide'
     | 'twoFASetAt'
     | 'otherAuthsRemovedAt'
     | 'profilePicsUpdatedAt'
@@ -2579,13 +2583,16 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
         const excluded = Array.from(new Set(excludedMobiles));
         const base = this.reconnectPopulationFilter(excluded);
         const population = await this.model.countDocuments(base);
+        const now = Date.now();
         const docs = await this.model.find(
-            { ...base, ...this.reconnectDueFilter(Date.now()) },
-            { mobile: 1, lastConnectedAt: 1, lastChecked: 1, organicActivityAt: 1 },
+            { ...base, ...this.reconnectDueFilter(now) },
+            { mobile: 1, lastConnectedAt: 1, lastChecked: 1, organicActivityAt: 1, privacyHide: 1 },
         );
         const ts = (value: unknown) => ClientHelperUtils.getTimestamp(value as Date) || 0;
         const lastConnect = (doc: TDoc) => Math.max(ts(doc.lastConnectedAt), ts(doc.lastChecked), ts(doc.organicActivityAt));
-        return { population, due: [...docs].sort((x, y) => lastConnect(x) - lastConnect(y)) };
+        // An owed old-main hide goes first (old-main-hide.ts): it was connected minutes ago, so it would sort last.
+        const hideFirst = (doc: TDoc) => (privacyHideDue(doc, now) ? 0 : 1);
+        return { population, due: [...docs].sort((x, y) => hideFirst(x) - hideFirst(y) || lastConnect(x) - lastConnect(y)) };
     }
 
     private reconnectPopulationFilter(excluded: string[]): MongoQuery {
@@ -2599,7 +2606,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
     private reconnectDueFilter(now: number): MongoQuery {
         const cut = new Date(now - RECONNECT_DUE_MS);
         const olderThanCut = (field: string): MongoQuery => ({ $or: [{ [field]: null }, { [field]: { $lt: cut } }] });
-        return {
+        const weekly: MongoQuery = {
             $and: [
                 olderThanCut('lastConnectedAt'),
                 olderThanCut('lastChecked'),
@@ -2607,6 +2614,8 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
                 { $or: [{ lastHealthCheckAttemptAt: null }, { lastHealthCheckAttemptAt: { $lt: new Date(now - this.HEALTH_CHECK_RETRY_AFTER_MS) } }] },
             ],
         };
+        // Or an owed old-main hide whose backoff has passed (old-main-hide.ts). Busy (parked, leased) = skipped, retried next run.
+        return { $or: [weekly, privacyHideDueFilter(now)] };
     }
 
     /**
@@ -2781,6 +2790,10 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
         let poolSession: string | undefined;
         let skipUnregister = false;
         let lease: CmsLeaseAcquire | null = null;
+        // Owed old-main hide (old-main-hide.ts): claimed before the connect, so every run uses an attempt.
+        let hideClaim: PrivacyHideState | null = null;
+        let hideSettled = false;
+        let retired = false;
         try {
             // Stamp every attempt (success or failure) so a never-checked account whose check keeps
             // failing does not stay at the head of the updateInfo selection forever.
@@ -2805,6 +2818,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
                     return { passed: false, performed: false, reason: `busy:cms_lease_${lease.reason}` };
                 }
                 lease.lease?.onLost(() => connectionManager.unregisterClient(mobile));
+                if (privacyHideDue(poolDoc, Date.now())) hideClaim = await this.claimOldMainHide(mobile, poolDoc!.privacyHide!);
             } else if (opts.poolSessionOnly) {
                 skipUnregister = true;
                 return { passed: true, performed: false, reason: 'no_pool_session' };
@@ -2826,6 +2840,12 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
                 organicActivityAt: new Date(),
             });
             this.logger.debug(`Health check passed for ${maskMobile(mobile)}`);
+            // The claimed old-main hide, on this pool connection under the CMS lease. A permanent error throws into the
+            // catch below, which retires the account like any failed check.
+            if (hideClaim && telegramClient) {
+                await this.runOldMainHide(mobile, hideClaim, telegramClient);
+                hideSettled = true;
+            }
             // Separate step, never part of the verdict: 365-day session TTL on this pool-key connect (under the
             // CMS lease). applyAuthTtl never throws; a failed TTL or store never fails the check or retires anything.
             if (poolSession && telegramClient && !authTtlFresh(poolDoc)) await this.storeAuthTtl(mobile, await applyAuthTtl(telegramClient, mobile, this.logger));
@@ -2844,6 +2864,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
             this.logger.warn(`Health check failed for ${maskMobile(mobile)}: ${errorDetails.message}`);
             // AUTH_KEY_DUPLICATED: a connection collision, not a dead key (hotfix 2026-11-30). No verdict, no retire.
             const permanent = isPermanentError(errorDetails) && !isDuplicateKeyCollision(String(errorDetails.message ?? ''));
+            retired = permanent;
             if (permanent) {
                 const reason = await this.buildPermanentAccountReason(`Health check failed: ${errorDetails.message}`, telegramClient);
                 // Evidence: the session this check connected with. Pool session -> the guard allows the retire.
@@ -2854,7 +2875,55 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
         } finally {
             if (!skipUnregister) await connectionManager.unregisterClient(mobile);
             await this.endPoolLease(lease?.lease, !connectionManager.takeTeardownFailure?.(mobile), mobile);
+            // The last claimed attempt died before the hide (connect, organic activity, channel read): it still counts.
+            if (hideClaim?.state === 'failed' && !hideSettled && !retired) await this.oldMainHideGaveUp(mobile, hideClaim);
         }
+    }
+
+    /**
+     * Claim the next old-main hide attempt (old-main-hide.ts) before the connect: attempts + 1 and nextAt moved now, so a
+     * run that fails before the hide still uses it and the cap holds. A failed claim write skips the hide this run.
+     */
+    protected async claimOldMainHide(mobile: string, prev: PrivacyHideState): Promise<PrivacyHideState | null> {
+        const claim = privacyHideAfterFailure((Number(prev.attempts) || 1) + 1, 'attempt started, no result', Date.now());
+        try {
+            await this.update(mobile, { privacyHide: claim });
+            return claim;
+        } catch (error) {
+            this.logger.warn(`old-main-hide kind=claim_failed mobile=${maskMobile(mobile)}: ${error instanceof Error ? error.message : String(error)}`);
+            return null;
+        }
+    }
+
+    /**
+     * The claimed attempt on the open pool client: GetPrivacy x5, SetPrivacy only for a wrong rule, stop on a flood.
+     * Hidden: the state is cleared. Permanent error (banned, frozen, deactivated, revoked key): rethrown, so
+     * runHealthCheck retires the account and it never returns to the pool. Anything else: the claimed state with the
+     * real error and wait (flood wait honoured), or `failed` and one warning at the cap.
+     */
+    protected async runOldMainHide(mobile: string, claim: PrivacyHideState, telegramClient: TelegramManager): Promise<void> {
+        try {
+            await telegramClient.updatePrivacyforDeletedAccount();
+        } catch (error) {
+            const details = parseError(error, `oldMainHide:${maskMobile(mobile)}`, false);
+            if (isPermanentError(details) && !isDuplicateKeyCollision(String(details.message ?? ''))) throw error;
+            const seconds = (error as { seconds?: unknown })?.seconds;
+            const next = privacyHideAfterFailure(claim.attempts, String(details.message ?? 'unknown'), Date.now(), typeof seconds === 'number' ? seconds : undefined);
+            await this.update(mobile, { privacyHide: next });
+            this.logger.warn(`old-main-hide kind=${next.state === 'failed' ? 'gave_up' : 'retry_wait'} mobile=${maskMobile(mobile)} attempt=${claim.attempts}/${PRIVACY_HIDE_MAX_ATTEMPTS} reason=${next.lastError}`);
+            if (next.state === 'failed') await this.oldMainHideGaveUp(mobile, next);
+            return;
+        }
+        await this.update(mobile, { privacyHide: null });
+        this.logger.log(`old-main-hide kind=hidden mobile=${maskMobile(mobile)} attempt=${claim.attempts}`);
+    }
+
+    /** One warning when the last attempt is used. */
+    protected async oldMainHideGaveUp(mobile: string, state: PrivacyHideState): Promise<void> {
+        await this.sendAccountNotice({
+            severity: 'warning', title: 'Old main not hidden', summary: `Privacy hide gave up after ${PRIVACY_HIDE_MAX_ATTEMPTS} attempts`,
+            fields: [{ label: 'Mobile', value: mobile }], details: state.lastError, detailsTitle: 'Last error',
+        }).catch(() => false);
     }
 
     /** Stores an applyAuthTtl result on the pool doc. Best-effort: a failed write is logged only. */

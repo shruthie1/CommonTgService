@@ -18,6 +18,7 @@ import {
   getLocalTimeParts,
   isSubscriptionDue,
   pickIndianReminderMessage,
+  reminderPersonaName,
   resolveLanguageFromRegion,
 } from './push-messages';
 
@@ -178,13 +179,18 @@ export class WebPushService {
     return { ok: true };
   }
 
+  /**
+   * One push to one subscription. `options` (review alerts, 2026-12-26) sets TTL seconds and Urgency; the defaults
+   * are the customer reminder values (6 h, normal). gone = 404/410 or an invalid subscription: the caller deletes it.
+   */
   async sendOne(
-    sub: PushSubscriptionRecord,
-    payload: { title: string; body: string; icon?: string; url: string; tag: string },
+    sub: Pick<PushSubscriptionRecord, 'endpoint' | 'keys'> & { clientId?: string },
+    payload: { title: string; body: string; icon?: string; url: string; tag: string; [key: string]: unknown },
     vapid: VapidConfig,
+    options: { ttlSeconds?: number; urgency?: 'very-low' | 'low' | 'normal' | 'high' } = {},
   ): Promise<{ ok: boolean; status?: number; gone?: boolean }> {
     if (!isAllowedPushEndpoint(sub.endpoint) || !isValidPushKeys(sub.keys)) {
-      this.logger.warn(`Removing invalid push subscription for ${sub.clientId}`);
+      this.logger.warn(`Removing invalid push subscription for ${sub.clientId ?? 'operator'}`);
       return { ok: false, gone: true };
     }
 
@@ -197,8 +203,8 @@ export class WebPushService {
           Authorization: authHeader,
           'Content-Encoding': 'aes128gcm',
           'Content-Type': 'application/octet-stream',
-          TTL: '21600',
-          Urgency: 'normal',
+          TTL: String(options.ttlSeconds ?? 21600),
+          Urgency: options.urgency ?? 'normal',
         },
         timeout: 15_000,
         maxRedirects: 0,
@@ -211,7 +217,7 @@ export class WebPushService {
       const gone = resp.status === 404 || resp.status === 410;
       return { ok: false, status: resp.status, gone };
     } catch (error) {
-      this.logger.warn(`Push send failed for ${sub.clientId}: ${(error as Error)?.message}`);
+      this.logger.warn(`Push send failed for ${sub.clientId ?? 'operator'}: ${(error as Error)?.message}`);
       return { ok: false };
     }
   }
@@ -270,7 +276,7 @@ export class WebPushService {
           inFlight += 1;
           try {
             const lang = resolveLanguageFromRegion(sub.region, sub.language);
-            const body = pickIndianReminderMessage(local.hour, lang);
+            const body = pickIndianReminderMessage(local.hour, lang, reminderPersonaName(sub.clientName, sub.clientId));
             const baseAvatar = String(sub.clientId || '').toLowerCase().replace(/\d+$/g, '');
             const result = await this.sendOne(
               sub,

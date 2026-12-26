@@ -1,5 +1,5 @@
 // Old-main self hide (docs/design/2026-12-25-old-main-self-hide.md): after the cutover commit and before deployKey,
-// CMS asks the old main's tg-aut to hide itself. One call, never blocks the swap; 404 keeps the users-session path.
+// CMS asks the old main's tg-aut to hide itself. One call, never blocks the swap. CMS has no privacy step of its own.
 jest.mock('../../../utils/fetchWithTimeout', () => ({
   fetchWithTimeout: jest.fn(async () => undefined),
 }));
@@ -71,7 +71,9 @@ describe('old-main self hide before deployKey', () => {
     await service.updateClientSession('NEW-SESSION', NEW);
   }
 
-  const formalitiesArg = () => handleReplaced.mock.calls[0][2];
+  /** handleReplacedClient(existing, oldMobile, returnOldToPool, days, reason, swap): the hide outcome rides in swap.hide. */
+  const expectPoolReturnArgs = () => expect(handleReplaced.mock.calls[0].slice(1, 5)).toEqual([OLD, true, 0, 'test']);
+  const hideArg = () => handleReplaced.mock.calls[0][5].hide;
 
   beforeEach(async () => {
     jest.clearAllMocks();
@@ -90,7 +92,7 @@ describe('old-main self hide before deployKey', () => {
     notify = jest.spyOn(service as any, 'notify').mockResolvedValue(undefined);
   });
 
-  test('200 {hidden:true}: one POST (mobile in body, validateStatus, no retry) after the commit and before deployKey; users-session step skipped', async () => {
+  test('200 {hidden:true}: one POST (mobile in body, validateStatus, no retry) after the commit and before deployKey', async () => {
     let req: any;
     await runSwap({ formalities: true, hide: async (_u, o, retries) => { req = { o, retries }; return { status: 200, data: { hidden: true } }; } });
     expect(calls).toEqual(['commit', 'prepare', 'hide', 'deploy']);
@@ -99,38 +101,98 @@ describe('old-main self hide before deployKey', () => {
     expect(req.retries).toBe(0);
     expect(fetchWithTimeout.mock.calls.filter(([u]) => String(u).includes('privacy/hide'))).toHaveLength(1);
     expect(fetchWithTimeout.mock.calls.every(([u]) => !String(u).includes(OLD))).toBe(true);
-    expect(formalitiesArg()).toBe(false);
+    expectPoolReturnArgs();
+    expect(hideArg()).toEqual({ hidden: true });
   });
 
   test.each([
-    ['404 (older build)', { status: 404, data: 'Cannot POST' }],
-    ['200 with an unrelated body (catch-all page / proxy)', { status: 200, data: '<!doctype html><title>ok</title>' }],
-    ['HTML 502 from nginx (process down)', { status: 502, data: '<html><title>502 Bad Gateway</title></html>' }],
-    ['JSON 502 {hidden:false}', { status: 502, data: { hidden: false, reason: 'PhoneCall write: FLOOD_WAIT_30' } }],
-    ['JSON 409 (process runs another mobile)', { status: 409, data: { hidden: false, reason: 'runs another mobile' } }],
-    ['timeout (fetchWithTimeout returns undefined)', undefined],
-  ])('%s: today\'s users-session step runs; deployKey called; no extra notice', async (_label, answer) => {
+    ['404 (old build)', { status: 404, data: 'Cannot POST' }, 'status 404'],
+    ['200 with an unrelated body (catch-all page / proxy)', { status: 200, data: '<!doctype html><title>ok</title>' }, 'status 200'],
+    ['HTML 502 from nginx (process down)', { status: 502, data: '<html><title>502 Bad Gateway</title></html>' }, 'status 502'],
+    ['JSON 502 {hidden:false} with Telegram\'s error', { status: 502, data: { hidden: false, reason: 'FROZEN_METHOD_INVALID' } }, 'FROZEN_METHOD_INVALID'],
+    ['JSON 409 (process runs another mobile)', { status: 409, data: { hidden: false, reason: 'runs another mobile' } }, 'runs another mobile'],
+    ['timeout (fetchWithTimeout returns undefined)', undefined, 'status none'],
+  ])('%s: no CMS privacy step; deployKey runs; the outcome goes to the pool return; no extra notice', async (_label, answer, reason) => {
     await runSwap({ formalities: true, hide: async () => answer });
     expect(calls).toEqual(['commit', 'prepare', 'hide', 'deploy']);
-    expect(formalitiesArg()).toBe(true);
+    expectPoolReturnArgs();
+    expect(hideArg()).toEqual({ hidden: false, reason });
     expect(notify).not.toHaveBeenCalledWith(expect.objectContaining({ severity: 'warning' }));
   });
 
-  test('decided on every swap, never cached: 404 first, then the new build answers hidden', async () => {
-    await runSwap({ formalities: true, hide: async () => ({ status: 404, data: 'Cannot POST' }) });
-    expect(formalitiesArg()).toBe(true);
-    handleReplaced.mockClear();
-    await model.deleteMany({});
-    calls = [];
-    await runSwap({ formalities: true, hide: async () => ({ status: 200, data: { hidden: true } }) });
-    expect(calls).toEqual(['commit', 'prepare', 'hide', 'deploy']);
-    expect(formalitiesArg()).toBe(false);
+  describe('hide state stored before deployKey (survives a CMS stop or a pool-return throw)', () => {
+    const hideWrites = () => {
+      const buffer = (service as any).bufferClientService;
+      return buffer.update.mock.calls.filter(([, dto]: any[]) => 'privacyHide' in dto).map(([m, dto]: any[]) => [m, dto.privacyHide]);
+    };
+    const trackWrites = () => {
+      const buffer = (service as any).bufferClientService;
+      buffer.update.mockImplementation(async (_m: string, dto: any) => { if ('privacyHide' in dto) calls.push('store'); return {}; });
+    };
+
+    test('a passing failure: pending attempt 1 stored before deploy, Telegram waitSeconds honoured, kept when the pool return throws', async () => {
+      trackWrites();
+      handleReplaced.mockRejectedValue(new Error('pool return blew up'));
+      const before = Date.now();
+      await runSwap({ formalities: true, hide: async () => ({ status: 502, data: { hidden: false, reason: 'flood_wait', waitSeconds: 7200 } }) }).catch(() => undefined);
+      expect(calls).toEqual(['commit', 'prepare', 'hide', 'store', 'deploy']);
+      const [[mobile, state]] = hideWrites();
+      expect(mobile).toBe(OLD);
+      expect(state).toMatchObject({ state: 'pending', attempts: 1, lastError: 'flood_wait' });
+      expect(state.nextAt.getTime()).toBeGreaterThanOrEqual(before + 7200_000);
+      expect(state.nextAt.getTime()).toBeLessThan(Date.now() + 7200_000 + 1000);
+      expect(hideArg()).toEqual({ hidden: false, reason: 'flood_wait', waitSeconds: 7200 });
+    });
+
+    test('old build (404): pending, retry in 1 h', async () => {
+      trackWrites();
+      const before = Date.now();
+      await runSwap({ formalities: true, hide: async () => ({ status: 404, data: 'Cannot POST' }) });
+      const [[, state]] = hideWrites();
+      expect(state).toMatchObject({ state: 'pending', attempts: 1, lastError: 'status 404' });
+      expect(state.nextAt.getTime() - before).toBeGreaterThanOrEqual(3600_000);
+      expect(state.nextAt.getTime() - Date.now()).toBeLessThanOrEqual(3600_000);
+    });
+
+    test('hidden: old state cleared before deploy', async () => {
+      trackWrites();
+      await runSwap({ formalities: true, hide: async () => ({ status: 200, data: { hidden: true } }) });
+      expect(calls).toEqual(['commit', 'prepare', 'hide', 'store', 'deploy']);
+      expect(hideWrites()).toEqual([[OLD, null]]);
+    });
+
+    test('permanent Telegram error: nothing stored (the pool return retires it)', async () => {
+      await runSwap({ formalities: true, hide: async () => ({ status: 502, data: { hidden: false, reason: 'USER_DEACTIVATED_BAN' } }) });
+      expect(hideWrites()).toEqual([]);
+    });
+
+    test('formalities=false: nothing stored', async () => {
+      await runSwap({ formalities: false });
+      expect(hideWrites()).toEqual([]);
+    });
+
+    test('no buffer doc yet (NotFound): no warning, the pool return is told to store it (hideStored=false)', async () => {
+      const { NotFoundException } = require('@nestjs/common');
+      (service as any).bufferClientService.update.mockRejectedValue(new NotFoundException('BufferClient not found'));
+      await runSwap({ formalities: true, hide: async () => undefined });
+      expect(calls).toEqual(['commit', 'prepare', 'hide', 'deploy']);
+      expect(handleReplaced.mock.calls[0][5].hideStored).toBe(false);
+      expect(notify).not.toHaveBeenCalledWith(expect.objectContaining({ title: 'Old main not hidden' }));
+    });
+
+    test('the state write fails: one warning, deploy still runs', async () => {
+      (service as any).bufferClientService.update.mockRejectedValue(new Error('mongo down'));
+      await runSwap({ formalities: true, hide: async () => undefined });
+      expect(calls).toEqual(['commit', 'prepare', 'hide', 'deploy']);
+      expect(notify).toHaveBeenCalledWith(expect.objectContaining({ severity: 'warning', title: 'Old main not hidden' }));
+    });
   });
 
-  test('formalities=false: no hide call, no users-session step, deployKey called', async () => {
+  test('formalities=false: no hide call, deployKey and pool return run', async () => {
     await runSwap({ formalities: false });
     expect(calls).toEqual(['commit', 'prepare', 'deploy']);
-    expect(formalitiesArg()).toBe(false);
+    expectPoolReturnArgs();
+    expect(hideArg()).toBeNull();
   });
 });
 

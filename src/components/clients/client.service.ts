@@ -41,6 +41,7 @@ import * as os from 'os';
 import { randomUUID } from 'crypto';
 import { Api } from 'telegram/tl';
 import isPermanentError from '../../utils/isPermanentError';
+import { privacyHideAfterFailure } from '../shared/old-main-hide';
 import { isForeign2faError } from '../../utils/isForeign2faError';
 import { TelegramService } from '../Telegram/Telegram.service';
 import TelegramManager from '../Telegram/TelegramManager';
@@ -108,7 +109,7 @@ import {
   SwapProbeAcceptance,
   swapRetryReadFilter,
 } from './degraded-swap';
-import { isAccountWideReason, isDuplicateKeyCollision, isSessionScopedReason, sameSessionKey, type RetireEvidence } from '../shared/session-retire-guard';
+import { isAccountWideReason, isDuplicateKeyCollision, sameSessionKey, type RetireEvidence } from '../shared/session-retire-guard';
 import { acquireCmsPoolLease, type CmsLeaseAcquire, type LeaseDb } from '../shared/cms-pool-lease';
 
 // Configuration constants
@@ -141,6 +142,8 @@ const CUTOVER_BACKUP_OPTS = { attempts: 1, timeoutMs: 30_000 } as const;
 const MAX_SETUP_PROBES = 3;
 /** Old-main self hide call (POST <repl>/privacy/hide): one try. tg-aut reads and writes five privacy rules. */
 const OLD_MAIN_HIDE_TIMEOUT_MS = 45_000;
+/** tg-aut's answer to POST /privacy/hide; `reason` is Telegram's error text or the HTTP status. */
+type OldMainHideOutcome = { hidden: boolean; reason?: string; waitSeconds?: number };
 /**
  * Rows per tier scan that may run assertDistinctUserBackupSession (it may connect and create a backup session). The
  * old 10-row scan bounded this; the scan now reads SETUP_SCAN_LIMIT rows, so the checks stay at 10 per scan. Never
@@ -1557,7 +1560,10 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
       await this.prepareNewMainForLive(clientId, newMobile);
       // Old-main self hide (owner 2026-12-25, docs/design/2026-12-25-old-main-self-hide.md): the old main's tg-aut is
       // still connected on it, so it hides itself before the restart. Never throws; the restart below always runs.
-      const hidByTgAut = formalities && await this.oldMainHidItself(existingClient, existingMobile);
+      const hide = formalities ? await this.hideOldMain(existingClient, existingMobile) : null;
+      // Stored now, before the restart and the pool return can fail or CMS can stop (old-main-hide.ts).
+      // No buffer doc yet (a main that never had one): stored again after the pool return creates it.
+      const hideStored = hide ? await this.storeOldMainHideState(existingMobile, hide, false) : true;
       try {
         if (existingClient.deployKey) {
           this.logger.info(`[${clientId}] Triggering deploy restart after cutover`, { deployKeyPresent: true });
@@ -1575,10 +1581,11 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
         formalities,
         days,
       });
-      // Today's users.session formalities unless tg-aut confirmed the hide.
-      await this.handleReplacedClient(existingClient, existingMobile, formalities && !hidByTgAut, returnOldToPool, days, reason, {
+      await this.handleReplacedClient(existingClient, existingMobile, returnOldToPool, days, reason, {
         swappedAt: committedClient?.swappedAt ? new Date(committedClient.swappedAt) : null,
         persona: existingClient.dbcoll || '',
+        hide,
+        hideStored,
       });
       this.logger.info(`[${clientId}] Client session cutover finished`, { existingMobile: maskMobile(existingMobile), newMobile: maskMobile(newMobile) });
       await this.notify({ severity: 'success', title: 'Swap complete', fields: [{ label: 'Client ID', value: clientId }, { label: 'Old mobile', value: existingMobile }, { label: 'New mobile', value: newMobile }] });
@@ -1607,19 +1614,25 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
   }
 
   /**
-   * POST <repl>/privacy/hide {mobile} to the old main's tg-aut: one call, OLD_MAIN_HIDE_TIMEOUT_MS, no retry. True only
-   * for the route's JSON {hidden:true} (all five rules hold DisallowAll; AllowUsers call exceptions may remain).
-   * Anything else (hidden:false, 409, 404, nginx 5xx, timeout, no repl) is false: today's users-session formalities
-   * run. validateStatus keeps every status a plain answer (no bypass, retry or throw); fetchWithTimeout never throws.
-   * Decided on every swap, never cached.
+   * POST <repl>/privacy/hide {mobile} to the old main's tg-aut: one call, OLD_MAIN_HIDE_TIMEOUT_MS, no retry. tg-aut
+   * hides the five privacy rules on its own live connection and answers JSON {hidden, reason}; the reason is Telegram's
+   * error text when Telegram refused. validateStatus keeps every status a plain answer (no bypass, retry or throw);
+   * fetchWithTimeout never throws. handleReplacedClient acts on the outcome (old-main-hide.ts).
    */
-  private async oldMainHidItself(client: Client, oldMobile: string): Promise<boolean> {
+  private async hideOldMain(client: Client, oldMobile: string): Promise<OldMainHideOutcome> {
     const response = await fetchWithTimeout(`${client.repl}/privacy/hide`, {
       method: 'POST', data: { mobile: oldMobile }, timeout: OLD_MAIN_HIDE_TIMEOUT_MS, validateStatus: () => true,
     }, 0);
-    const hidden = (response?.data as { hidden?: unknown } | undefined)?.hidden === true;
-    this.logger.info(`[${client.clientId}] Old-main self hide mobile=${maskMobile(oldMobile)}: ${hidden ? 'hidden by tg-aut' : `path=users-session (status ${response?.status ?? 'none'})`}`);
-    return hidden;
+    const body = response?.data as { hidden?: unknown; reason?: unknown; waitSeconds?: unknown } | undefined;
+    const outcome: OldMainHideOutcome = body?.hidden === true
+      ? { hidden: true }
+      : {
+        hidden: false,
+        reason: typeof body?.reason === 'string' && body.reason ? body.reason : `status ${response?.status ?? 'none'}`,
+        ...(typeof body?.waitSeconds === 'number' && body.waitSeconds > 0 ? { waitSeconds: body.waitSeconds } : {}),
+      };
+    this.logger.info(`[${client.clientId}] Old-main self hide mobile=${maskMobile(oldMobile)}: ${outcome.hidden ? 'hidden by tg-aut' : `not hidden (${outcome.reason})`}`);
+    return outcome;
   }
 
   /**
@@ -1724,14 +1737,53 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
     return updatedClient;
   }
 
+  /**
+   * Old-main hide state at the swap (old-main-hide.ts), written right after tg-aut answers: hidden -> null; a permanent
+   * error -> nothing (handleReplacedClient retires it); else pending, attempt 1, never before a flood wait ends.
+   * Never throws; a failed write sends a warning (the retry would be lost).
+   */
+  /**
+   * Returns false only when there is no buffer doc yet (afterPoolReturn=false): the caller stores it again after the
+   * pool return. Any other failure warns once. Never throws.
+   */
+  private async storeOldMainHideState(mobile: string, hide: OldMainHideOutcome, afterPoolReturn: boolean): Promise<boolean> {
+    if (!hide.hidden && this.isOldMainHidePermanent(hide)) return true;
+    try {
+      await this.bufferClientService.update(mobile, { privacyHide: hide.hidden ? null : privacyHideAfterFailure(1, hide.reason ?? 'unknown', Date.now(), hide.waitSeconds) });
+      return true;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.logger.warn(`old-main-hide kind=state_write_failed mobile=${maskMobile(mobile)} afterPoolReturn=${afterPoolReturn}: ${message}`);
+      // Hidden with no doc: nothing is owed, and a doc created later starts with no state.
+      if (hide.hidden) return true;
+      if (!afterPoolReturn && error instanceof NotFoundException) return false;
+      await this.notify({ severity: 'warning', title: 'Old main not hidden', summary: 'Hide failed and its retry could not be stored', fields: [{ label: 'Mobile', value: mobile }], details: `${hide.reason ?? ''}; ${message}`.substring(0, 300), detailsTitle: 'Error' }).catch(() => undefined);
+      return true;
+    }
+  }
+
+  /** tg-aut's own live connection got a permanent error while hiding: the account is gone (key collision excluded). */
+  private isOldMainHidePermanent(hide: OldMainHideOutcome): boolean {
+    return isPermanentError({ message: hide.reason ?? '' }) && !isDuplicateKeyCollision(hide.reason);
+  }
+
+  /**
+   * The old main stays visible and ends outside the active pool, where the reconnect run does not retry it. The pending
+   * state stays stored, so a later reactivation retries it. One warning. Never throws.
+   */
+  private async alertOldMainHideUnretried(mobile: string, hide: OldMainHideOutcome | null | undefined, why: string): Promise<void> {
+    if (!hide || hide.hidden) return;
+    this.logger.warn(`old-main-hide kind=unretried mobile=${maskMobile(mobile)} why=${why} reason=${hide.reason ?? 'unknown'}`);
+    await this.notify({ severity: 'warning', title: 'Old main not hidden', summary: `No retry while inactive: ${why}`, fields: [{ label: 'Mobile', value: mobile }], details: hide.reason?.substring(0, 300), detailsTitle: 'Hide answer' }).catch(() => undefined);
+  }
+
   private async handleReplacedClient(
     existingClient: Client,
     existingMobile: string,
-    formalities: boolean,
     returnOldToPool: boolean,
     days: number,
     reason?: string,
-    swap?: { swappedAt: Date | null; persona: string },
+    swap?: { swappedAt: Date | null; persona: string; hide?: OldMainHideOutcome | null; hideStored?: boolean },
   ) {
     // accountRoleEvents: the old main's return / retirement is part of the cutover operation (same opId).
     const roleOpId = this.cutoverRoleEventOpId(existingClient.clientId, swap?.swappedAt);
@@ -1769,6 +1821,11 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
       } else if (this.isPermanentReplacementReason(reason)) {
         await this.retireReplacedMobile(existingMobile, reason, roleOpId, this.replacedMainEvidence(reason, existingClient.session));
         return;
+      } else if (swap?.hide && !swap.hide.hidden && this.isOldMainHidePermanent(swap.hide)) {
+        // tg-aut's own live connection on the old main got a permanent error while hiding it (banned, frozen,
+        // deactivated, revoked key): retire it, never return it to the pool.
+        await this.retireReplacedMobile(existingMobile, `Old-main hide: ${swap.hide.reason}`, roleOpId, this.replacedMainEvidence(swap.hide.reason, existingClient.session));
+        return;
       }
 
       // Any status: an expired users backup is still this account's users doc (search() hides expired docs, and the
@@ -1789,28 +1846,15 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
           reason: reasonMessage, opId: roleOpId, details: { permanent: false },
         });
         await this.notify({ severity: 'warning', title: 'Pool return', summary: 'No users doc and no tgId: buffer inactive (not expired)', fields: [{ label: 'Mobile', value: existingMobile }] });
+        await this.alertOldMainHideUnretried(existingMobile, swap?.hide, 'no users doc (inactive)');
         return;
-      }
-      if (formalities) {
-        try {
-          await this.handleFormalities(existingMobile);
-        } catch (error) {
-          // Formalities run on the users session. Only an account-wide error (ban, deactivated, frozen) is about the
-          // account: that one still retires (outer catch). A dead users session or a transient error never retires
-          // the old main, whose own (pool) key is live: expire that users doc only (retire guard) and return it.
-          const message = parseError(error, `Formalities failed for ${maskMobile(existingMobile)}`, false).message;
-          if (isAccountWideReason(message) || isForeign2faError(error)) throw error;
-          if (isSessionScopedReason(message)) {
-            try { await this.usersService.expireAccount(existingMobile, `Formalities: ${message}`); } catch { /* best effort */ }
-          }
-          this.logger.warn(`Formalities failed for ${maskMobile(existingMobile)}; old main is not retired for it: ${message.split('\n')[0].slice(0, 160)}`);
-          await this.notify({ severity: 'warning', title: 'Formalities failed', summary: 'Old main still returned', fields: [{ label: 'Mobile', value: existingMobile }], details: message.substring(0, 300), detailsTitle: 'Error message' });
-        }
-      } else {
-        this.logger.log('Formalities skipped');
       }
       if (returnOldToPool) {
         const returnedActive = await this.returnOldClientToBufferPool(existingClient, existingClientUser, existingMobile, days, reason, roleOpId);
+        // The swap found no buffer doc to store the pending hide on: the return has created it now.
+        if (swap?.hide && swap.hideStored === false) await this.storeOldMainHideState(existingMobile, swap.hide, true);
+        // Not back in the active pool (inactive return or a failed return): the reconnect run only retries active rows.
+        if (!returnedActive) await this.alertOldMainHideUnretried(existingMobile, swap?.hide, 'not returned to the active pool');
         // Parked responder (tg-platform design 2026-11-05 §7.3.2, P4): the old main is back in the pool, so its
         // client's tg-aut can answer the DMs still arriving on it. Not on a permanent retire, a skipped or failed
         // return, or an inactive return (days > 35). openSwapEpisode never throws.
@@ -1835,6 +1879,7 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
         });
         this.logger.log('Replaced-client pool return skipped');
         await this.notify({ title: 'Return skipped', summary: 'Account is inactivated', fields: [{ label: 'Mobile', value: existingMobile }] });
+        await this.alertOldMainHideUnretried(existingMobile, swap?.hide, 'pool return not requested (inactive)');
       }
     } catch (e) {
       const errorDetails = parseError(e, `Error returning replaced client to buffer pool: ${existingMobile}`, false);
@@ -2044,16 +2089,6 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
       return !buffer || buffer.status === 'inactive';
     } catch {
       return false; // unknown: retire (expireAccount is idempotent; at worst one extra notice)
-    }
-  }
-
-  private async handleFormalities(mobile: string) {
-    try {
-      await this.telegramService.updatePrivacyforDeletedAccount(mobile);
-      this.logger.log('Formalities finished');
-      await this.notify({ severity: 'success', title: 'Formalities done', summary: 'Privacy updated', fields: [{ label: 'Mobile', value: mobile }] });
-    } finally {
-      await connectionManager.unregisterClient(mobile);
     }
   }
 

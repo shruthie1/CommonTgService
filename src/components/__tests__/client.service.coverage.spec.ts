@@ -801,7 +801,7 @@ describe('ClientService coverage', () => {
             bufferClientService.getOrEnsureDistinctUsersBackupSession.mockResolvedValue({ tgId: 'tg-old', mobile: '15554440001', session: 'distinct-backup' });
             const client = await service.findOne('arc-1');
             const days = 0;
-            await (service as any).handleReplacedClient(client, '15554440001', false, true, days, undefined);
+            await (service as any).handleReplacedClient(client, '15554440001', true, days, undefined);
             // Real returnOldClientToBufferPool ran and persisted the full archival contract back to the buffer pool.
             const expectedAvailable = new Date();
             expectedAvailable.setDate(expectedAvailable.getDate() + days);
@@ -835,7 +835,7 @@ describe('ClientService coverage', () => {
         it('marks buffer inactive for a permanent reason (real cascade)', async () => {
             await service.onModuleInit();
             isPermanentError.mockReturnValue(true);
-            await (service as any).handleReplacedClient({ clientId: 'arc-2', session: 's' } as any, '15554440010', false, true, 0, 'SESSION_REVOKED');
+            await (service as any).handleReplacedClient({ clientId: 'arc-2', session: 's' } as any, '15554440010', true, 0, 'SESSION_REVOKED');
             // Real retireReplacedMobile ran → cascades to usersService.expireAccount (external).
             expect(usersService.expireAccount).toHaveBeenCalledWith('15554440010', 'SESSION_REVOKED', undefined, { failedSession: 's' });
             // It short-circuited before any archival write.
@@ -845,18 +845,18 @@ describe('ClientService coverage', () => {
         it('marks buffer inactive when archiveOld=false (no pool return)', async () => {
             await service.onModuleInit();
             usersService.search.mockResolvedValue([{ tgId: 'tg-old', mobile: '15554440020', session: 'backup' }]);
-            await (service as any).handleReplacedClient({ clientId: 'arc-3', session: 's' } as any, '15554440020', false, false, 0, 'transient');
+            await (service as any).handleReplacedClient({ clientId: 'arc-3', session: 's' } as any, '15554440020', false, 0, 'transient');
             expect(bufferClientService.update).toHaveBeenCalledWith('15554440020', expect.objectContaining({ status: 'inactive' }));
         });
 
-        it('runs privacy formalities then archives the old mobile back to the buffer pool', async () => {
+        it('archives the old mobile back to the buffer pool without a CMS privacy step', async () => {
             await service.onModuleInit();
             usersService.search.mockResolvedValue([{ tgId: 'tg-old', mobile: '15554440030', session: 'backup' }]);
             bufferClientService.getOrEnsureDistinctUsersBackupSession.mockResolvedValue({ tgId: 'tg-old', mobile: '15554440030', session: 'distinct-backup' });
             jest.spyOn(connectionManager, 'unregisterClient').mockResolvedValue();
-            await (service as any).handleReplacedClient({ clientId: 'arc-4', session: 's' } as any, '15554440030', true, true, 0, undefined);
-            // Real handleFormalities ran.
-            expect(telegramService.updatePrivacyforDeletedAccount).toHaveBeenCalledWith('15554440030');
+            await (service as any).handleReplacedClient({ clientId: 'arc-4', session: 's' } as any, '15554440030', true, 0, undefined);
+            // Privacy is tg-aut's (POST /privacy/hide before the restart); CMS never runs it on the users session.
+            expect(telegramService.updatePrivacyforDeletedAccount).not.toHaveBeenCalled();
             // Real returnOldClientToBufferPool ran and persisted the pool-return DTO to the buffer pool.
             expect(bufferClientService.createOrUpdate).toHaveBeenCalledWith('15554440030', expect.objectContaining({
                 clientId: 'arc-4',
@@ -880,7 +880,7 @@ describe('ClientService coverage', () => {
         it('old user document missing (no tgId either): pool return skipped, buffer parked inactive, never retired', async () => {
             await service.onModuleInit();
             usersService.search.mockResolvedValue([]);
-            await (service as any).handleReplacedClient({ clientId: 'arc-5', session: 's' } as any, '15554440040', false, true, 0, undefined);
+            await (service as any).handleReplacedClient({ clientId: 'arc-5', session: 's' } as any, '15554440040', true, 0, undefined);
             // 2026-11-30 audit: a missing users doc is no proof the account is dead. No expire, no pool return.
             expect(usersService.expireAccount).not.toHaveBeenCalled();
             expect(bufferClientService.update).toHaveBeenCalledWith('15554440040', expect.objectContaining({
@@ -1191,7 +1191,7 @@ describe('ClientService coverage', () => {
             usersService.search.mockRejectedValue(new Error('SESSION_REVOKED while searching'));
             isPermanentError.mockReturnValue(true);
             await (service as any).handleReplacedClient(
-                { clientId: 'arc-catch', session: 's' } as any, '15554441001', false, true, 0, undefined,
+                { clientId: 'arc-catch', session: 's' } as any, '15554441001', true, 0, undefined,
             );
             expect(usersService.expireAccount).toHaveBeenCalledWith(
                 '15554441001',
@@ -1204,7 +1204,7 @@ describe('ClientService coverage', () => {
             usersService.search.mockRejectedValue(new Error('TIMEOUT while searching'));
             isPermanentError.mockReturnValue(false);
             await (service as any).handleReplacedClient(
-                { clientId: 'arc-catch2', session: 's' } as any, '15554441002', false, true, 0, undefined,
+                { clientId: 'arc-catch2', session: 's' } as any, '15554441002', true, 0, undefined,
             );
             expect(usersService.expireAccount).not.toHaveBeenCalled();
         });

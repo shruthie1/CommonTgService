@@ -12,6 +12,8 @@ import {
   getLocalTimeParts,
   isSubscriptionDue,
   pickIndianReminderMessage,
+  MESSAGES_BY_LANG,
+  reminderPersonaName,
   resolveLanguageFromRegion,
 } from '../push-messages';
 
@@ -139,12 +141,36 @@ describe('Web Push crypto & reminder scheduling', () => {
     expect(resolveLanguageFromRegion('')).toBe('en');
     expect(resolveLanguageFromRegion('California')).toBe('en');
 
-    expect(pickIndianReminderMessage(7, 'en', () => 0)).toContain('woke up');
-    expect(pickIndianReminderMessage(7, 'te', () => 0)).toContain('lechava');
-    expect(pickIndianReminderMessage(13, 'ta', () => 0)).toContain('aacha');
-    expect(pickIndianReminderMessage(19, 'kn', () => 0)).toContain('mugitha');
-    expect(pickIndianReminderMessage(22, 'ml', () => 0)).toContain('urangiyille');
-    expect(pickIndianReminderMessage(8, 'hi', () => 0)).toContain('uth gaye');
+    expect(pickIndianReminderMessage(7, 'en', 'Shruthi', () => 0)).toContain('woke up');
+    expect(pickIndianReminderMessage(7, 'te', 'Shruthi', () => 0)).toContain('lechava');
+    expect(pickIndianReminderMessage(13, 'ta', 'Shruthi', () => 0)).toContain('aacha');
+    expect(pickIndianReminderMessage(19, 'kn', 'Shruthi', () => 0)).toContain('mugitha');
+    expect(pickIndianReminderMessage(22, 'ml', 'Shruthi', () => 0)).toContain('urangiyille');
+    expect(pickIndianReminderMessage(8, 'hi', 'Shruthi', () => 0)).toContain('uth gaye');
+  });
+
+  test('reminder copy: no emoji, every line carries the persona name and speaks as her (owner 2026-12-26)', () => {
+    const emoji = /[\p{Extended_Pictographic}\u{FE0F}\u{1F3FB}-\u{1F3FF}]/u;
+    for (const [lang, slots] of Object.entries(MESSAGES_BY_LANG)) {
+      for (const [slot, lines] of Object.entries(slots)) {
+        for (const line of lines) {
+          expect({ lang, slot, line, emoji: emoji.test(line) }).toEqual({ lang, slot, line, emoji: false });
+          expect({ lang, slot, line, hasName: line.includes('{name}') }).toEqual({ lang, slot, line, hasName: true });
+        }
+      }
+    }
+    for (const hour of [8, 13, 19, 22]) {
+      for (const lang of ['en', 'hi', 'te', 'ta', 'kn', 'ml'] as const) {
+        for (const r of [0, 0.5, 0.99]) {
+          const text = pickIndianReminderMessage(hour, lang, 'Kavyaa', () => r);
+          expect(text).toContain('Kavyaa');
+          expect(text).not.toContain('{name}');
+        }
+      }
+    }
+    expect(reminderPersonaName('Shruthie Gauda', 'shruthi1')).toBe('Shruthie');
+    expect(reminderPersonaName('', 'kavya2')).toBe('Kavya');
+    expect(reminderPersonaName(undefined, 'meghana1')).toBe('Meghana');
   });
 
   test('blocks non-push / internal SSRF endpoints and malformed keys', () => {
@@ -377,6 +403,10 @@ describe('Web Push crypto & reminder scheduling', () => {
       expect(summary).toEqual({ scanned: 25, sent: 15, removed: 0, skipped: 0 });
       expect(maxActive).toBeGreaterThan(1);
       expect(maxActive).toBeLessThanOrEqual(10);
+      const payload = (svc.sendOne as jest.Mock).mock.calls[0][1];
+      expect(payload.title).toBe('Shruthi');
+      expect(payload.body).toContain('Shruthi');
+      expect(payload.body).not.toMatch(/\p{Extended_Pictographic}/u);
     } finally {
       process.env.VAPID_PUBLIC_KEY = prevPub;
       process.env.VAPID_PRIVATE_KEY = prevPriv;

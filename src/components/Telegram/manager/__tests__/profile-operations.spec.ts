@@ -73,6 +73,8 @@ describe('profile-operations', () => {
             const ctx = makeCtx({ invoke });
             await updatePrivacy(ctx);
             expect(ctx.logger.warn).toHaveBeenCalled();
+            // A flood stops the run at the first read: no more Telegram calls (owner 2026-12-26).
+            expect(invoke).toHaveBeenCalledTimes(1);
         });
 
         test('all rules already correct → no writes', async () => {
@@ -95,6 +97,24 @@ describe('profile-operations', () => {
     });
 
     describe('updatePrivacyforDeletedAccount', () => {
+        test.each([
+            ['FLOOD_WAIT on the first read', 'read', Object.assign(new Error('A wait of 600 seconds is required (caused by account.GetPrivacy)'), { seconds: 600 })],
+            ['FLOOD_WAIT on the first write', 'write', Object.assign(new Error('FLOOD_WAIT_600'), { errorMessage: 'FLOOD_WAIT', seconds: 600 })],
+        ])('%s: stops at once and rethrows the flood error', async (_label, phase, flood) => {
+            const invoke = jest.fn(async (req: any) => {
+                if (req instanceof Api.account.GetPrivacy) {
+                    if (phase === 'read') throw flood;
+                    return { rules: [new Api.PrivacyValueAllowAll()] };
+                }
+                throw flood;
+            });
+            const ctx = makeCtx({ invoke });
+            await expect(updatePrivacyforDeletedAccount(ctx)).rejects.toBe(flood);
+            const sets = invoke.mock.calls.filter(([r]: any[]) => r instanceof Api.account.SetPrivacy).length;
+            const gets = invoke.mock.calls.filter(([r]: any[]) => r instanceof Api.account.GetPrivacy).length;
+            expect(phase === 'read' ? [gets, sets] : [sets]).toEqual(phase === 'read' ? [1, 0] : [1]);
+        });
+
         test('throws when read failures occur', async () => {
             const invoke = jest.fn(async (req: any) => {
                 if (req instanceof Api.account.GetPrivacy) throw new Error('boom');

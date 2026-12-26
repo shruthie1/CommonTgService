@@ -1,6 +1,5 @@
 // Swap holes (audit 2026-11-30). Each test fails on the code before this fix:
 //   - search() hid an expired users backup, so the return path retired a live old main as "user document missing";
-//   - a formalities failure on the users session retired the old main and skipped its return;
 //   - a tg-aut swap reason carried no evidence, so the guard could not tell which session died;
 //   - with no live users doc the cutover connect threw "User not found".
 import { ClientService } from '../client.service';
@@ -65,7 +64,7 @@ describe('old main return', () => {
         const buffer = makeBuffer();
         const users = makeUsers({ live: [], any: [{ mobile: OLD, tgId: 'tg-old', session: 'backup', expired: true }] });
         const svc = makeService({ buffer, users });
-        await (svc as any).handleReplacedClient(existingClient, OLD, false, true, 2);
+        await (svc as any).handleReplacedClient(existingClient, OLD, true, 2);
         expect(users.expireAccount).not.toHaveBeenCalled();
         expect(buffer.createOrUpdate).toHaveBeenCalledWith(OLD, expect.objectContaining({ tgId: 'tg-old', session: 'main-session' }), expect.anything());
     });
@@ -74,39 +73,15 @@ describe('old main return', () => {
         const buffer = makeBuffer();
         const users = makeUsers({ live: [], any: [] });
         const svc = makeService({ buffer, users });
-        await (svc as any).handleReplacedClient(existingClient, OLD, false, true, 2);
+        await (svc as any).handleReplacedClient(existingClient, OLD, true, 2);
         expect(users.expireAccount).not.toHaveBeenCalled();
         expect(buffer.createOrUpdate).toHaveBeenCalledWith(OLD, expect.objectContaining({ tgId: 'tg-pool' }), expect.anything());
-    });
-
-    it('formalities fail on a dead users session: users doc only, old main still returned', async () => {
-        const buffer = makeBuffer();
-        const users = makeUsers({ live: [{ mobile: OLD, tgId: 'tg-old', session: 'backup' }] });
-        const telegram = makeTelegram({ updatePrivacyforDeletedAccount: jest.fn().mockRejectedValue(Object.assign(new Error('AUTH_KEY_UNREGISTERED'), { errorMessage: 'AUTH_KEY_UNREGISTERED' })) });
-        const svc = makeService({ buffer, users, telegram });
-        await (svc as any).handleReplacedClient(existingClient, OLD, true, true, 2);
-        expect(buffer.createOrUpdate).toHaveBeenCalledWith(OLD, expect.objectContaining({ session: 'main-session' }), expect.anything());
-        // Never the retire cascade with main evidence; at most the users-session-only expiry (guard decides).
-        for (const call of users.expireAccount.mock.calls) {
-            expect(call[3]).toBeUndefined();
-            expect(call[1]).toMatch(/^Formalities: /);
-        }
-    });
-
-    it('formalities fail with User not found (every backup expired): old main still returned', async () => {
-        const buffer = makeBuffer();
-        const users = makeUsers({ live: [], any: [{ mobile: OLD, tgId: 'tg-old', session: 'backup', expired: true }] });
-        const telegram = makeTelegram({ updatePrivacyforDeletedAccount: jest.fn().mockRejectedValue(new Error('[Connection Manager]\nUser not found : x')) });
-        const svc = makeService({ buffer, users, telegram });
-        await (svc as any).handleReplacedClient(existingClient, OLD, true, true, 2);
-        expect(users.expireAccount).not.toHaveBeenCalled();
-        expect(buffer.createOrUpdate).toHaveBeenCalled();
     });
 
     it('a tg-aut swap reason names the main session as the failed one', async () => {
         const users = makeUsers({ live: [{ mobile: OLD, tgId: 'tg-old', session: 'backup' }] });
         const svc = makeService({ users });
-        await (svc as any).handleReplacedClient(existingClient, OLD, false, false, 0, 'AUTH_KEY_UNREGISTERED');
+        await (svc as any).handleReplacedClient(existingClient, OLD, false, 0, 'AUTH_KEY_UNREGISTERED');
         expect(users.expireAccount).toHaveBeenCalledWith(OLD, 'AUTH_KEY_UNREGISTERED', undefined, { failedSession: 'main-session' });
     });
 });
@@ -122,7 +97,7 @@ describe('old main swapped out on AUTH_KEY_DUPLICATED', () => {
         const users = makeUsers({ live: [{ mobile: OLD, tgId: 'tg-old', session: 'backup' }] });
         const telegram = makeTelegram({ createNewSession: jest.fn().mockResolvedValue('fresh-K') });
         const svc = makeService({ buffer, users, telegram });
-        await (svc as any).handleReplacedClient(existingClient, OLD, false, true, 2, 'AUTH_KEY_DUPLICATED');
+        await (svc as any).handleReplacedClient(existingClient, OLD, true, 2, 'AUTH_KEY_DUPLICATED');
         expect(users.expireAccount).not.toHaveBeenCalled();
         expect(telegram.createNewSession).toHaveBeenCalledWith(OLD);
         const [, dto] = buffer.createOrUpdate.mock.calls[0];
@@ -137,7 +112,7 @@ describe('old main swapped out on AUTH_KEY_DUPLICATED', () => {
         const users = makeUsers({ live: [{ mobile: OLD, tgId: 'tg-old', session: 'main-session' }] });
         const telegram = makeTelegram({ createNewSession: jest.fn() });
         const svc = makeService({ buffer, users, telegram });
-        await (svc as any).handleReplacedClient(existingClient, OLD, false, true, 2, 'AUTH_KEY_DUPLICATED');
+        await (svc as any).handleReplacedClient(existingClient, OLD, true, 2, 'AUTH_KEY_DUPLICATED');
         expect(telegram.createNewSession).not.toHaveBeenCalled();
         expect(users.expireAccount).not.toHaveBeenCalled();
         expect(buffer.createOrUpdate).not.toHaveBeenCalled();
@@ -150,7 +125,7 @@ describe('old main swapped out on AUTH_KEY_DUPLICATED', () => {
         const users = makeUsers({ live: [{ mobile: OLD, tgId: 'tg-old', session: 'backup' }] });
         const telegram = makeTelegram({ createNewSession: jest.fn().mockRejectedValue(new Error('Session creation timed out after 60 s')) });
         const svc = makeService({ buffer, users, telegram });
-        await (svc as any).handleReplacedClient(existingClient, OLD, false, true, 2, 'AUTH_KEY_DUPLICATED');
+        await (svc as any).handleReplacedClient(existingClient, OLD, true, 2, 'AUTH_KEY_DUPLICATED');
         expect(users.expireAccount).not.toHaveBeenCalled();
         expect(buffer.update).toHaveBeenCalledWith(OLD, expect.objectContaining({ status: 'inactive', inUse: false }));
         expect(buffer.createOrUpdate).not.toHaveBeenCalled();

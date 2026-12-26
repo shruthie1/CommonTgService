@@ -102,7 +102,7 @@ describe('accountRoleEvents: cutover (updateClientSession)', () => {
     expect(docs[0]).toMatchObject({ v: 1, event: 'became_main', mobile: NEW, clientId: 'shruthi1', pool: 'main', by: 'cms:cutover', reason: 'harsh', reasonCode: 'spam_harsh', opId, fromMobile: OLD });
     expect(docs[1]).toMatchObject({ v: 1, event: 'swapped_out', mobile: OLD, clientId: 'shruthi1', pool: 'main', by: 'cms:cutover', reason: 'harsh', reasonCode: 'spam_harsh', opId, toMobile: NEW });
     // The old main's pool return is linked to the same operation.
-    expect(service.handleReplacedClient.mock.calls[0][6]).toMatchObject({ swappedAt });
+    expect(service.handleReplacedClient.mock.calls[0][5]).toMatchObject({ swappedAt });
     expect(docs[0].at).toBeInstanceOf(Date);
     expect(JSON.stringify(docs)).not.toContain('NEW-SESSION');
   });
@@ -185,7 +185,7 @@ describe('accountRoleEvents: old main after the cutover (handleReplacedClient)',
 
   it('returned to the pool as active supply: returned, pool buffer, status + days + availableDate', async () => {
     const { service, insertOne } = makeService();
-    await service.handleReplacedClient(existingClient, OLD, false, true, 5, 'POOL_REFILL');
+    await service.handleReplacedClient(existingClient, OLD, true, 5, 'POOL_REFILL');
     await flush();
     const docs = events(insertOne);
     expect(docs).toHaveLength(1);
@@ -198,9 +198,9 @@ describe('accountRoleEvents: old main after the cutover (handleReplacedClient)',
     const swappedAt = new Date('2026-11-07T06:30:00.000Z');
     const opId = `shruthi1:${swappedAt.getTime()}`;
     const a = makeService();
-    await a.service.handleReplacedClient(existingClient, OLD, false, true, 5, 'harsh', { swappedAt, persona: 'shruthi' });
+    await a.service.handleReplacedClient(existingClient, OLD, true, 5, 'harsh', { swappedAt, persona: 'shruthi' });
     const b = makeService();
-    await b.service.handleReplacedClient(existingClient, OLD, false, false, 5, 'harsh', { swappedAt, persona: 'shruthi' });
+    await b.service.handleReplacedClient(existingClient, OLD, false, 5, 'harsh', { swappedAt, persona: 'shruthi' });
     await flush();
     expect(events(a.insertOne)).toEqual([expect.objectContaining({ event: 'returned', opId, reasonCode: 'spam_harsh' })]);
     expect(events(b.insertOne)).toEqual([expect.objectContaining({ event: 'retired', opId, details: { permanent: false } })]);
@@ -208,21 +208,21 @@ describe('accountRoleEvents: old main after the cutover (handleReplacedClient)',
 
   it('returned inactive (days > 35) is still a return, with status inactive', async () => {
     const { service, insertOne } = makeService();
-    await service.handleReplacedClient(existingClient, OLD, false, true, 40, 'POOL_REFILL');
+    await service.handleReplacedClient(existingClient, OLD, true, 40, 'POOL_REFILL');
     await flush();
     expect(events(insertOne)[0]).toMatchObject({ event: 'returned', details: { status: 'inactive', days: 40 } });
   });
 
   it('pool return skipped (archiveOld false): retired, by cms:pool-return-skipped', async () => {
     const { service, insertOne } = makeService();
-    await service.handleReplacedClient(existingClient, OLD, false, false, 5, 'POOL_REFILL');
+    await service.handleReplacedClient(existingClient, OLD, false, 5, 'POOL_REFILL');
     await flush();
     expect(events(insertOne)).toEqual([expect.objectContaining({ event: 'retired', mobile: OLD, pool: 'buffer', by: 'cms:pool-return-skipped', reason: 'POOL_REFILL' })]);
   });
 
   it('transient return failure: the release back to the pool is recorded as returned (retry)', async () => {
     const { service, insertOne } = makeService({ createOrUpdate: jest.fn().mockRejectedValue(new Error('socket hang up')) });
-    await service.handleReplacedClient(existingClient, OLD, false, true, 5, 'POOL_REFILL');
+    await service.handleReplacedClient(existingClient, OLD, true, 5, 'POOL_REFILL');
     await flush();
     expect(events(insertOne)).toEqual([expect.objectContaining({ event: 'returned', mobile: OLD, by: 'cms:pool-return-retry', details: expect.objectContaining({ status: 'active' }) })]);
   });
@@ -232,14 +232,14 @@ describe('accountRoleEvents: old main after the cutover (handleReplacedClient)',
       createOrUpdate: jest.fn().mockRejectedValue(new Error('socket hang up')),
       bufferUpdate: jest.fn().mockRejectedValue(new Error('still down')),
     });
-    await service.handleReplacedClient(existingClient, OLD, false, true, 5, 'POOL_REFILL');
+    await service.handleReplacedClient(existingClient, OLD, true, 5, 'POOL_REFILL');
     await flush();
     expect(insertOne).not.toHaveBeenCalled();
   });
 
   it('permanent replace: no event here (expireAccount -> updateStatus records retired, see base-client spec)', async () => {
     const { service, insertOne, usersService } = makeService();
-    await service.handleReplacedClient(existingClient, OLD, false, true, 5, 'USER_DEACTIVATED');
+    await service.handleReplacedClient(existingClient, OLD, true, 5, 'USER_DEACTIVATED');
     await flush();
     expect(usersService.expireAccount).toHaveBeenCalledWith(OLD, 'USER_DEACTIVATED', undefined, { failedSession: 'old-session' });
     expect(insertOne).not.toHaveBeenCalled();
@@ -247,7 +247,7 @@ describe('accountRoleEvents: old main after the cutover (handleReplacedClient)',
 
   it('a stalled insert never delays the pool return', async () => {
     const { service } = makeService({ insertOne: jest.fn(() => new Promise(() => {})) });
-    expect(await within500(service.handleReplacedClient(existingClient, OLD, false, true, 5, 'POOL_REFILL'))).toBe('done');
+    expect(await within500(service.handleReplacedClient(existingClient, OLD, true, 5, 'POOL_REFILL'))).toBe('done');
   });
 });
 
@@ -290,7 +290,7 @@ describe('accountRoleEvents: permanent retire of the old main carries the cutove
 
   it('permanent replace reason: expireAccount gets { opId }', async () => {
     const { service, usersService } = makeService();
-    await service.handleReplacedClient(existingClient, OLD, false, true, 5, 'USER_DEACTIVATED', { swappedAt, persona: 'shruthi' });
+    await service.handleReplacedClient(existingClient, OLD, true, 5, 'USER_DEACTIVATED', { swappedAt, persona: 'shruthi' });
     expect(usersService.expireAccount).toHaveBeenCalledWith(OLD, 'USER_DEACTIVATED', { opId }, { failedSession: 'old-session' });
   });
 
@@ -299,26 +299,26 @@ describe('accountRoleEvents: permanent retire of the old main carries the cutove
     const { service, usersService } = makeService();
     usersService.search.mockResolvedValueOnce([]);
     usersService.findByMobileAnyStatus.mockResolvedValueOnce([]);
-    await service.handleReplacedClient(existingClient, OLD, false, true, 5, 'POOL_REFILL', { swappedAt, persona: 'shruthi' });
+    await service.handleReplacedClient(existingClient, OLD, true, 5, 'POOL_REFILL', { swappedAt, persona: 'shruthi' });
     expect(usersService.expireAccount).not.toHaveBeenCalled();
   });
 
   it('permanent error while returning (outer catch): expireAccount gets { opId }', async () => {
     const { service, usersService } = makeService();
     usersService.findByMobileAnyStatus.mockRejectedValueOnce(new Error('USER_DEACTIVATED_BAN'));
-    await service.handleReplacedClient(existingClient, OLD, false, true, 5, 'POOL_REFILL', { swappedAt, persona: 'shruthi' });
+    await service.handleReplacedClient(existingClient, OLD, true, 5, 'POOL_REFILL', { swappedAt, persona: 'shruthi' });
     expect(usersService.expireAccount).toHaveBeenCalledWith(OLD, expect.any(String), { opId });
   });
 
   it('permanent error inside the pool return: expireAccount gets { opId }', async () => {
     const { service, usersService } = makeService({ createOrUpdate: jest.fn().mockRejectedValue(new Error('USER_DEACTIVATED_BAN')) });
-    await service.handleReplacedClient(existingClient, OLD, false, true, 5, 'POOL_REFILL', { swappedAt, persona: 'shruthi' });
+    await service.handleReplacedClient(existingClient, OLD, true, 5, 'POOL_REFILL', { swappedAt, persona: 'shruthi' });
     expect(usersService.expireAccount).toHaveBeenCalledWith(OLD, expect.any(String), { opId });
   });
 
   it('no swappedAt (no cutover opId): no role-event arg, the main session is the evidence', async () => {
     const { service, usersService } = makeService();
-    await service.handleReplacedClient(existingClient, OLD, false, true, 5, 'USER_DEACTIVATED');
+    await service.handleReplacedClient(existingClient, OLD, true, 5, 'USER_DEACTIVATED');
     expect(usersService.expireAccount).toHaveBeenCalledWith(OLD, 'USER_DEACTIVATED', undefined, { failedSession: 'old-session' });
   });
 });
@@ -327,7 +327,7 @@ describe('accountRoleEvents: permanent retire of the old main carries the cutove
 describe('accountRoleEvents: pool return writes only returned', () => {
   it('returnOldClientToBufferPool passes { suppressEnrolledEvent: true } to createOrUpdate', async () => {
     const { service, bufferClientService, insertOne } = makeService();
-    await service.handleReplacedClient(existingClient, OLD, false, true, 5, 'POOL_REFILL');
+    await service.handleReplacedClient(existingClient, OLD, true, 5, 'POOL_REFILL');
     await flush();
     expect(bufferClientService.createOrUpdate).toHaveBeenCalledWith(OLD, expect.objectContaining({ mobile: OLD }), { suppressEnrolledEvent: true });
     expect(events(insertOne).map((e) => e.event)).toEqual(['returned']);

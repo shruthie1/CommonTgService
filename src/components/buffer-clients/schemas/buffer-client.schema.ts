@@ -1,4 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import type { PrivacyHideState } from '../../shared/old-main-hide';
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 import { Document } from 'mongoose';
 import { WarmupPhaseType } from '../../shared/warmup-phases';
@@ -71,6 +72,10 @@ export class BufferClient {
   @ApiPropertyOptional({ description: 'When CMS last read or set the Telegram inactive-session TTL for this account.' })
   @Prop({ required: false, type: Date })
   authTtlCheckedAt?: Date;
+
+  @ApiPropertyOptional({ description: 'Old-main privacy hide still owed after a swap (shared/old-main-hide.ts): state pending|failed, attempts, nextAt, lastError. Null when nothing is owed.' })
+  @Prop({ required: false, type: Object, default: null })
+  privacyHide?: PrivacyHideState | null;
 
   @ApiPropertyOptional({ description: 'Last successful connect by a join turn or a health/reconnect check (weekly reconnect order).'})
   @Prop({ required: false, type: Date })

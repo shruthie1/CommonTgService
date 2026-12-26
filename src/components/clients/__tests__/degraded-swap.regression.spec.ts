@@ -428,7 +428,7 @@ const rows: Row[] = [
       const old = await fx.buf(MAIN);
       expect(old).toMatchObject({ inUse: false, status: 'active', clientId: CLIENT, spamStatus: 'limited' });
       expect(old.availableDate).toBe(ClientHelperUtils.toDateString(new Date(old.limitedUntil).getTime()));
-      expect(fx.tg.updatePrivacyforDeletedAccount).toHaveBeenCalledWith(MAIN); // formalities ran (Telegram boundary)
+      expect(fx.tg.updatePrivacyforDeletedAccount).not.toHaveBeenCalled(); // privacy is tg-aut's (/privacy/hide), never the users session
       expect(fx.usersService.expireAccount).not.toHaveBeenCalled();
       expect(fx.count('Degraded cleared')).toBe(1);
     } },

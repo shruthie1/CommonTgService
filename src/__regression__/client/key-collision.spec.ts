@@ -72,7 +72,7 @@ async function seedOldMain(opts: { backup?: string | null } = {}): Promise<{ dup
 
 async function replace(dup: string, days = 3): Promise<void> {
     const existing = { clientId: CLIENT, mobile: OLD, session: dup, name: 'Reg', dbcoll: 'reg' } as any;
-    await svc.handleReplacedClient(existing, OLD, false, true, days, 'AUTH_KEY_DUPLICATED', { swappedAt: new Date(), persona: 'reg' });
+    await svc.handleReplacedClient(existing, OLD, true, days, 'AUTH_KEY_DUPLICATED', { swappedAt: new Date(), persona: 'reg' });
 }
 
 async function roleEvents(): Promise<any[]> {

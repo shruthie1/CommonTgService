@@ -44,7 +44,7 @@ describe('handleReplacedClient → openSwapEpisode (P4)', () => {
 
   it('opens the episode for the OLD main (canonical mobile, clientId, dbcoll, reason, swappedAt) after an active pool return', async () => {
     const { service, parkedCol, controlCol, roleEventsCol } = makeService();
-    await service.handleReplacedClient(existingClient, '+919000080001', false, true, 5, 'POOL_REFILL', { swappedAt: SWAPPED_AT, persona: 'shruthi' });
+    await service.handleReplacedClient(existingClient, '+919000080001', true, 5, 'POOL_REFILL', { swappedAt: SWAPPED_AT, persona: 'shruthi' });
     expect(openSwapEpisode).toHaveBeenCalledTimes(1);
     const [col, input, opts] = (openSwapEpisode as jest.Mock).mock.calls[0];
     expect(col).toBe(parkedCol);
@@ -57,31 +57,31 @@ describe('handleReplacedClient → openSwapEpisode (P4)', () => {
 
   it('not on a permanent-reason retire', async () => {
     const { service } = makeService();
-    await service.handleReplacedClient(existingClient, '+919000080001', false, true, 5, 'USER_DEACTIVATED', { swappedAt: SWAPPED_AT, persona: 'shruthi' });
+    await service.handleReplacedClient(existingClient, '+919000080001', true, 5, 'USER_DEACTIVATED', { swappedAt: SWAPPED_AT, persona: 'shruthi' });
     expect(openSwapEpisode).not.toHaveBeenCalled();
   });
 
   it('not when the pool return is skipped (returnOldToPool=false inactivates the account)', async () => {
     const { service } = makeService();
-    await service.handleReplacedClient(existingClient, '+919000080001', false, false, 5, 'POOL_REFILL', { swappedAt: SWAPPED_AT, persona: 'shruthi' });
+    await service.handleReplacedClient(existingClient, '+919000080001', false, 5, 'POOL_REFILL', { swappedAt: SWAPPED_AT, persona: 'shruthi' });
     expect(openSwapEpisode).not.toHaveBeenCalled();
   });
 
   it('not when the pool return failed', async () => {
     const { service } = makeService({ createOrUpdate: jest.fn().mockRejectedValue(new Error('mongo down')) });
-    await service.handleReplacedClient(existingClient, '+919000080001', false, true, 5, 'POOL_REFILL', { swappedAt: SWAPPED_AT, persona: 'shruthi' });
+    await service.handleReplacedClient(existingClient, '+919000080001', true, 5, 'POOL_REFILL', { swappedAt: SWAPPED_AT, persona: 'shruthi' });
     expect(openSwapEpisode).not.toHaveBeenCalled();
   });
 
   it('not when the account returns inactive (days > 35)', async () => {
     const { service } = makeService();
-    await service.handleReplacedClient(existingClient, '+919000080001', false, true, 40, 'POOL_REFILL', { swappedAt: SWAPPED_AT, persona: 'shruthi' });
+    await service.handleReplacedClient(existingClient, '+919000080001', true, 40, 'POOL_REFILL', { swappedAt: SWAPPED_AT, persona: 'shruthi' });
     expect(openSwapEpisode).not.toHaveBeenCalled();
   });
 
   it('not without the cutover swappedAt (older callers pass 6 args)', async () => {
     const { service } = makeService();
-    await service.handleReplacedClient(existingClient, '+919000080001', false, true, 5, 'POOL_REFILL');
+    await service.handleReplacedClient(existingClient, '+919000080001', true, 5, 'POOL_REFILL');
     expect(openSwapEpisode).not.toHaveBeenCalled();
   });
 
@@ -89,7 +89,7 @@ describe('handleReplacedClient → openSwapEpisode (P4)', () => {
     (openSwapEpisode as jest.Mock).mockImplementationOnce(() => new Promise(() => {}));
     const { service } = makeService();
     const outcome = await Promise.race([
-      service.handleReplacedClient(existingClient, '+919000080001', false, true, 5, 'POOL_REFILL', { swappedAt: SWAPPED_AT, persona: 'shruthi' }).then(() => 'returned'),
+      service.handleReplacedClient(existingClient, '+919000080001', true, 5, 'POOL_REFILL', { swappedAt: SWAPPED_AT, persona: 'shruthi' }).then(() => 'returned'),
       new Promise((resolve) => setTimeout(() => resolve('blocked'), 500)),
     ]);
     expect(outcome).toBe('returned');
@@ -99,14 +99,14 @@ describe('handleReplacedClient → openSwapEpisode (P4)', () => {
   it('a throwing writer never breaks the swap', async () => {
     (openSwapEpisode as jest.Mock).mockRejectedValueOnce(new Error('boom'));
     const { service } = makeService();
-    await expect(service.handleReplacedClient(existingClient, '+919000080001', false, true, 5, 'POOL_REFILL', { swappedAt: SWAPPED_AT, persona: 'shruthi' })).resolves.toBeUndefined();
+    await expect(service.handleReplacedClient(existingClient, '+919000080001', true, 5, 'POOL_REFILL', { swappedAt: SWAPPED_AT, persona: 'shruthi' })).resolves.toBeUndefined();
   });
 
   it('Low: a rejecting episode hook is caught and logged (masked mobile), never an unhandled rejection', async () => {
     const { service } = makeService();
     jest.spyOn(service, 'openParkedSwapEpisode').mockRejectedValueOnce(new Error('hook blew up'));
     const warn = jest.spyOn(service.logger, 'warn');
-    await service.handleReplacedClient(existingClient, '+919000080001', false, true, 5, 'POOL_REFILL', { swappedAt: SWAPPED_AT, persona: 'shruthi' });
+    await service.handleReplacedClient(existingClient, '+919000080001', true, 5, 'POOL_REFILL', { swappedAt: SWAPPED_AT, persona: 'shruthi' });
     await new Promise((resolve) => setImmediate(resolve));
     expect(warn).toHaveBeenCalledWith('[shruthi1] Parked swap episode hook rejected; the swap is unaffected', { oldMobile: '••••0001', error: 'hook blew up' });
   });

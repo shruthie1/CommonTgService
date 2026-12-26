@@ -3,6 +3,7 @@ import { CreateBufferClientDto } from './create-buffer-client.dto';
 import { IsArray, IsEnum, IsOptional, IsString } from 'class-validator';
 import type { SpamCheckSource, SpamStatus } from '../schemas/buffer-client.schema';
 import { WarmupPhase, WarmupPhaseType } from '../../shared/warmup-phases';
+import type { PrivacyHideState } from '../../shared/old-main-hide';
 
 export class UpdateBufferClientDto extends PartialType(CreateBufferClientDto) {
     @ApiPropertyOptional({ description: 'Whether the client is currently reserved by an active workflow.'})
@@ -11,6 +12,8 @@ export class UpdateBufferClientDto extends PartialType(CreateBufferClientDto) {
     lastUsed?: Date;
     @ApiPropertyOptional({ description: 'Timestamp when privacy settings were updated.'})
     privacyUpdatedAt?: Date;
+    @ApiPropertyOptional({ description: 'Old-main privacy hide still owed after a swap (shared/old-main-hide.ts). Null when nothing is owed.' })
+    privacyHide?: PrivacyHideState | null;
     @ApiPropertyOptional({ description: 'Timestamp when the final profile photo was uploaded.'})
     profilePicsUpdatedAt?: Date;
     @ApiPropertyOptional({ description: 'Timestamp when display name and bio were updated.'})

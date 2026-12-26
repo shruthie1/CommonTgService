@@ -8,162 +8,173 @@ export interface LocalTimeParts {
 
 type DaySlot = 'morning' | 'afternoon' | 'evening' | 'night';
 
-const MESSAGES_BY_LANG: Record<PushLanguage, Record<DaySlot, string[]>> = {
+// Customer reminder copy (owner 2026-12-26): no emojis, the persona speaks to the one reader by name ({name} =
+// her first name), one or two short sentences. No claims about the reader and no fake unread messages.
+// A test keeps every line emoji-free and carrying {name}.
+export const MESSAGES_BY_LANG: Record<PushLanguage, Record<DaySlot, string[]>> = {
   en: {
     morning: [
-      'Good morning… woke up? 😊',
-      'Just woke up, are you free? 🙈',
-      'Going to shower now… come online 💬',
-      'Morning baby, are you alone? 😊',
+      "Good morning, it's {name}. Just woke up and thought of you. Free to talk for a bit?",
+      "{name} here. Morning! Open my chat and say hi before your day gets busy.",
+      "It's {name}. Having my morning coffee and missing our chat. Come online?",
+      "Hi, {name} here. Are you free this morning? I'd love to hear from you.",
     ],
     afternoon: [
-      'Are you free right now? 😊',
-      'I am alone in my room… u there? 🙈',
-      'Hey, bored alone… come chat 💬',
-      'Are you alone? Free to talk? 😊',
+      "Hi, it's {name}. Are you free right now? Tell me how your day is going.",
+      "{name} here. My afternoon is slow and I'd like some company. Come chat with me?",
+      "It's {name}. Taking a break? Send me a hi and let's talk for a while.",
+      "{name} here. Free to talk now? I'm in our chat, waiting for your message.",
     ],
     evening: [
-      'I am in my room… are you free? 🙈',
-      'Just got back, are you alone? 💬',
-      'Hey baby, free now? Come online 😊',
-      'Alone at home… waiting for u 💬',
+      "Hi, it's {name}. Free this evening? Come and talk to me for a bit.",
+      "{name} here. I just got back and want to talk. Are you free now?",
+      "It's {name}. Come online tonight. I'd like to see you on a video call.",
+      "{name} here. Thinking of you this evening. Open our chat and say hi.",
     ],
     night: [
-      'Are you alone? Come online 🙈',
-      'In bedroom… still awake? 💬',
-      'Can’t sleep, are you free? 😊',
-      'Alone in room… msg me fast 💬',
+      "{name} here. Still awake? Come talk to me before you sleep.",
+      "It's {name}. I can't sleep yet. Are you free to chat for a while?",
+      "Hi, it's {name}. Up late? Open my chat and send me a message.",
+      "{name} here. Before you sleep, come and say goodnight to me.",
     ],
   },
   hi: {
     morning: [
-      'Good morning… uth gaye kya? 😊',
-      'Heyy, chai ho gayi? Online aao na ☕',
-      'Morning! Free ho abhi? Msg karo na 💬',
-      'Oye, good morning! Aaj baat karein? 🙈',
+      "{name} here. Good morning… uth gaye kya? Msg karo na.",
+      "It's {name}. Heyy, chai ho gayi? Online aao na, baat karte hain.",
+      "{name} here. Morning! Free ho abhi? Msg karo na.",
+      "It's {name}. Good morning! Aaj thodi baat karein?",
     ],
     afternoon: [
-      'Heyy, free ho abhi? 😊',
-      'Oye, had lunch? Come online na',
-      'Hii ji, kya chal raha hai aaj? 🙈',
-      'Heyy yaar, thodi baatein karte hain?',
-      'Arre hello! Online aao na 💬',
+      "{name} here. Heyy, free ho abhi? Thodi baat karte hain.",
+      "It's {name}. Lunch ho gaya? Online aao na.",
+      "{name} here. Hii ji, kya chal raha hai aaj? Batao na.",
+      "It's {name}. Heyy yaar, thodi baatein karte hain?",
+      "{name} here. Arre hello! Online aao na, wait kar rahi hoon.",
     ],
     evening: [
-      'Heyy, busy ho kya? 🥺',
-      'Oye… u there? Bored hu',
-      'Aaj baat nahi karni kya? 🙈',
-      'Free ho abhi? Msg karo na 💬',
-      'Oye hoye, bhool gaye kya? 😜',
+      "{name} here. Heyy, busy ho kya? Free ho toh msg karo.",
+      "It's {name}. Oye… u there? Bored hoon, baat karo na.",
+      "{name} here. Aaj baat nahi karni kya? Online aao na.",
+      "It's {name}. Free ho abhi? Msg karo na.",
+      "{name} here. Bhool gaye kya? Ek hi bol do na.",
     ],
     night: [
-      'Still awake? Msg karo na 💬',
-      'Oye… neend nahi aa rahi, online ho?',
-      'Heyy, free ho abhi? Come chat na 🙈',
-      'Waiting for your msg… u there? 😊',
+      "{name} here. Still awake? Msg karo na.",
+      "It's {name}. Neend nahi aa rahi, online ho?",
+      "{name} here. Heyy, free ho abhi? Come chat na.",
+      "It's {name}. Sone se pehle ek msg karo na.",
     ],
   },
   te: {
     morning: [
-      'Good morning ra… lechava? 😊',
-      'Heyy, coffee ayinda? Online raa na ☕',
-      'Morning! Free ga unnava ipudu? 💬',
-      'Oye, good morning! Koncham matladudama? 🙈',
+      "{name} here. Good morning ra… lechava? Free unte msg chey.",
+      "It's {name}. Heyy, coffee ayinda? Online raa na.",
+      "{name} here. Morning! Free ga unnava ipudu?",
+      "It's {name}. Good morning! Koncham matladudama?",
     ],
     afternoon: [
-      'Heyy, lunch ayinda? Free unte msg chey 😊',
-      'Oye, bore kodthundi… online raa na 🙈',
-      'Em chesthunnav? Koncham matladukundama 💬',
-      'Hii, free ga unnava ipudu? Online raa 😊',
+      "{name} here. Heyy, lunch ayinda? Free unte msg chey.",
+      "It's {name}. Bore kodthundi… online raa na.",
+      "{name} here. Em chesthunnav? Koncham matladukundama.",
+      "It's {name}. Hii, free ga unnava ipudu? Online raa.",
     ],
     evening: [
-      'Heyy, work ayinda? Come online na 😊',
-      'Oye… free ayyava? Waiting for your msg 💬',
-      'Evening free ga unnava? Msg chey na 🙈',
-      'Busy ga unnava? Koncham chat cheddam 😊',
+      "{name} here. Heyy, work ayinda? Come online na.",
+      "It's {name}. Free ayyava? Nee msg kosam waiting.",
+      "{name} here. Evening free ga unnava? Msg chey na.",
+      "It's {name}. Busy ga unnava? Koncham chat cheddam.",
     ],
     night: [
-      'Inka padukoleda? Come chat na 💬',
-      'Heyy, nidra ravatleda? Online unnava? 😊',
-      'Oye… free unte ipudu matladudam 🙈',
+      "{name} here. Inka padukoleda? Come chat na.",
+      "It's {name}. Heyy, nidra ravatleda? Online unnava?",
+      "{name} here. Free unte ipudu matladudam.",
     ],
   },
   ta: {
     morning: [
-      'Good morning da… ezhundhutiya? 😊',
-      'Heyy, coffee aacha? Online vaa na ☕',
-      'Morning! Free ah irukiya ippo? 💬',
-      'Oye, good morning! Konjam pesalama? 🙈',
+      "{name} here. Good morning da… ezhundhutiya? Free na msg pannu.",
+      "It's {name}. Heyy, coffee aacha? Online vaa na.",
+      "{name} here. Morning! Free ah irukiya ippo?",
+      "It's {name}. Good morning! Konjam pesalama?",
     ],
     afternoon: [
-      'Heyy, lunch aacha? Free na msg pannu 😊',
-      'Oye, bore adikkudhu… online vaa na 🙈',
-      'Enna panra? Konjam pesalama 💬',
-      'Hii, free ah irukiya ippo? Online vaa 😊',
+      "{name} here. Heyy, lunch aacha? Free na msg pannu.",
+      "It's {name}. Bore adikkudhu… online vaa na.",
+      "{name} here. Enna panra? Konjam pesalama.",
+      "It's {name}. Hii, free ah irukiya ippo? Online vaa.",
     ],
     evening: [
-      'Heyy, work mudinjadha? Come online na 😊',
-      'Oye… free aayitiya? Waiting for your msg 💬',
-      'Evening free ah irukiya? Msg pannu na 🙈',
-      'Busy ah? Konjam chat pannalam 😊',
+      "{name} here. Heyy, work mudinjadha? Come online na.",
+      "It's {name}. Free aayitiya? Un msg-ku waiting.",
+      "{name} here. Evening free ah irukiya? Msg pannu na.",
+      "It's {name}. Busy ah? Konjam chat pannalam.",
     ],
     night: [
-      'Innum thoongalaya? Come chat na 💬',
-      'Heyy, thookkam varalaya? Online irukiya? 😊',
-      'Oye… free na ippo pesalama 🙈',
+      "{name} here. Innum thoongalaya? Come chat na.",
+      "It's {name}. Heyy, thookkam varalaya? Online irukiya?",
+      "{name} here. Free na ippo pesalama.",
     ],
   },
   kn: {
     morning: [
-      'Good morning… edda? 😊',
-      'Heyy, coffee aytha? Online baa na ☕',
-      'Morning! Free iddiya eega? 💬',
-      'Oye, good morning! Swalpa maathadona? 🙈',
+      "{name} here. Good morning… edda? Free idre msg maadu.",
+      "It's {name}. Heyy, coffee aytha? Online baa na.",
+      "{name} here. Morning! Free iddiya eega?",
+      "It's {name}. Good morning! Swalpa maathadona?",
     ],
     afternoon: [
-      'Heyy, oota aytha? Free idre msg maadu 😊',
-      'Oye, bore aagthide… online baa na 🙈',
-      'En madthiddiya? Swalpa maathadona 💬',
-      'Hii, free iddiya eega? Online baa 😊',
+      "{name} here. Heyy, oota aytha? Free idre msg maadu.",
+      "It's {name}. Bore aagthide… online baa na.",
+      "{name} here. En madthiddiya? Swalpa maathadona.",
+      "It's {name}. Hii, free iddiya eega? Online baa.",
     ],
     evening: [
-      'Heyy, work mugitha? Come online na 😊',
-      'Oye… free aada? Waiting for your msg 💬',
-      'Evening free iddiya? Msg maadu na 🙈',
-      'Busy iddiya? Swalpa chat maadona 😊',
+      "{name} here. Heyy, work mugitha? Come online na.",
+      "It's {name}. Free aada? Ninna msg-ge waiting.",
+      "{name} here. Evening free iddiya? Msg maadu na.",
+      "It's {name}. Busy iddiya? Swalpa chat maadona.",
     ],
     night: [
-      'Innu malagilva? Come chat na 💬',
-      'Heyy, nidde barthilva? Online iddiya? 😊',
-      'Oye… free idre eega maathadona 🙈',
+      "{name} here. Innu malagilva? Come chat na.",
+      "It's {name}. Heyy, nidde barthilva? Online iddiya?",
+      "{name} here. Free idre eega maathadona.",
     ],
   },
   ml: {
     morning: [
-      'Good morning… ezhunnetto? 😊',
-      'Heyy, chaya kudicho? Online vaa na ☕',
-      'Morning! Free aano ippo? 💬',
-      'Oye, good morning! Korach samsarikkam? 🙈',
+      "{name} here. Good morning… ezhunnetto? Free aanenkil msg ayakk.",
+      "It's {name}. Heyy, chaya kudicho? Online vaa na.",
+      "{name} here. Morning! Free aano ippo?",
+      "It's {name}. Good morning! Korach samsarikkam?",
     ],
     afternoon: [
-      'Heyy, lunch kazhicho? Free aanenkil msg ayakk 😊',
-      'Oye, bore adikkunnu… online vaa na 🙈',
-      'Entha cheyyunne? Korach samsarikkam 💬',
-      'Hii, free aano ippo? Online vaa 😊',
+      "{name} here. Heyy, lunch kazhicho? Free aanenkil msg ayakk.",
+      "It's {name}. Bore adikkunnu… online vaa na.",
+      "{name} here. Entha cheyyunne? Korach samsarikkam.",
+      "It's {name}. Hii, free aano ippo? Online vaa.",
     ],
     evening: [
-      'Heyy, work kazhinjo? Come online na 😊',
-      'Oye… free aayo? Waiting for your msg 💬',
-      'Evening free aano? Msg ayakk na 🙈',
-      'Busy aano? Korach chat cheyyam 😊',
+      "{name} here. Heyy, work kazhinjo? Come online na.",
+      "It's {name}. Free aayo? Ninte msg-nu waiting.",
+      "{name} here. Evening free aano? Msg ayakk na.",
+      "It's {name}. Busy aano? Korach chat cheyyam.",
     ],
     night: [
-      'Ithuvare urangiyille? Come chat na 💬',
-      'Heyy, urakkam varunnille? Online undo? 😊',
-      'Oye… free aanenkil ippo samsarikkam 🙈',
+      "{name} here. Ithuvare urangiyille? Come chat na.",
+      "It's {name}. Heyy, urakkam varunnille? Online undo?",
+      "{name} here. Free aanenkil ippo samsarikkam.",
     ],
   },
 };
+
+/** The persona's first name for reminder copy: first word of the client name, else the letters of the client id. */
+export function reminderPersonaName(clientName?: string, clientId?: string): string {
+  const fromName = String(clientName || '').trim().split(/\s+/)[0] || '';
+  if (/^\p{L}+$/u.test(fromName)) return fromName.charAt(0).toUpperCase() + fromName.slice(1);
+  const letters = String(clientId || '').toLowerCase().replace(/[^a-z]/g, '');
+  return letters ? letters.charAt(0).toUpperCase() + letters.slice(1) : 'Me';
+}
 
 const HINDI_REGIONS = [
   'delhi', 'uttarpradesh', 'bihar', 'madhyapradesh', 'rajasthan',
@@ -295,7 +306,8 @@ export function isSubscriptionDue(
 
 export function pickIndianReminderMessage(
   localHour: number,
-  language: PushLanguage = 'en',
+  language: PushLanguage,
+  personaName: string,
   rng = Math.random,
 ): string {
   const slot: DaySlot =
@@ -308,5 +320,5 @@ export function pickIndianReminderMessage(
           : 'night';
   const langPool = MESSAGES_BY_LANG[language] || MESSAGES_BY_LANG.en;
   const pool = langPool[slot];
-  return pool[Math.floor(rng() * pool.length)];
+  return pool[Math.floor(rng() * pool.length)].split('{name}').join(personaName);
 }
