@@ -151,6 +151,19 @@ export function isHiddenEntry(e: { stamp: ReviewStamp | null; noProofs?: boolean
 }
 
 /**
+ * Check entries whose newest screenshot is from today IST (or a clock a little ahead): the tg-chats nav badge number
+ * (reviewModel rangeCount('check', entries, 'today')). Entries with no dated card do not count.
+ */
+export function checkTodayCount(entries: Array<{ history: Array<{ createdAt: string }> }>, now: number): number {
+    const today = istDay(now);
+    return entries.filter((e) => {
+        const latest = e.history.reduce<string | null>((a, c) => (c.createdAt && (!a || c.createdAt > a) ? c.createdAt : a), null);
+        const t = latest ? Date.parse(latest) : NaN;
+        return Number.isFinite(t) && istDay(t) >= today;
+    }).length;
+}
+
+/**
  * One chat with a details-page ask in the window and what the check view did with it: flagged (in check, to review),
  * stamped (in check, reviewed after the ask went unanswered), waiting (open, not yet ASK_UNANSWERED_MS old), no_credits
  * (overdue but nothing credited before it), muted (the muted view shows the chat), answered (every ask resolved, or a

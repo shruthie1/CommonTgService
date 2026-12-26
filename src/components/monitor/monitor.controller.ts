@@ -3,7 +3,7 @@ import { ApiParam, ApiQuery, ApiTags } from '@nestjs/swagger';
 import { addDays, DateRange, daysIn, istDate, MAX_RANGE_DAYS, MONITOR_PERIODS, MonitorPeriod, RANGE_LOOKBACK_DAYS } from './monitor-time';
 import { HISTORY_RANGES, parseHistoryRange } from './monitor-history';
 import { PROMO_WINDOWS, PromoWindow } from './monitor-promotions';
-import { REACT_WINDOWS, ReactWindow } from './monitor-reactions';
+import { REACT_WINDOWS, ReactWindow, reactionsSummary } from './monitor-reactions';
 import { UPI_ROW_KEY, UPI_WINDOWS, UpiWindow } from './monitor-upi';
 import { REVENUE_HISTORY_FROM } from './monitor-util';
 import { LIVE_SVCS, LiveSvc, MonitorService, PAID_SEARCH_LIMIT, PAID_SEARCH_MAX_LIMIT, PAID_SEARCH_MAX_Q, PAID_SEARCH_MIN_Q } from './monitor.service';
@@ -208,10 +208,12 @@ export class MonitorController {
   @ApiQuery({ name: 'client', required: false })
   @ApiQuery({ name: 'from', required: false, description: 'IST YYYY-MM-DD; with to, replaces the legacy param (max 31 days)' })
   @ApiQuery({ name: 'to', required: false, description: 'IST YYYY-MM-DD inclusive (default = from)' })
-  reactions(@Query('window') window?: string, @Query('client') client?: string, @Query('from') from?: string, @Query('to') to?: string) {
+  @ApiQuery({ name: 'summary', required: false, description: "'1' (2026-12-26, additive): no families.*.clients, families.*.mobiles or daily; adds summary: true" })
+  async reactions(@Query('window') window?: string, @Query('client') client?: string, @Query('from') from?: string, @Query('to') to?: string, @Query('summary') summary?: string) {
     const r = parseRange(from, to, Date.now());
     const c = parseOptionalClientId(client);
-    return r ? this.service.reactionsRange(r, c) : this.service.reactions(parseReactWindow(window), c);
+    const body = await (r ? this.service.reactionsRange(r, c) : this.service.reactions(parseReactWindow(window), c));
+    return summary === '1' || summary === 'true' ? reactionsSummary(body) : body;
   }
 
   /** New users -> payers by origin (direct / routed / unattributed). Declared before client/:clientId. */

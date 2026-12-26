@@ -45,6 +45,7 @@ export class PaymentProofsController {
             '(source, when, why, evidence); refused = uncredited proofs that look genuine. Response { view, entries, counts, ' +
             'truncated }; only client applies.',
     })
+    @ApiQuery({ name: 'count', required: false, description: "view=check only (2026-12-26, additive): '1' returns { view, count, day, counts, truncated } without entries. count = entries whose newest screenshot is from today IST (the tg-chats nav badge)" })
     @ApiQuery({ name: 'includeReviewed', required: false, description: "view only: '1' also returns stamped entries (entry.stamp set) and marked chats with no proof left; counts never include them" })
     list(@Query() query: ListQuery & ViewQuery) {
         if (query?.view !== undefined && query.view !== '') return this.service.views(query);

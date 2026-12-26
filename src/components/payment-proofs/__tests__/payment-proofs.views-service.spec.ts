@@ -76,6 +76,28 @@ describe('PaymentProofsService views', () => {
         expect(e.stamp).toBeNull();
     });
 
+    it('view=check&count=1 (2026-12-26): today-IST count of the same entries, no entries; default unchanged', async () => {
+        const IST = 330 * 60_000;
+        const day = (ms: number) => new Date(ms + IST).toISOString().slice(0, 10);
+        // the tg-chats badge rule (reviewModel rangeCount 'today'): newest card's IST day >= today
+        const badge = (entries: any[], now: number) => entries.filter((e) => {
+            const latest = e.history.map((h: any) => h.createdAt).sort().pop();
+            return latest && day(Date.parse(latest)) >= day(now);
+        }).length;
+        for (const now of [NOW, NOW + 24 * 3_600_000]) {
+            const full = await service.views({ view: 'check' }, now);
+            expect(full).not.toHaveProperty('count');
+            expect(Object.keys(full).sort()).toEqual(['counts', 'entries', 'truncated', 'view']);
+            const c = await service.views({ view: 'check', count: '1' }, now);
+            expect(c).toEqual({ view: 'check', count: badge(full.entries as any[], now), day: day(now), counts: full.counts, truncated: full.truncated });
+            expect(c).not.toHaveProperty('entries');
+        }
+        expect(((await service.views({ view: 'check', count: '1' }, NOW)) as any).count).toBe(1);
+        expect(((await service.views({ view: 'check', count: '1' }, NOW + 24 * 3_600_000)) as any).count).toBe(0);
+        // count applies to check only; other views keep their entries
+        expect(await service.views({ view: 'muted', count: '1' }, NOW)).toHaveProperty('entries');
+    });
+
     it('view=muted: fraud block and (includeReviewed only) a marked chat outside the window', async () => {
         expect((await service.views({ view: 'muted' }, NOW)).entries.map((e: any) => e.chatId)).toEqual(['400']);
         const r = await service.views({ view: 'muted', includeReviewed: '1' }, NOW);

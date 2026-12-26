@@ -5,10 +5,10 @@ import { UserData, UserDataDocument } from '../user-data/schemas/user-data.schem
 import { PAYMENT_PROOF_MODEL, PaymentProofRow, ProofReview, REVIEW_DECISIONS, ReviewDecision } from './schemas/payment-proof.schema';
 import {
     ClassifiedProof, PROOF_STATES, ProofCounts, ProofState, addToCounts, buildReviewModel, classify,
-    decodeCursor, emptyCounts, encodeCursor, isAfterCursor, parseProofId, proofIdOf, reviewOptionsFromEnv,
+    decodeCursor, emptyCounts, encodeCursor, isAfterCursor, istDay, parseProofId, proofIdOf, reviewOptionsFromEnv,
 } from './payment-proofs.classify';
 import { DOUBLE_CREDIT_PROJECTION, DOUBLE_CREDIT_WINDOW_MS, DoubleCreditRow, doubleCreditIndex, findDoubleCredits } from './payment-proofs.double-credit';
-import { AskDecision, ChatUser, REVIEW_VIEWS, ReviewView, ReviewViews, buildViews, isHiddenEntry } from './payment-proofs.views';
+import { AskDecision, ChatUser, REVIEW_VIEWS, ReviewView, ReviewViews, buildViews, checkTodayCount, isHiddenEntry } from './payment-proofs.views';
 
 export const DEFAULT_LIMIT = 50;
 export const MAX_LIMIT = 100;
@@ -119,13 +119,24 @@ export interface ListResult {
 
 type ChatEntry = { rows: Map<string, ChatUser>; marked: boolean; fakePaymentAt: Date | null };
 
-export interface ViewQuery { view?: string; client?: string; includeReviewed?: string }
+export interface ViewQuery { view?: string; client?: string; includeReviewed?: string; count?: string }
 /** Most proofs one stamp call takes (a card shows a chat's proofs). */
 export const MAX_STAMP_IDS = 200;
 export interface ViewResult {
     view: ReviewView;
     entries: ReviewViews[ReviewView];
     /** Entries per view (same client filter), for the tab badges. */
+    counts: Record<ReviewView, number>;
+    truncated: boolean;
+}
+/**
+ * GET ?view=check&count=1 (2026-12-26, additive): the nav badge without the entries. count = checkTodayCount over the
+ * entries the same query would return; day = today IST.
+ */
+export interface ViewCountResult {
+    view: 'check';
+    count: number;
+    day: string;
     counts: Record<ReviewView, number>;
     truncated: boolean;
 }
@@ -499,8 +510,11 @@ export class PaymentProofsService {
     /**
      * GET /payment-proofs?view=check|muted|refused (redesign 2026-11-07): one view over the whole cached window
      * (no paging: one entry per chat, measured in the tens). Cards get clientHost for the thumbnail.
+     * view=check&count=1: ViewCountResult instead (no entries, no clientHost read).
      */
-    async views(q: ViewQuery, now = Date.now()): Promise<ViewResult> {
+    views(q: ViewQuery & { count?: undefined }, now?: number): Promise<ViewResult>;
+    views(q: ViewQuery, now?: number): Promise<ViewResult | ViewCountResult>;
+    async views(q: ViewQuery, now = Date.now()): Promise<ViewResult | ViewCountResult> {
         const view = String(q.view ?? '') as ReviewView;
         if (!REVIEW_VIEWS.includes(view)) throw new BadRequestException(`view must be one of ${REVIEW_VIEWS.join('|')}`);
         let client: string | undefined;
@@ -515,6 +529,10 @@ export class PaymentProofsService {
         const mine = { check: w.views.check.filter(ofClient), muted: w.views.muted.filter(ofClient), refused: w.views.refused.filter(ofClient) };
         const open = { check: visible(mine.check), muted: visible(mine.muted), refused: visible(mine.refused) };
         const filtered = all ? mine : open;
+        const counts = { check: open.check.length, muted: open.muted.length, refused: open.refused.length };
+        if (view === 'check' && (q.count === '1' || q.count === 'true')) {
+            return { view, count: checkTodayCount(filtered.check, now), day: istDay(now), counts, truncated: w.truncated };
+        }
         const hosts = await this.clientHostMap(now);
         const withHost = <T extends { clientId: string }>(c: T) => ({ ...c, clientHost: hosts.get(c.clientId) ?? null });
         const entries = view === 'check'
@@ -526,7 +544,7 @@ export class PaymentProofsService {
             view,
             entries,
             // Always the entries still to review (stamped ones not counted), also with includeReviewed.
-            counts: { check: open.check.length, muted: open.muted.length, refused: open.refused.length },
+            counts,
             truncated: w.truncated,
         };
     }

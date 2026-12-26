@@ -482,3 +482,19 @@ export function readRestrictedChannels(rows: any[]): { total: number; byDay: Arr
     byDay: (r.byDay ?? []).filter((d: any) => d._id).map((d: any) => ({ day: String(d._id), n: num(d.n) })),
   };
 }
+
+/**
+ * GET /monitor/reactions?summary=1 (2026-12-26, additive): the body without its per-row arrays, for the tg-chats
+ * overview tile (reads both, hoursElapsed, fleet.both, families.*.previous). Drops families.*.clients,
+ * families.*.mobiles and daily; every other field is the same. summary: true tells the caller the param was understood.
+ * Never mutates the input (the service serves it from a shared snapshot).
+ */
+export function reactionsSummary<T extends { families?: Record<string, { totals?: unknown; previous?: unknown } | null> | null; daily?: unknown }>(
+  body: T,
+): Omit<T, 'daily' | 'families'> & { families: Record<string, { totals: unknown; previous: unknown } | null> | null; summary: true } {
+  const { daily: _daily, families, ...rest } = body;
+  const fams = families
+    ? Object.fromEntries(Object.entries(families).map(([f, v]) => [f, v ? { totals: v.totals ?? null, previous: v.previous ?? null } : null]))
+    : null;
+  return { ...rest, families: fams, summary: true };
+}

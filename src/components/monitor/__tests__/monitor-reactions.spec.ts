@@ -5,7 +5,7 @@
 import { INestApplication, ServiceUnavailableException } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import request from 'supertest';
-import { isSilent, reactRedisBatch, readReactBatch, REACT_LIMITS } from '../monitor-reactions';
+import { isSilent, reactionsSummary, reactRedisBatch, readReactBatch, REACT_LIMITS } from '../monitor-reactions';
 import { dailyClientSql, promoMobilesHistSql, promoMobilesTodaySql } from '../monitor-sql';
 import { MonitorController, parseReactWindow } from '../monitor.controller';
 import { MonitorService } from '../monitor.service';
@@ -223,6 +223,27 @@ describe('GET /monitor/reactions (service)', () => {
     expect(mongoCalls.filter((c) => c.coll === 'activeChannels')).toHaveLength(1);
   });
 
+  it('summary=1 (2026-12-26): the tile fields equal the full body, per-row arrays dropped, input untouched', async () => {
+    const { svc } = build(pg, mongo(), reactRedis());
+    for (const w of ['today', '7d'] as const) {
+      const full = await svc.reactions(w, null);
+      const before = JSON.stringify(full);
+      const s = reactionsSummary(full);
+      expect(JSON.stringify(full)).toBe(before); // the shared snapshot is not mutated
+      expect(s.summary).toBe(true);
+      expect(s.both).toEqual(full.both);
+      expect(s.hoursElapsed).toEqual(full.hoursElapsed);
+      expect(s.fleet).toEqual(full.fleet);
+      for (const f of ['promote', 'tg-aut']) {
+        expect(s.families![f]).toEqual({ totals: full.families[f].totals, previous: full.families[f].previous });
+      }
+      expect(s).not.toHaveProperty('daily');
+      const { daily: _d, families: _f, ...restFull } = full;
+      const { families: _sf, summary: _s, ...restSum } = s as any;
+      expect(restSum).toEqual(restFull);
+    }
+  });
+
   it('7d: closed IST days (cur + previous in one statement), Σ families = Σ daily_client', async () => {
     const { svc, calls } = build(pg, mongo(), reactRedis());
     const r = await svc.reactions('7d', null);
@@ -359,6 +380,21 @@ describe('monitor controller: reactions', () => {
       expect(a.body).toEqual({ window: '7d', client: 'shruthi1' });
       expect((await request(app.getHttpServer()).get('/monitor/reactions')).body).toEqual({ window: 'today', client: null });
       expect(svc.client).not.toHaveBeenCalled();
+    });
+
+    it('summary=1 drops the per-row arrays; without it the body is the service output as is', async () => {
+      const body = {
+        window: 'today', client: null, both: { success: 5 }, hoursElapsed: 3, fleet: null, daily: [{ day: '2026-12-26', success: 5 }],
+        families: { promote: { totals: { success: 2 }, previous: { success: 4 }, clients: [{ clientId: 'a' }], mobiles: [{ mobile: '••••0001' }] }, 'tg-aut': null },
+      };
+      svc.reactions.mockResolvedValueOnce(body as any).mockResolvedValueOnce(body as any).mockResolvedValueOnce(body as any);
+      expect((await request(app.getHttpServer()).get('/monitor/reactions')).body).toEqual(body);
+      expect((await request(app.getHttpServer()).get('/monitor/reactions?summary=0')).body).toEqual(body);
+      const s = (await request(app.getHttpServer()).get('/monitor/reactions?summary=1')).body;
+      expect(s).toEqual({
+        window: 'today', client: null, both: { success: 5 }, hoursElapsed: 3, fleet: null, summary: true,
+        families: { promote: { totals: { success: 2 }, previous: { success: 4 } }, 'tg-aut': null },
+      });
     });
 
     it.each([['/monitor/reactions?window=24h'], ['/monitor/reactions?window=1y'], ['/monitor/reactions?client=a%20b']])('%s = 400', async (url) => {
