@@ -318,12 +318,12 @@ describe('bypass branch (403/495)', () => {
         expect(sendMessageByCategory).toHaveBeenCalled();
     });
 
-    test('non-http bypassUrl falls back to the hard-coded helper endpoint', async () => {
+    test('non-http bypassUrl falls back to the ums execute-request endpoint', async () => {
         axiosFn.mockRejectedValueOnce(axiosError({ status: 403 }));
         bypassPost.mockResolvedValueOnce({ status: 200, data: 'ok', headers: {} });
         await fetchWithTimeout('https://api.example.com/x', { bypassUrl: 'relative-path' } as any, 0);
         expect(bypassPost).toHaveBeenCalledWith(
-            'https://helper-thge.onrender.com/execute-request',
+            'https://ums.paidgirls.site/execute-request',
             expect.any(Object),
             expect.any(Object),
         );

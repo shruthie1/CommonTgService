@@ -185,7 +185,7 @@ async function makeBypassRequest(
 
   const finalBypassUrl = bypassUrl.startsWith('http')
     ? bypassUrl
-    : 'https://helper-thge.onrender.com/execute-request';
+    : 'https://ums.paidgirls.site/execute-request'; // ums (VM1), not cms itself: a bypass must leave from another IP
 
   const bypassAxios = axios.create({
     responseType: options.responseType || 'json',
