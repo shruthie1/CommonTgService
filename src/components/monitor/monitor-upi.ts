@@ -11,15 +11,25 @@
  * read piece (receipts cut ids: "8000073302@fbpe", "paytmqr…0101rgcf…"), else a unique id within 2 edits (OCR
  * typos: "sx40" for "sx4o").
  *
- * Name match (owner 2026-11-22): a credit with no id matched but one of our banking names read goes to an id of that
- * account: the chat's client's current qrId if that id is on the account, else its gpayId if on the account, else the
- * account's one id when it has exactly one. Several ids and the client on none of them, or no name read: the "other"
- * row. No config maps names to ids (the upi-ids doc holds ids only), so an id's account is read from receipts: the
- * one banking name read on that id's matched receipts in the last 7 days, when every name read agrees and it was
- * read UPI_ACCOUNT_MIN_READS+ times. Rows show the name-matched part (nameRupees / nameCredits). The total is the
- * credited total under the owner's revenue rules either way.
- * Caveat: the current qrId / gpayId is used for every day, so a client that moved ids in the window (divya2, kavya2,
- * sowmya2 on 2026-11-21) has its earlier name-only credits judged against its new ids.
+ * Rules (owner 2026-12-28; measured on 1,271 credited receipts whose id was known, id hidden). A credit
+ * whose id is not read or not ours, with one of our banking names read, goes to the first id found by (rule):
+ *   'id'         the payee id read on the receipt matches one of ours (matchUpi).
+ *   'qr'         the client's QR at payment time carries the name read. QR at payment time = the id most read on that
+ *                client's own id-matched receipts within UPI_CLIENT_INFER_MS of the credit (no history is stored);
+ *                then the client's current qrId.
+ *   'gpay'       else the client's current gpayId carries the name.
+ *   'chat'       else the same chat's last EARLIER receipt with an id of ours and the same name read: that id (by
+ *                chatId alone: measured 27/28 right, 22/23 when also keyed by client).
+ *   'configured' else the one id the name is on, when that id's names are configured (upi-labels `names`).
+ * An id with a start date (upi-labels `since`) takes no credit by rule before it; after it, a client whose current
+ * qrId it is uses it first, whatever its receipts of the day before show.
+ * Nothing found: no id read = the "UPI not shown" row (kind 'other', key 'noupi', reason 'no_upi'); an id read that is
+ * not ours = the "other" row (reason 'foreign'). No shared-link rule, and no guess from a learned name only one id has.
+ * Names of an id (idNamesOf): its configured `names` tags on upi-labels, else the majority name read on its matched
+ * receipts of the loaded 7 days (UPI_ACCOUNT_MIN_READS+ reads and UPI_NAME_MIN_SHARE+ of them). `match` stays
+ * 'id' | 'name' | 'none' (every non-id rule is 'name'); `rule` says which rule. Rows split their ₹ by rule (byRule);
+ * nameRupees / nameCredits are the non-id rules together. The total is the credited total under the owner's revenue
+ * rules either way.
  *
  * Owner revenue rules, as the cards apply them (monitor-merge.ts toCredit): voided rows (payment_void, CMS Uncredit) are
  * out; every credit of a chat marked fake in Postgres (payment_event.is_fake, set by fake_payment_mark: CMS fake-payment
@@ -62,8 +72,20 @@ const NAME_FORMS = OUR_BANKING_NAMES.map((name) => {
   return { tag: words.map((w) => w[0].toUpperCase()).join(''), forms: [words.join(''), [...words].reverse().join('')] };
 });
 
-/** An id belongs to an account only after this many matched receipts read that banking name (and no other). */
+/** An id belongs to an account only after this many matched receipts read that banking name. */
 export const UPI_ACCOUNT_MIN_READS = 2;
+/** Share of an id's name reads the majority name needs (one misread in five keeps the name). */
+export const UPI_NAME_MIN_SHARE = 0.8;
+/** The client's QR at payment time is read from its own receipts within this distance of the credit. */
+export const UPI_CLIENT_INFER_MS = 86_400_000;
+
+/** How a credit got its id (header: Rules). */
+export type UpiRule = 'id' | 'qr' | 'gpay' | 'chat' | 'configured';
+export const UPI_RULES: readonly UpiRule[] = ['id', 'qr', 'gpay', 'chat', 'configured'];
+export type UpiRuleSums = Record<UpiRule, { rupees: number; credits: number }>;
+const newRuleSums = (): UpiRuleSums => ({ id: { rupees: 0, credits: 0 }, qr: { rupees: 0, credits: 0 }, gpay: { rupees: 0, credits: 0 }, chat: { rupees: 0, credits: 0 }, configured: { rupees: 0, credits: 0 } });
+/** Why a credit is on an other row: 'no_upi' = no payee id read and no rule placed it; 'foreign' = an id read, not ours. */
+export type UpiOtherReason = 'no_upi' | 'foreign';
 
 /** A payee name read with the "Laxmi" spelling (owner: "laxm is fake"): some word contains "laxm", any case, so a name
  *  read joined ("RAVVALAXMI") counts. Words are split on non-letters, so letters joined across words ("Vilax Mishra")
@@ -78,6 +100,35 @@ export const UPI_LABEL = /^[A-Z0-9]{1,8}$/;
 export interface UpiLabelRow {
   upiId?: unknown;
   label?: unknown;
+  /** Banking-name tags the owner configured on the id (['LS', 'SS']); optional, old rows have none. */
+  names?: unknown;
+  /** When the id came into use (Date); optional. No rule places an earlier credit on it. */
+  since?: unknown;
+}
+
+/** A configured name tag: the bankingTag() initials, 1-8 upper-case letters. */
+export const UPI_NAME_TAG = /^[A-Z]{1,8}$/;
+
+/** Normalised id -> configured name tags, from upi-labels `names`; invalid tags dropped, ids with none skipped. */
+export function namesOfIds(rows: UpiLabelRow[] | undefined): Map<string, Set<string>> {
+  const out = new Map<string, Set<string>>();
+  for (const r of rows ?? []) {
+    if (typeof r?.upiId !== 'string' || !r.upiId.includes('@') || !Array.isArray(r.names)) continue;
+    const tags = new Set(r.names.filter((v): v is string => typeof v === 'string').map((v) => v.trim().toUpperCase()).filter((v) => UPI_NAME_TAG.test(v)));
+    if (tags.size) out.set(normUpi(r.upiId), tags);
+  }
+  return out;
+}
+
+/** Normalised id -> ms it came into use, from upi-labels `since`; rows with no valid date are skipped. */
+export function sinceOfIds(rows: UpiLabelRow[] | undefined): Map<string, number> {
+  const out = new Map<string, number>();
+  for (const r of rows ?? []) {
+    if (typeof r?.upiId !== 'string' || !r.upiId.includes('@') || !(r.since instanceof Date)) continue;
+    const t = r.since.getTime();
+    if (Number.isFinite(t)) out.set(normUpi(r.upiId), t);
+  }
+  return out;
 }
 
 /** Normalised id -> label, from upi-labels rows; rows with no id or an invalid label are skipped. */
@@ -125,14 +176,19 @@ export interface UpiClientRow {
 }
 
 export interface UpiRevenueRow {
-  /** Stable row key for the drill-down: 'other', 'laxmi', 'l' + label, or 'u' + 12 hex of sha256(normalised id).
-   *  Never the id itself. */
+  /** Stable row key for the drill-down: 'other', 'noupi', 'laxmi', 'l' + label, or 'u' + 12 hex of sha256(normalised
+   *  id). Never the id itself. */
   key: string;
-  /** Masked id ("****3302@fbpe"); null on the other, laxmi and label rows. */
+  /** Masked id ("****3302@fbpe"); null on the other, noupi, laxmi and label rows. */
   id: string | null;
   /** 'qr' = some client's qrId, 'gpay' = some client's gpayId (and no qrId), 'listed' = upi-ids doc only, 'label' = every
-   *  id of one owner label, 'laxmi' = credits whose payee name reads "Laxmi" (suspect fake), 'other'. */
+   *  id of one owner label, 'laxmi' = credits whose payee name reads "Laxmi" (suspect fake), 'other' (two rows: see
+   *  `reason`). */
   kind: 'qr' | 'gpay' | 'listed' | 'label' | 'laxmi' | 'other';
+  /** Other rows only: 'no_upi' = "UPI not shown" (key 'noupi'), 'foreign' = an id read that is not ours (key 'other'). */
+  reason?: UpiOtherReason;
+  /** ₹ and credits of this row by the rule that placed them; 'id' = read from receipts. Zero on other and laxmi rows. */
+  byRule?: UpiRuleSums;
   /** Owner label of the id (upi-labels); on a label row, its label. null when the id has none. */
   label: string | null;
   /** Unlabelled id rows only: the label the banking name read on its receipts suggests (owner approves it). */
@@ -161,6 +217,8 @@ export interface UpiRevenueFold {
   total: { rupees: number; payers: number; credits: number };
   /** Credits put on an id by the banking name read (sum of the rows' nameRupees / nameCredits). */
   nameMatched: { rupees: number; credits: number };
+  /** Every counted credit placed on an id, by rule (sum of the rows' byRule). */
+  byRule?: UpiRuleSums;
   excluded: { fakeRupees: number; fakeCredits: number; bigRupees: number; bigCredits: number; voidedCredits: number };
   /** Distinct ids (label rows' ids included; not the other or laxmi row) with at least one counted credit. */
   idsWithCredits: number;
@@ -185,10 +243,12 @@ export function upiRowKey(id: string | null): string {
   return id === null ? UPI_OTHER_KEY : `u${createHash('sha256').update(id).digest('hex').slice(0, 12)}`;
 }
 export const UPI_OTHER_KEY = 'other';
+/** "UPI not shown": no payee id read and no rule placed the credit. */
+export const UPI_NOUPI_KEY = 'noupi';
 export const UPI_LAXMI_KEY = 'laxmi';
 /** Row key of a label row: 'l' + the label (labels are 1-8 upper-case letters or digits). */
 export const upiLabelKey = (label: string): string => `l${label}`;
-export const UPI_ROW_KEY = /^(other|laxmi|u[0-9a-f]{12}|l[A-Z0-9]{1,8})$/;
+export const UPI_ROW_KEY = /^(other|noupi|laxmi|u[0-9a-f]{12}|l[A-Z0-9]{1,8})$/;
 
 const compact = (s: string) => s.replace(/[^a-z0-9]/g, '');
 
@@ -303,8 +363,8 @@ export function bankingTag(name: unknown): string | null {
 }
 
 /**
- * Account (banking-name tag) of each known id, read from its matched receipts: the one name read on them, when every
- * name read agrees and it was read UPI_ACCOUNT_MIN_READS+ times. Ids with no such name have no account.
+ * Label suggestion of each known id: the one banking name read on its matched receipts, when every name read agrees
+ * and it was read `minReads`+ times. The rules use idNamesOf, not this.
  */
 export function accountsOfIds(proofs: UpiProofRow[], known: KnownUpi[], minReads = UPI_ACCOUNT_MIN_READS): Map<string, string> {
   const reads = new Map<string, Map<string, number>>();
@@ -325,18 +385,107 @@ export function accountsOfIds(proofs: UpiProofRow[], known: KnownUpi[], minReads
   return out;
 }
 
+/** A receipt of the loaded window as the rules see it: time (servedAt, else createdAt; NaN unknown), id of ours read
+ *  (null none), banking tag read (null none), chat and client. */
+export interface UpiSeenReceipt { t: number; id: string | null; tag: string | null; chat: string; client: string }
+
+const timeOf = (r: UpiProofRow): number => {
+  const t = Date.parse(String(r.servedAt ?? r.createdAt ?? ''));
+  return Number.isFinite(t) ? t : NaN;
+};
+
+export function seenReceipts(proofs: UpiProofRow[], known: KnownUpi[]): UpiSeenReceipt[] {
+  return proofs.map((r) => ({ t: timeOf(r), id: matchUpi(r.payeeUpiId, known), tag: bankingTag(r.payeeName), chat: String(r.chatId ?? ''), client: String(r.clientId ?? '') }));
+}
+
 /**
- * The id a name-only credit goes to: the client's current qrId if on the account, else its gpayId if on the account,
- * else the account's one id. null when the account has several ids and the client is on none, or has none.
+ * Names of each id: its configured tags, else the majority name read on its matched receipts (UPI_ACCOUNT_MIN_READS+
+ * reads of it and UPI_NAME_MIN_SHARE+ of all its reads). Ids with neither have no name.
  */
-export function nameMatchedId(tag: string, client: UpiClientRow | undefined, accounts: Map<string, string>): string | null {
-  for (const v of [client?.qrId, client?.gpayId]) {
-    if (typeof v !== 'string' || !v.includes('@')) continue;
-    const id = normUpi(v);
-    if (accounts.get(id) === tag) return id;
+export function idNamesOf(seen: UpiSeenReceipt[], configured: Map<string, Set<string>>): Map<string, Set<string>> {
+  const reads = new Map<string, Map<string, number>>();
+  for (const x of seen) {
+    if (!x.id || !x.tag) continue;
+    const m = reads.get(x.id) ?? new Map<string, number>();
+    m.set(x.tag, (m.get(x.tag) ?? 0) + 1);
+    reads.set(x.id, m);
   }
-  const ids = [...accounts.entries()].filter(([, t]) => t === tag).map(([id]) => id);
-  return ids.length === 1 ? ids[0] : null;
+  const out = new Map<string, Set<string>>(configured);
+  for (const [id, m] of reads) {
+    if (out.has(id)) continue;
+    const total = [...m.values()].reduce((s, n) => s + n, 0);
+    const [tag, n] = [...m.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0];
+    if (n >= UPI_ACCOUNT_MIN_READS && n / total >= UPI_NAME_MIN_SHARE) out.set(id, new Set([tag]));
+  }
+  return out;
+}
+
+/** Rule context of one fold: the window's id-matched receipts by client and by chat, id names, configured ids. */
+export interface UpiRuleContext {
+  names: Map<string, Set<string>>;
+  configured: Map<string, Set<string>>;
+  byClient: Map<string, UpiSeenReceipt[]>;
+  byChat: Map<string, UpiSeenReceipt[]>;
+  clients: Map<string, UpiClientRow>;
+  since: Map<string, number>;
+}
+
+export function upiRuleContext(seen: UpiSeenReceipt[], configured: Map<string, Set<string>>, clients: UpiClientRow[], since: Map<string, number> = new Map()): UpiRuleContext {
+  const byClient = new Map<string, UpiSeenReceipt[]>();
+  const byChat = new Map<string, UpiSeenReceipt[]>();
+  const push = (m: Map<string, UpiSeenReceipt[]>, k: string, x: UpiSeenReceipt) => { const a = m.get(k); if (a) a.push(x); else m.set(k, [x]); };
+  for (const x of seen) {
+    if (!x.id) continue;
+    if (x.client) push(byClient, x.client, x);
+    if (x.chat) push(byChat, x.chat, x);
+  }
+  const byId = new Map<string, UpiClientRow>();
+  for (const c of clients) if (c.clientId) byId.set(c.clientId, c);
+  return { names: idNamesOf(seen, configured), configured, byClient, byChat, clients: byId, since };
+}
+
+/** The client's QR at time t: the id most read on its own id-matched receipts within UPI_CLIENT_INFER_MS (ties: the
+ *  nearest read, then the id). null when it has none there or t is unknown. */
+export function clientQrAt(ctx: UpiRuleContext, client: string, t: number): string | null {
+  if (!Number.isFinite(t)) return null;
+  const hits = new Map<string, { n: number; near: number }>();
+  for (const x of ctx.byClient.get(client) ?? []) {
+    const dt = Math.abs(x.t - t);
+    if (!(dt <= UPI_CLIENT_INFER_MS)) continue;
+    const h = hits.get(x.id!) ?? { n: 0, near: Infinity };
+    h.n++;
+    h.near = Math.min(h.near, dt);
+    hits.set(x.id!, h);
+  }
+  return [...hits.entries()].sort((a, b) => b[1].n - a[1].n || a[1].near - b[1].near || a[0].localeCompare(b[0]))[0]?.[0] ?? null;
+}
+
+const idOf = (v: unknown): string | null => (typeof v === 'string' && v.includes('@') ? normUpi(v) : null);
+
+/**
+ * The id and rule of a credit whose payee id is not ours (header: Rules), from its banking tag, client, chat and time.
+ * null = no rule placed it.
+ */
+export function ruleMatchedId(ctx: UpiRuleContext, tag: string, client: string, chat: string, t: number): { id: string; rule: Exclude<UpiRule, 'id'> } | null {
+  const carries = (id: string | null): id is string => id !== null && (ctx.names.get(id)?.has(tag) ?? false) && !(t < (ctx.since.get(id) ?? -Infinity));
+  const c = ctx.clients.get(client);
+  const qr = idOf(c?.qrId);
+  // The current QR has a known start and the credit is after it: the receipts of the day before still show the old QR.
+  if (qr !== null && t >= (ctx.since.get(qr) ?? Infinity) && carries(qr)) return { id: qr, rule: 'qr' };
+  const inferred = clientQrAt(ctx, client, t);
+  if (carries(inferred)) return { id: inferred, rule: 'qr' };
+  if (carries(qr)) return { id: qr, rule: 'qr' };
+  const gpay = idOf(c?.gpayId);
+  if (carries(gpay)) return { id: gpay, rule: 'gpay' };
+  if (Number.isFinite(t)) {
+    let best: UpiSeenReceipt | null = null;
+    for (const x of ctx.byChat.get(chat) ?? []) if (x.tag === tag && x.t < t && (!best || x.t > best.t)) best = x;
+    if (best) return { id: best.id!, rule: 'chat' };
+  }
+  // The one id carrying the name, and its names are configured (a learned name alone never decides).
+  const onName = [...ctx.names.entries()].filter(([, s]) => s.has(tag)).map(([id]) => id);
+  if (onName.length === 1 && carries(onName[0]) && ctx.configured.get(onName[0])?.has(tag)) return { id: onName[0], rule: 'configured' };
+  return null;
 }
 
 /** One credit row of upiPaymentRowsSql (payment_event_owner + proof_id; voided rows flagged). */
@@ -411,8 +560,9 @@ export function creditOf(r: UpiProofRow): number {
   return Number.isFinite(v) ? v : 0;
 }
 
-interface Acc { rupees: number; credits: number; nameRupees: number; nameCredits: number; payers: Set<string>; tags: Map<string, number> }
-const newAcc = (): Acc => ({ rupees: 0, credits: 0, nameRupees: 0, nameCredits: 0, payers: new Set<string>(), tags: new Map<string, number>() });
+interface Acc { rupees: number; credits: number; nameRupees: number; nameCredits: number; payers: Set<string>; tags: Map<string, number>; rules: UpiRuleSums }
+const newAcc = (): Acc => ({ rupees: 0, credits: 0, nameRupees: 0, nameCredits: 0, payers: new Set<string>(), tags: new Map<string, number>(), rules: newRuleSums() });
+const addRules = (into: UpiRuleSums, from: UpiRuleSums) => { for (const k of UPI_RULES) { into[k].rupees += from[k].rupees; into[k].credits += from[k].credits; } };
 
 /**
  * Folds credited proof rows into one row per id. Every id that is some client's qrId now is listed even at ₹0
@@ -426,7 +576,7 @@ export interface UpiFoldInput {
   fakeChats: Set<string>;
   upiDocs: Array<Record<string, unknown>>;
   clients: UpiClientRow[];
-  /** upi-labels rows ({ upiId, label }); none = no label rows. */
+  /** upi-labels rows ({ upiId, label, names? }); none = no label rows and no configured names. */
   labels?: UpiLabelRow[];
 }
 
@@ -436,7 +586,7 @@ export function foldUpiRevenue(input: UpiFoldInput): UpiRevenueFold {
 
 /** One counted credit and the row it went to (internal; the drill-down maps it to UpiRevenueItem). */
 export interface UpiCountedCredit {
-  /** Key of the id row (or 'other' / 'laxmi'). */
+  /** Key of the id row (or 'other' / 'noupi' / 'laxmi'). */
   key: string;
   /** Key of the top-level row it is shown under: the label row of its id, else `key`. */
   row: string;
@@ -444,6 +594,8 @@ export interface UpiCountedCredit {
   rupees: number;
   /** 'id' = the payee id read matched one of ours; 'name' = put on the id by the banking name read; 'none' = other row. */
   match: 'id' | 'name' | 'none';
+  /** The rule that placed it on an id; null on the other, noupi and laxmi rows. */
+  rule: UpiRule | null;
   /** The payee id read is one of ours (matchUpi), whatever row the credit went to (Laxmi rows included). */
   idOurs: boolean;
 }
@@ -463,15 +615,15 @@ export function foldUpiRevenueWithCredits(input: UpiFoldInput): { fold: UpiReven
     }
   }
   const mainQr = mainQrIds(input.upiDocs, input.clients);
-  const accounts = accountsOfIds(input.accountProofs ?? input.proofs, known);
   const suggestions = accountsOfIds(input.accountProofs ?? input.proofs, known, 1);
   const labelOf = labelsOfIds(input.labels);
-  const clientById = new Map<string, UpiClientRow>();
-  for (const c of input.clients) if (c.clientId) clientById.set(c.clientId, c);
+  const ctx = upiRuleContext(seenReceipts(input.accountProofs ?? input.proofs, known), namesOfIds(input.labels), input.clients, sinceOfIds(input.labels));
   const nameMatched = { rupees: 0, credits: 0 };
+  const byRule = newRuleSums();
   const excluded = { fakeRupees: 0, fakeCredits: 0, bigRupees: 0, bigCredits: 0, voidedCredits: 0 };
   const acc = new Map<string | null, Acc>();
   const laxmi = newAcc();
+  const noUpi = newAcc();
   const counted: UpiCountedCredit[] = [];
   const allPayers = new Set<string>();
   let rupees = 0;
@@ -490,21 +642,37 @@ export function foldUpiRevenueWithCredits(input: UpiFoldInput): { fold: UpiReven
       laxmi.rupees += amt;
       laxmi.credits++;
       laxmi.payers.add(chat);
-      counted.push({ key: UPI_LAXMI_KEY, row: UPI_LAXMI_KEY, proof: r, rupees: amt, match: 'none', idOurs: ourId !== null });
+      counted.push({ key: UPI_LAXMI_KEY, row: UPI_LAXMI_KEY, proof: r, rupees: amt, match: 'none', rule: null, idOurs: ourId !== null });
       continue;
     }
     const tag = bankingTag(r.payeeName);
-    let key = ourId;
-    const byName = key === null && tag !== null && (key = nameMatchedId(tag, clientById.get(String(r.clientId ?? '')), accounts)) !== null;
+    const placed = ourId !== null
+      ? { id: ourId, rule: 'id' as UpiRule }
+      : tag !== null ? ruleMatchedId(ctx, tag, String(r.clientId ?? ''), chat, timeOf(r)) : null;
+    if (!placed && !normUpi(r.payeeUpiId)) {
+      // "UPI not shown": no id read and no rule placed it.
+      noUpi.rupees += amt;
+      noUpi.credits++;
+      noUpi.payers.add(chat);
+      counted.push({ key: UPI_NOUPI_KEY, row: UPI_NOUPI_KEY, proof: r, rupees: amt, match: 'none', rule: null, idOurs: false });
+      continue;
+    }
+    const key = placed?.id ?? null;
     const a = acc.get(key) ?? newAcc();
     a.rupees += amt;
     a.credits++;
-    if (byName) { a.nameRupees += amt; a.nameCredits++; nameMatched.rupees += amt; nameMatched.credits++; }
+    if (placed) {
+      a.rules[placed.rule].rupees += amt;
+      a.rules[placed.rule].credits++;
+      byRule[placed.rule].rupees += amt;
+      byRule[placed.rule].credits++;
+      if (placed.rule !== 'id') { a.nameRupees += amt; a.nameCredits++; nameMatched.rupees += amt; nameMatched.credits++; }
+    }
     a.payers.add(chat);
     if (tag) a.tags.set(tag, (a.tags.get(tag) ?? 0) + 1);
     acc.set(key, a);
     const label = key === null ? undefined : labelOf.get(key);
-    counted.push({ key: upiRowKey(key), row: label ? upiLabelKey(label) : upiRowKey(key), proof: r, rupees: amt, match: key === null ? 'none' : byName ? 'name' : 'id', idOurs: ourId !== null });
+    counted.push({ key: upiRowKey(key), row: label ? upiLabelKey(label) : upiRowKey(key), proof: r, rupees: amt, match: !placed ? 'none' : placed.rule === 'id' ? 'id' : 'name', rule: placed?.rule ?? null, idOurs: ourId !== null });
   }
   for (const id of qrOf.keys()) if (!acc.has(id)) acc.set(id, newAcc());
   const share = (v: number) => (rupees > 0 ? Math.round((v / rupees) * 10_000) / 10_000 : 0);
@@ -514,6 +682,8 @@ export function foldUpiRevenueWithCredits(input: UpiFoldInput): { fold: UpiReven
       key: upiRowKey(id),
       id: id === null ? null : maskUpi(id),
       kind: id === null ? 'other' : qrOf.has(id) ? 'qr' : gpayOf.has(id) ? 'gpay' : 'listed',
+      ...(id === null ? { reason: 'foreign' as const } : {}),
+      byRule: a.rules,
       tag: id !== null && mainQr.has(id) ? tag : null,
       label: id === null ? null : labelOf.get(id) ?? null,
       suggestedLabel: id === null || labelOf.has(id) ? null : suggestions.get(id) ?? null,
@@ -551,24 +721,34 @@ export function foldUpiRevenueWithCredits(input: UpiFoldInput): { fold: UpiReven
     const sum = (f: (r: UpiRevenueRow) => number) => g.subs.reduce((s, r) => s + f(r), 0);
     const rs = sum((r) => r.rupees);
     const union = (f: (r: UpiRevenueRow) => string[]) => [...new Set(g.subs.flatMap(f))].sort();
+    const rules = newRuleSums();
+    for (const r of g.subs) if (r.byRule) addRules(rules, r.byRule);
     top.push({
-      key: upiLabelKey(label), id: null, kind: 'label', tag: label, label, suggestedLabel: null,
+      key: upiLabelKey(label), id: null, kind: 'label', byRule: rules, tag: label, label, suggestedLabel: null,
       rupees: rs, payers: g.payers.size, credits: sum((r) => r.credits), nameRupees: sum((r) => r.nameRupees), nameCredits: sum((r) => r.nameCredits),
       share: share(rs), qrClients: union((r) => r.qrClients), gpayClients: union((r) => r.gpayClients), upis: [...g.subs].sort(byRs),
     });
   }
   if (laxmi.credits > 0) {
     top.push({
-      key: UPI_LAXMI_KEY, id: null, kind: 'laxmi', tag: null, label: null, suggestedLabel: null, rupees: laxmi.rupees, payers: laxmi.payers.size,
+      key: UPI_LAXMI_KEY, id: null, kind: 'laxmi', byRule: newRuleSums(), tag: null, label: null, suggestedLabel: null, rupees: laxmi.rupees, payers: laxmi.payers.size,
       credits: laxmi.credits, nameRupees: 0, nameCredits: 0, share: share(laxmi.rupees), qrClients: [], gpayClients: [],
     });
   }
-  const tail = (r: UpiRevenueRow) => (r.kind === 'other' ? 2 : r.kind === 'laxmi' ? 1 : 0);
+  if (noUpi.credits > 0) {
+    top.push({
+      key: UPI_NOUPI_KEY, id: null, kind: 'other', reason: 'no_upi', byRule: newRuleSums(), tag: null, label: null, suggestedLabel: null, rupees: noUpi.rupees,
+      payers: noUpi.payers.size, credits: noUpi.credits, nameRupees: 0, nameCredits: 0, share: share(noUpi.rupees), qrClients: [], gpayClients: [],
+    });
+  }
+  // Laxmi, then other (foreign id), then "UPI not shown" last.
+  const tail = (r: UpiRevenueRow) => (r.reason === 'no_upi' ? 3 : r.kind === 'other' ? 2 : r.kind === 'laxmi' ? 1 : 0);
   top.sort((x, y) => tail(x) - tail(y) || byRs(x, y));
   const fold: UpiRevenueFold = {
     rows: top,
     total: { rupees, payers: allPayers.size, credits },
     nameMatched,
+    byRule,
     excluded,
     idsWithCredits,
   };
@@ -588,6 +768,8 @@ export interface UpiRevenueItem {
   /** The credited ₹ this row counts (creditAmount, else amount). */
   rupees: number;
   match: 'id' | 'name' | 'none';
+  /** The rule that placed it (header: Rules); null on the other, noupi and laxmi rows. */
+  rule: UpiRule | null;
   /** The payee id read, masked ("****3302@fbpe"); null when none was read. */
   payeeUpi: string | null;
   /** Initials of our banking name read (RL, GC…); null when none of ours was read. */
@@ -615,7 +797,7 @@ const iso = (v: unknown): string | null => {
 export function upiRowItems(credits: UpiCountedCredit[], key: string, hosts: Map<string, string> = new Map()): UpiRevenueItem[] {
   return credits
     .filter((c) => c.key === key || c.row === key)
-    .map(({ proof: r, rupees, match, idOurs }) => {
+    .map(({ proof: r, rupees, match, rule, idOurs }) => {
       const read = normUpi(r.payeeUpiId);
       const tel = Number(r.telegramMsgId);
       return {
@@ -628,6 +810,7 @@ export function upiRowItems(credits: UpiCountedCredit[], key: string, hosts: Map
         createdAt: iso(r.createdAt),
         rupees,
         match,
+        rule,
         payeeUpi: read ? maskUpi(read) : null,
         payeeTag: bankingTag(r.payeeName),
         payeeNameRead: String(r.payeeName ?? '').trim() !== '',

@@ -3165,7 +3165,8 @@ export class MonitorService implements OnModuleInit, OnModuleDestroy {
       noProof: snap.unmatched,
       notes: [
         'Same credits as the revenue cards (Postgres payment_event_owner): excludes voided payments, every credit of chats marked fake, and any credit of ₹1,000 or more.',
-        "Name-matched: no UPI id read, so the banking name read picks the id (the client's qrId, else gpayId, on that account; else the account's one id).",
+        "Name-matched: no UPI id of ours read, so the banking name read picks the id: the client's QR at payment time (read from its own receipts that day), else its qrId, else its gpayId, carrying that name; else the chat's last earlier receipt with the same name; else the one id the name is configured on. byRule splits each row by rule.",
+        'UPI not shown: no UPI id read and no rule placed the credit. Other: an id read that is not ours.',
         ...(snap.labelsFailed ? [UPI_LABELS_FAILED_NOTE] : []),
       ],
     };
@@ -3217,9 +3218,9 @@ export class MonitorService implements OnModuleInit, OnModuleDestroy {
             this.mongoFind('paymentProofs', { servedAt: { $gte: new Date(istDayStart(from7)), $lt: end } }, UPI_PROOF_PROJECTION, 'mongo.paymentProofs_upi', timings),
             this.mongoFind('upi-ids', {}, {}, 'mongo.upiIds', timings),
             this.mongoFind('clients', {}, { clientId: 1, qrId: 1, gpayId: 1, repl: 1 }, 'mongo.clients_upi', timings),
-            // Owner labels of ids ({ upiId, label }); missing collection = no rows = one row per id as before. A failed
+            // Owner labels and configured name tags of ids ({ upiId, label, names }); missing collection = no rows = one row per id as before. A failed
             // read is the same: one row per id (totals unchanged), never a failed table.
-            this.mongoFind('upi-labels', {}, { upiId: 1, label: 1 }, 'mongo.upiLabels', timings).catch((err) => {
+            this.mongoFind('upi-labels', {}, { upiId: 1, label: 1, names: 1, since: 1 }, 'mongo.upiLabels', timings).catch((err) => {
               const msg = String((err as Error)?.message ?? err).replace(/mongodb(\+srv)?:\/\/\S+/gi, '<uri>').slice(0, 200);
               this.logger.warn(`upi-labels kind=read_failed window=${window} err=${msg}`);
               labelsFailed = true;
@@ -3246,6 +3247,9 @@ export class MonitorService implements OnModuleInit, OnModuleDestroy {
           const unlabelled = fold.rows.filter((r) => r.kind !== 'label' && r.kind !== 'laxmi' && r.kind !== 'other').length;
           const laxmiCredits = fold.rows.find((r) => r.kind === 'laxmi')?.credits ?? 0;
           this.logger.log(`upi-labels kind=fold window=${window} labels=${labels.length} labelRows=${labelRows} unlabelled=${unlabelled} laxmiCredits=${laxmiCredits}`);
+          const rules = fold.byRule ? Object.entries(fold.byRule).map(([k, v]) => `${k}=${v.credits}`).join(' ') : '';
+          const noUpi = fold.rows.find((r) => r.reason === 'no_upi')?.credits ?? 0;
+          this.logger.log(`upi-revenue kind=rules window=${window} ${rules} noupi=${noUpi}`);
           return { value: { fold, credits, hosts, labelsFailed, unmatched }, asOf, timings };
         },
         istDayStart(addDays(today, 1)),

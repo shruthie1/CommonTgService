@@ -1,5 +1,5 @@
 import { BadRequestException, NotFoundException } from '@nestjs/common';
-import { accountsOfIds, bankingTag, isLaxmiName, foldUpiRevenue, foldUpiRevenueWithCredits, knownUpiIds, mainQrIds, maskUpi, nameMatchedId, matchUpi, UPI_PROOF_PROJECTION, UpiProofRow, upiRowItems, upiRowKey } from '../monitor-upi';
+import { accountsOfIds, bankingTag, isLaxmiName, foldUpiRevenue, foldUpiRevenueWithCredits, idNamesOf, knownUpiIds, mainQrIds, maskUpi, matchUpi, namesOfIds, seenReceipts, UPI_PROOF_PROJECTION, UPI_RULES, UpiProofRow, upiRowItems, upiRowKey } from '../monitor-upi';
 import { parseUpiRowKey, parseUpiWindow } from '../monitor.controller';
 import { MonitorService } from '../monitor.service';
 import { revenueBy, toCredit } from '../monitor-merge';
@@ -144,14 +144,15 @@ describe('foldUpiRevenue', () => {
   const out = foldUpiRevenue({ proofs, fakeChats: new Set(['fake']), upiDocs, clients });
   const row = (id: string | null) => out.rows.find((r) => r.id === id)!;
 
-  it('one row per id, ids of the same account apart, sorted by ₹ desc, other last', () => {
-    expect(out.rows.map((r) => [r.id, r.rupees])).toEqual([
+  it('one row per id, ids of the same account apart, sorted by ₹ desc, other then "UPI not shown" last', () => {
+    expect(out.rows.map((r) => [r.id ?? r.key, r.rupees])).toEqual([
       ['****2345@fbpe', 350],
       ['****gh9q@paytm', 300],
       ['****ores@airtel (6 ch)', 75],
       ['****ores@airtel (13 ch)', 25],
       ['****9999@ptys', 0],
-      [null, 110],
+      ['other', 10],
+      ['noupi', 100],
     ]);
   });
 
@@ -161,7 +162,9 @@ describe('foldUpiRevenue', () => {
     expect(row('****ores@airtel (6 ch)')).toMatchObject({ kind: 'gpay', tag: null, gpayClients: ['c2', 'c3'] });
     // A "LAKSHMI STORES" read on a gpay-only id gives no tag (noisy on low-count gpay ids, owner 2026-11-22).
     expect(row('****ores@airtel (13 ch)')).toMatchObject({ kind: 'gpay', tag: null, gpayClients: ['c1'] });
-    expect(row(null)).toMatchObject({ kind: 'other', tag: null, credits: 3, payers: 3, qrClients: [], gpayClients: [] });
+    expect(row(null)).toMatchObject({ key: 'other', kind: 'other', reason: 'foreign', tag: null, credits: 1, payers: 1, qrClients: [], gpayClients: [] });
+    // No id read, nothing matched (RG read once: no name for any id yet; no name at all).
+    expect(out.rows.find((r) => r.key === 'noupi')).toMatchObject({ kind: 'other', reason: 'no_upi', id: null, credits: 2, payers: 2, nameRupees: 0 });
   });
 
   it('total equals the sum of rows; exclusions follow the owner revenue rules', () => {
@@ -228,16 +231,6 @@ describe('name match: credits with no id read go to an id of the banking name re
     expect(accountsOfIds(seen(RG1, 'Reddy Girl', 1), knownIds).has(RG1)).toBe(false); // one read is not enough
   });
 
-  it("picks the client's qrId, else its gpayId, on the account; else the account's only id; else null", () => {
-    expect(nameMatchedId('GC', cl[0], accounts)).toBe(GC1);
-    expect(nameMatchedId('GC', cl[1], accounts)).toBe(GC2);
-    expect(nameMatchedId('GC', cl[2], accounts)).toBe(GC2); // qrId is RG, gpayId is GC
-    expect(nameMatchedId('RG', cl[0], accounts)).toBe(RG1); // RG has one id
-    expect(nameMatchedId('GC', cl[3], accounts)).toBeNull(); // two GC ids, client on neither
-    expect(nameMatchedId('LS', undefined, accounts)).toBeNull();
-    expect(nameMatchedId('RL', cl[3], accounts)).toBeNull(); // RL has no id with an account
-  });
-
   const today: UpiProofRow[] = [
     p({ chatId: 't1', clientId: 'onGc1', payeeUpiId: null, payeeName: 'Girls Community', creditAmount: 100 }),
     p({ chatId: 't2', clientId: 'onGc2', payeeUpiId: undefined, payeeName: 'Girls Community', creditAmount: 50 }),
@@ -249,12 +242,14 @@ describe('name match: credits with no id read go to an id of the banking name re
   const out = foldUpiRevenue({ proofs: today, accountProofs: [...history, ...today], fakeChats: new Set(), upiDocs: docs, clients: cl });
   const row = (id: string | null) => out.rows.find((r) => r.id === id)!;
 
-  it('GC client on 68em -> 68em, GC client on sx4o -> sx4o, ambiguous and no name stay Other; total unchanged', () => {
+  it('GC client on 68em -> 68em, GC client on sx4o -> sx4o; no client id carries the name, or no name: not placed; total unchanged', () => {
     expect(row(maskUpi(GC1))).toMatchObject({ rupees: 300, credits: 2, nameRupees: 100, nameCredits: 1 });
     expect(row(maskUpi(GC2))).toMatchObject({ rupees: 50, credits: 1, nameRupees: 50, nameCredits: 1 });
-    expect(row(maskUpi(RG1))).toMatchObject({ rupees: 20, nameRupees: 20, nameCredits: 1 }); // foreign id read, RG name
-    expect(row(null)).toMatchObject({ kind: 'other', rupees: 70, credits: 2, nameRupees: 0, nameCredits: 0 });
-    expect(out.nameMatched).toEqual({ rupees: 170, credits: 3 });
+    // Foreign id read with the RG name: RG1 is the only RG id, but a learned name alone never decides (owner 2026-12-28).
+    expect(row(maskUpi(RG1))).toMatchObject({ rupees: 0, nameRupees: 0 });
+    expect(row(null)).toMatchObject({ kind: 'other', reason: 'foreign', rupees: 20, credits: 1, nameRupees: 0, nameCredits: 0 });
+    expect(out.rows.find((r) => r.key === 'noupi')).toMatchObject({ kind: 'other', reason: 'no_upi', rupees: 70, credits: 2 });
+    expect(out.nameMatched).toEqual({ rupees: 150, credits: 2 });
     expect(out.total.rupees).toBe(440);
     expect(out.rows.reduce((a, r) => a + r.rupees, 0)).toBe(out.total.rupees);
   });
@@ -409,11 +404,14 @@ describe('drill-down: the credits of each row (GET /monitor/upi-revenue/items)',
     expect(items.map((i) => [i.chatId, i.match, i.rupees])).toEqual([['b', 'id', 100], ['c', 'name', 50], ['a', 'id', 200]]);
     expect(items[2]).toMatchObject({ proofId: 'c1-a-1', telegramMsgId: 1, payeeUpi: '****2345@fbpe', payeeTag: 'RL', payeeNameRead: true, legacy: false, clientHost: 'https://c1.example', servedAt: t(1).toISOString() });
     expect(items[1]).toMatchObject({ payeeUpi: null, legacy: true, telegramMsgId: null });
-    const other = fold.rows.find((r) => r.kind === 'other')!;
-    expect(other.key).toBe('other');
+    const other = fold.rows.find((r) => r.key === 'other')!;
+    expect(other).toMatchObject({ kind: 'other', reason: 'foreign' });
     const o = upiRowItems(credits, 'other');
-    expect(o.map((i) => [i.chatId, i.match, i.payeeUpi, i.payeeTag, i.payeeNameRead])).toEqual([['f', 'none', null, null, false], ['e', 'none', '****9876@ybl', null, true]]);
+    expect(o.map((i) => [i.chatId, i.match, i.rule, i.payeeUpi, i.payeeTag, i.payeeNameRead])).toEqual([['e', 'none', null, '****9876@ybl', null, true]]);
     expect(o.reduce((s, i) => s + i.rupees, 0)).toBe(other.rupees);
+    const n = upiRowItems(credits, 'noupi');
+    expect(n.map((i) => [i.chatId, i.match, i.rule, i.payeeUpi, i.payeeNameRead])).toEqual([['f', 'none', null, null, false]]);
+    expect(items.map((i) => i.rule)).toEqual(['id', 'qr', 'id']);
   });
 
   it('items never carry a full id or a payee name; keys are stable and not the id', () => {
@@ -750,5 +748,226 @@ describe('owner 2026-12-20: the UPI table and the revenue cards read one source'
     const { proofs, pg } = fixture();
     const res: any = await svcOf(proofs, pg).upiRevenue('today');
     expect(res.rows.find((r: any) => r.id === '****gh9q@paytm')).toMatchObject({ rupees: 50, credits: 1, payers: 1 });
+  });
+});
+
+describe('owner 2026-12-28: id rules for credits with no id of ours read (id, qr, gpay, chat, configured)', () => {
+  // Made-up ids: two LS QRs, one GC QR, one id named only by config, one id with no name.
+  const LSA = 'paytmqr9990001lsaaaa1111@paytm';
+  const LSB = 'paytmqr9990002lsbbbb2222@ptys';
+  const GCX = 'paytmqr9990003gcxxxx3333@paytm';
+  const CFG = 'fakecfg4444@yesbank';
+  const NONAME = 'nonamed5555@jio';
+  const docs = [{ qrId: LSA, qrId1: LSB, qrId2: GCX, paytm1: CFG, gpay: NONAME }];
+  const cl = [
+    { clientId: 'swap', qrId: LSB, gpayId: NONAME }, // on LSA until day 4, LSB now
+    { clientId: 'quiet', qrId: LSA, gpayId: null },
+    { clientId: 'gp', qrId: GCX, gpayId: LSB },
+    { clientId: 'none', qrId: NONAME, gpayId: null },
+  ];
+  const D = 86_400_000;
+  const at = (day: number, hour = 0) => new Date(Date.UTC(2026, 11, 10, 6) + day * D + hour * 3_600_000);
+  let n = 0;
+  const rc = (clientId: string, id: string | null, name: string | null, day: number, hour = 0, chatId = `r${n++}`) =>
+    p({ chatId, clientId, payeeUpiId: id, payeeName: name, creditAmount: 10, servedAt: at(day, hour), proofId: `pr${n++}` });
+  const names = [
+    ...[0, 1, 2, 3].map((h) => rc('hist', LSA, 'Lakshmi Stores', 0, h)),
+    ...[0, 1, 2].map((h) => rc('hist', LSB, 'LAKSHMI STORES', 0, h)),
+    ...[0, 1, 2].map((h) => rc('hist', GCX, 'Girls Community', 0, h)),
+  ];
+  const swapReads = [...[0, 1, 2].map((h) => rc('swap', LSA, 'Lakshmi Stores', 1, h)), ...[0, 1, 2].map((h) => rc('swap', LSB, 'Lakshmi Stores', 4, h))];
+  const chatReads = [
+    rc('none', LSB, 'Lakshmi Stores', 2, 0, 'ch1'), // earlier receipt of ch1
+    rc('none', LSB, 'Lakshmi Stores', 9, 0, 'ch2'), // LATER receipt of ch2 (2 days after its credit)
+    rc('quiet', LSB, 'Lakshmi Stores', 2, 0, 'ch3'),
+    rc('gp', LSA, 'Lakshmi Stores', 2, 0, 'ch4'),
+    rc('none', LSA, 'Shetty Saikumar', 2, 0, 'ch5'),
+  ];
+  const credit = (chatId: string, clientId: string, name: string | null, day: number, hour: number, amount: number, id: string | null = null) =>
+    p({ chatId, clientId, payeeUpiId: id, payeeName: name, creditAmount: amount, servedAt: at(day, hour), proofId: `c-${chatId}` });
+  const credits = [
+    credit('sw1', 'swap', 'Lakshmi Stores', 1, 3, 101), // swap client, before its move: LSA
+    credit('sw4', 'swap', 'Lakshmi Stores', 4, 3, 102), // after its move: LSB
+    credit('q1', 'quiet', 'Lakshmi Stores', 5, 5, 103), // no own receipts near: current qrId LSA
+    credit('g1', 'gp', 'Lakshmi Stores', 6, 0, 104), // qrId is GC: gpayId LSB
+    credit('ch1', 'none', 'Lakshmi Stores', 5, 0, 105), // client ids carry no LS: ch1's earlier receipt -> LSB
+    credit('ch2', 'none', 'Lakshmi Stores', 7, 0, 106), // ch2 only has a LATER receipt: not placed
+    credit('ch3', 'quiet', 'Lakshmi Stores', 5, 0, 107), // qr (LSA) before chat (LSB)
+    credit('ch4', 'gp', 'Lakshmi Stores', 5, 0, 108), // gpay (LSB) before chat (LSA)
+    credit('ch5', 'none', 'SHETTY SAI KUMAR', 5, 0, 109), // chat (LSA) before configured (CFG)
+    credit('ss', 'none', 'Shetty Sai Kumar', 5, 0, 110), // configured: SS is on CFG only
+    credit('gcx', 'none', 'Girls Community', 5, 0, 111), // GC learned on GCX only: never a guess
+    credit('rd', 'quiet', 'Ravva Lakshmi', 5, 0, 112), // RL on no id: not placed
+    credit('idwins', 'quiet', 'Lakshmi Stores', 9, 0, 113, LSB), // id read: id rule, whatever the client QR (4 days after q1)
+    credit('frg', 'none', 'Lakshmi Stores', 5, 0, 114, 'stranger1234@ybl'), // foreign id read, nothing placed: other
+    credit('lx', 'quiet', 'Ravva Laxmi', 5, 0, 115), // Laxmi: the laxmi row
+  ];
+  const labels = [{ upiId: CFG, label: 'BPLS', names: ['SS', ' ss ', 'not a tag!', 7] }];
+  const input = { proofs: credits, accountProofs: [...names, ...swapReads, ...chatReads, ...credits], fakeChats: new Set<string>(), upiDocs: docs, clients: cl, labels };
+  const { fold, credits: counted } = foldUpiRevenueWithCredits(input);
+  const of = (chat: string) => counted.find((c) => c.proof.chatId === chat)!;
+  const keyOf = (id: string) => upiRowKey(id.toLowerCase());
+
+  it('rule 0 id: the id read wins over every other rule', () => {
+    expect(of('idwins')).toMatchObject({ key: keyOf(LSB), match: 'id', rule: 'id' });
+  });
+
+  it("rule 1 qr: a client that moved ids mid-window gets the id its own receipts showed then, not today's qrId", () => {
+    expect(of('sw1')).toMatchObject({ key: keyOf(LSA), match: 'name', rule: 'qr' });
+    expect(of('sw4')).toMatchObject({ key: keyOf(LSB), match: 'name', rule: 'qr' });
+  });
+
+  it('rule 1 qr falls back to the current qrId when the client has no receipts near the credit', () => {
+    expect(of('q1')).toMatchObject({ key: keyOf(LSA), rule: 'qr' });
+  });
+
+  it('rule 2 gpay: the client QR carries another name, its gpayId carries this one', () => {
+    expect(of('g1')).toMatchObject({ key: keyOf(LSB), match: 'name', rule: 'gpay' });
+  });
+
+  it("rule 3 chat: the chat's last earlier receipt with the same name; a later receipt is never used for an earlier payment", () => {
+    expect(of('ch1')).toMatchObject({ key: keyOf(LSB), match: 'name', rule: 'chat' });
+    expect(of('ch2')).toMatchObject({ key: 'noupi', row: 'noupi', match: 'none', rule: null });
+  });
+
+  it('rule 4 configured: a name configured on exactly one id; "SHETTY SAI KUMAR" reads as SS', () => {
+    expect(bankingTag('SHETTY SAI KUMAR')).toBe('SS');
+    expect(of('ss')).toMatchObject({ key: keyOf(CFG), row: 'lBPLS', match: 'name', rule: 'configured' });
+  });
+
+  it('rule order: qr before chat, gpay before chat, chat before configured', () => {
+    expect(of('ch3')).toMatchObject({ key: keyOf(LSA), rule: 'qr' });
+    expect(of('ch4')).toMatchObject({ key: keyOf(LSB), rule: 'gpay' });
+    expect(of('ch5')).toMatchObject({ key: keyOf(LSA), rule: 'chat' });
+  });
+
+  it('no guess from a learned name only one id has; a configured name also on a learned id is not unique', () => {
+    expect(of('gcx')).toMatchObject({ key: 'noupi', rule: null });
+    expect(of('rd')).toMatchObject({ key: 'noupi', rule: null });
+    const both = foldUpiRevenueWithCredits({ ...input, labels: [{ upiId: CFG, label: 'BPLS', names: ['LS', 'SS'] }] });
+    const ch2 = both.credits.find((c) => c.proof.chatId === 'ch2')!;
+    expect(ch2).toMatchObject({ key: 'noupi', rule: null }); // LS is configured on CFG and learned on LSA and LSB
+  });
+
+  it('"UPI not shown" (no id read) and other (a foreign id read) are two other rows; Laxmi stays on its row', () => {
+    expect(of('frg')).toMatchObject({ key: 'other', match: 'none', rule: null });
+    expect(of('lx')).toMatchObject({ key: 'laxmi', match: 'none', rule: null });
+    expect(fold.rows.find((r) => r.key === 'other')).toMatchObject({ kind: 'other', reason: 'foreign', rupees: 114, credits: 1 });
+    expect(fold.rows.find((r) => r.key === 'noupi')).toMatchObject({ kind: 'other', reason: 'no_upi', id: null, rupees: 106 + 111 + 112, credits: 3 });
+    expect(fold.rows.find((r) => r.key === 'laxmi')).toMatchObject({ rupees: 115, credits: 1 });
+    expect(fold.rows.slice(-3).map((r) => r.key)).toEqual(['laxmi', 'other', 'noupi']);
+    expect(parseUpiRowKey('noupi')).toBe('noupi');
+    expect(counted.every((c) => ['id', 'name', 'none'].includes(c.match) && (c.match === 'name') === (c.rule !== null && c.rule !== 'id'))).toBe(true);
+  });
+
+  it('totals unchanged: every credit counted once, rows sum to the total, byRule sums to the placed credits', () => {
+    const sum = credits.reduce((s, c) => s + Number(c.creditAmount), 0);
+    expect(fold.total).toEqual({ rupees: sum, payers: credits.length, credits: credits.length });
+    expect(fold.rows.reduce((s, r) => s + r.rupees, 0)).toBe(sum);
+    expect(fold.rows.reduce((s, r) => s + r.credits, 0)).toBe(credits.length);
+    expect(foldUpiRevenue({ ...input, labels: [] }).total).toEqual(fold.total);
+    const placed = UPI_RULES.reduce((s, k) => s + fold.byRule![k].rupees, 0);
+    expect(placed).toBe(sum - 114 - 115 - (106 + 111 + 112));
+    expect(fold.byRule).toMatchObject({ id: { credits: 1 }, qr: { credits: 4 }, gpay: { credits: 2 }, chat: { credits: 2 }, configured: { credits: 1 } });
+    expect(fold.nameMatched.credits).toBe(9);
+  });
+
+  it('drill-down items agree with their row: ₹, credits, payers, name part and every rule', () => {
+    const rows = [...fold.rows, ...fold.rows.flatMap((r) => r.upis ?? [])];
+    for (const row of rows) {
+      const items = upiRowItems(counted, row.key);
+      expect(items.reduce((s, i) => s + i.rupees, 0)).toBe(row.rupees);
+      expect(items).toHaveLength(row.credits);
+      expect(new Set(items.map((i) => i.chatId)).size).toBe(row.payers);
+      expect(items.filter((i) => i.match === 'name').reduce((s, i) => s + i.rupees, 0)).toBe(row.nameRupees);
+      for (const k of UPI_RULES) {
+        const mine = items.filter((i) => i.rule === k);
+        expect([k, mine.reduce((s, i) => s + i.rupees, 0), mine.length]).toEqual([k, row.byRule![k].rupees, row.byRule![k].credits]);
+      }
+    }
+    const lsa = fold.rows.find((r) => r.id === maskUpi(LSA))!;
+    expect(lsa.byRule).toMatchObject({ qr: { rupees: 101 + 103 + 107, credits: 3 }, chat: { rupees: 109, credits: 1 }, id: { rupees: 0, credits: 0 } });
+  });
+});
+
+describe('owner 2026-12-28: names of an id', () => {
+  const A = 'madeupaaaa1111@paytm';
+  const B = 'madeupbbbb2222@paytm';
+  const known = knownUpiIds([{ a: A, b: B }], []);
+  const reads = (id: string, name: string, k: number) => Array.from({ length: k }, () => p({ payeeUpiId: id, payeeName: name }));
+
+  it('one misread name in five keeps the majority name (80%); three in four does not', () => {
+    const names = idNamesOf(seenReceipts([...reads(A, 'Lakshmi Stores', 4), ...reads(A, 'Girls Community', 1), ...reads(B, 'Lakshmi Stores', 3), ...reads(B, 'Reddy Girl', 1)], known), new Map());
+    expect([...names.get(A.toLowerCase())!]).toEqual(['LS']);
+    expect(names.has(B.toLowerCase())).toBe(false);
+    expect(idNamesOf(seenReceipts(reads(A, 'Lakshmi Stores', 1), known), new Map()).has(A.toLowerCase())).toBe(false); // 1 read
+  });
+
+  it('a misread name no longer drops the client QR: the credit goes to it, not to the other LS id', () => {
+    const cl = [{ clientId: 'k', qrId: A, gpayId: null }];
+    const history = [...reads(A, 'Lakshmi Stores', 4), ...reads(A, 'Girls Community', 1), ...reads(B, 'Lakshmi Stores', 2)].map((x) => ({ ...x, clientId: 'other' }));
+    const credit = p({ chatId: 'm', clientId: 'k', payeeUpiId: null, payeeName: 'Lakshmi Stores', creditAmount: 60 });
+    const { credits } = foldUpiRevenueWithCredits({ proofs: [credit], accountProofs: [...history, credit], fakeChats: new Set(), upiDocs: [{ a: A, b: B }], clients: cl });
+    expect(credits[0]).toMatchObject({ key: upiRowKey(A.toLowerCase()), rule: 'qr', match: 'name' });
+  });
+
+  it('configured names come first and replace the learned name; invalid tags are dropped', () => {
+    const configured = namesOfIds([{ upiId: A.toUpperCase(), names: ['ls', 'SS', 'bad tag', 3] }, { upiId: B, label: 'X' }, { upiId: 'noat', names: ['LS'] }]);
+    expect([...configured.entries()].map(([k, v]) => [k, [...v].sort()])).toEqual([[A.toLowerCase(), ['LS', 'SS']]]);
+    const names = idNamesOf(seenReceipts(reads(A, 'Girls Community', 5), known), configured);
+    expect([...names.get(A.toLowerCase())!].sort()).toEqual(['LS', 'SS']);
+  });
+
+  it('service: reads upi-labels names and applies the configured rule', async () => {
+    const now = new Date();
+    const data: Record<string, any[]> = {
+      paymentProofs: [{ chatId: 'z1', clientId: 'k', payeeUpiId: null, payeeName: 'SHETTY SAI KUMAR', creditAmount: 80, servedAt: now }],
+      'upi-ids': [{ a: A }],
+      'upi-labels': [{ upiId: A, label: 'BP', names: ['SS'] }],
+      clients: [{ clientId: 'k', qrId: B, gpayId: null }],
+      userData: [],
+    };
+    const reads2: any[] = [];
+    const connection = { collection: (coll: string) => ({ find: (filter: any, opts: any) => { reads2.push({ coll, opts }); return { toArray: async () => data[coll] ?? [] }; } }) };
+    const svc = new MonitorService(ledgerPg(data.paymentProofs) as any, connection as any, {} as any);
+    svc.prewarmDelayMs = -1;
+    const res: any = await svc.upiRevenue('today');
+    expect(reads2.find((r) => r.coll === 'upi-labels').opts.projection).toMatchObject({ upiId: 1, label: 1, names: 1, since: 1 });
+    expect(res.rows.find((r: any) => r.key === 'lBP')).toMatchObject({ rupees: 80, nameRupees: 80, byRule: { configured: { rupees: 80, credits: 1 } } });
+    expect(res.byRule.configured).toEqual({ rupees: 80, credits: 1 });
+    const items: any = await svc.upiRevenueItems('today', 'lBP');
+    expect(items.items.map((i: any) => [i.match, i.rule])).toEqual([['name', 'configured']]);
+  });
+});
+
+describe('upi-labels since: an id takes no rule-placed credit before it came into use', () => {
+  const OLD = 'oldls1111@paytm';
+  const NEW = 'newls2222@yesbank';
+  const start = new Date('2026-12-20T04:00:00Z');
+  const hour = (h: number) => new Date(start.getTime() + h * 3_600_000);
+  const run = (credit: Partial<UpiProofRow>, since: unknown = start) => {
+    const seen = [1, 2, 3, 4].map((h) => p({ chatId: `o${h}`, clientId: 'k', payeeUpiId: OLD, payeeName: 'Lakshmi Stores', servedAt: hour(-h) }));
+    const c = p({ chatId: 'x', payeeUpiId: null, creditAmount: 50, ...credit });
+    return foldUpiRevenueWithCredits({
+      proofs: [c], accountProofs: [...seen, c], fakeChats: new Set(), upiDocs: [{ a: OLD, b: NEW }],
+      clients: [{ clientId: 'k', qrId: NEW, gpayId: null }, { clientId: 'far', qrId: NEW, gpayId: null }],
+      labels: [{ upiId: NEW, label: 'NEW', names: ['LS', 'SS'], since }],
+    }).credits[0];
+  };
+
+  it('a credit before the start never goes to the new id by current QR or by configured name', () => {
+    expect(run({ clientId: 'far', payeeName: 'Lakshmi Stores', servedAt: hour(-30) })).toMatchObject({ key: 'noupi', rule: null });
+    expect(run({ clientId: 'other', payeeName: 'Shetty Sai Kumar', servedAt: hour(-1) })).toMatchObject({ key: 'noupi', rule: null });
+    expect(run({ clientId: 'other', payeeName: 'Shetty Sai Kumar', servedAt: hour(1) })).toMatchObject({ key: upiRowKey(NEW), rule: 'configured' });
+  });
+
+  it('right after a swap between two ids with the same name the new QR wins over the old receipts of that day', () => {
+    expect(run({ clientId: 'k', payeeName: 'Lakshmi Stores', servedAt: hour(1) })).toMatchObject({ key: upiRowKey(NEW), rule: 'qr' });
+    expect(run({ clientId: 'k', payeeName: 'Lakshmi Stores', servedAt: hour(-0.5) })).toMatchObject({ key: upiRowKey(OLD), rule: 'qr' });
+  });
+
+  it('an id read on the receipt and rows with no valid start are not limited', () => {
+    expect(run({ clientId: 'k', payeeUpiId: NEW, payeeName: 'Lakshmi Stores', servedAt: hour(-1) })).toMatchObject({ rule: 'id' });
+    expect(run({ clientId: 'far', payeeName: 'Lakshmi Stores', servedAt: hour(-30) }, 'yesterday')).toMatchObject({ key: upiRowKey(NEW), rule: 'qr' });
   });
 });
