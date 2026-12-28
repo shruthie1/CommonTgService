@@ -305,6 +305,8 @@ export const PAID_HIST_KEYS = 30;
 interface UpiRevenueSnapshot { fold: UpiRevenueFold; credits: UpiCountedCredit[]; hosts: Map<string, string>; labelsFailed: boolean; unmatched: { rupees: number; credits: number } }
 /** Note on the table and drill-down when the upi-labels read failed (the fold fell back to one row per id). */
 export const UPI_LABELS_FAILED_NOTE = 'Labels unavailable, showing one row per UPI id.';
+/** ₹ and count of drill-down items. */
+const moneyOf = (items: Array<{ rupees: number }>) => ({ rupees: items.reduce((s, i) => s + i.rupees, 0), credits: items.length });
 
 /** Max chat ids sent to the one userData username lookup per request. */
 export const PAID_ENRICH_MAX = 1000;
@@ -3153,7 +3155,8 @@ export class MonitorService implements OnModuleInit, OnModuleDestroy {
   /**
    * Credited revenue of today (IST) or the last 7 IST days incl. today, one row per owner label (its ids inside), else
    * per receiving UPI id (logic and owner rules: monitor-upi.ts). Credits: Postgres payment_event_owner, the source of
-   * the revenue cards (owner 2026-12-20). Payee read: Mongo paymentProofs by proof id (image and ocr never read), plus
+   * the revenue cards (owner 2026-12-20). Payee read: Mongo paymentProofs by proof id (image never read; of ocr only
+   * precheckText, to find our id in the receipt text, never returned or logged), plus
    * upi-ids, upi-labels, clients qrId/gpayId. Ids are masked here. Postgres or Mongo failure = 503.
    */
   async upiRevenue(window: UpiWindow) {
@@ -3165,7 +3168,7 @@ export class MonitorService implements OnModuleInit, OnModuleDestroy {
       noProof: snap.unmatched,
       notes: [
         'Same credits as the revenue cards (Postgres payment_event_owner): excludes voided payments, every credit of chats marked fake, and any credit of ₹1,000 or more.',
-        "Name-matched: no UPI id of ours read, so the banking name read picks the id: the client's QR at payment time (read from its own receipts that day), else its qrId, else its gpayId, carrying that name; else the chat's last earlier receipt with the same name; else the one id the name is configured on. byRule splits each row by rule.",
+        "Row ₹ is confirmed money: our UPI id read on the receipt (rule id) or printed in its text (rule text). likely is a guess, kept apart: no id read, so the client's QR at payment time, when that id carries the banking name read and has a label (rule qr). Row ₹ plus likely add up to the total. byRule splits each row by rule.",
         'UPI not shown: no UPI id read and no rule placed the credit. Other: an id read that is not ours.',
         ...(snap.labelsFailed ? [UPI_LABELS_FAILED_NOTE] : []),
       ],
@@ -3173,8 +3176,9 @@ export class MonitorService implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
-   * The credits that make up one row of GET /monitor/upi-revenue (row `key`), from the SAME cached fold, so they sum
-   * to the row's ₹ and credits. Masked payee id, banking-name initials only, no image / ocr. 404 on a key not in the
+   * The credits that make up one row of GET /monitor/upi-revenue (row `key`), from the SAME cached fold: `total` is the
+   * confirmed items (rule id / text) and equals the row's ₹ and credits, `likely` the guessed ones (rule qr) and equals
+   * the row's likely. Masked payee id, banking-name initials only, no image / ocr. 404 on a key not in the
    * window's rows. Usernames from userData (Mongo failure = usernames null + note).
    */
   async upiRevenueItems(window: UpiWindow, key: string) {
@@ -3190,7 +3194,8 @@ export class MonitorService implements OnModuleInit, OnModuleDestroy {
       key,
       row,
       items,
-      total: { rupees: items.reduce((s, i) => s + i.rupees, 0), credits: items.length },
+      total: moneyOf(items.filter((i) => i.rule !== 'qr')),
+      likely: moneyOf(items.filter((i) => i.rule === 'qr')),
       notes,
     };
   }
@@ -3249,7 +3254,7 @@ export class MonitorService implements OnModuleInit, OnModuleDestroy {
           this.logger.log(`upi-labels kind=fold window=${window} labels=${labels.length} labelRows=${labelRows} unlabelled=${unlabelled} laxmiCredits=${laxmiCredits}`);
           const rules = fold.byRule ? Object.entries(fold.byRule).map(([k, v]) => `${k}=${v.credits}`).join(' ') : '';
           const noUpi = fold.rows.find((r) => r.reason === 'no_upi')?.credits ?? 0;
-          this.logger.log(`upi-revenue kind=rules window=${window} ${rules} noupi=${noUpi}`);
+          this.logger.log(`upi-revenue kind=rules window=${window} ${rules} noupi=${noUpi} likelyRupees=${fold.likely.rupees}`);
           return { value: { fold, credits, hosts, labelsFailed, unmatched }, asOf, timings };
         },
         istDayStart(addDays(today, 1)),
