@@ -936,6 +936,8 @@ describe('rule text: our id in the receipt text', () => {
     expect(res.likely).toEqual({ rupees: 0, credits: 0 });
     const items: any = await svc.upiRevenueItems('today', 'lBPLS');
     expect(items.items.map((i: any) => [i.rule, i.match, i.rupees])).toEqual([['text', 'id', 150]]);
+    // The masked id found in the text is shown, not "no id read".
+    expect(items.items[0].payeeUpi).toBe('****1956@yesbankltd');
     expect(items.total).toEqual({ rupees: 150, credits: 1 });
     for (const out of [JSON.stringify(res), JSON.stringify(items), JSON.stringify(log.mock.calls)]) {
       expect(out).not.toContain('99887766');

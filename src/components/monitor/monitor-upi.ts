@@ -668,6 +668,8 @@ export interface UpiCountedCredit {
   match: 'id' | 'name' | 'none';
   /** The rule that placed it on an id; null on the other, noupi and laxmi rows. */
   rule: UpiRule | null;
+  /** Our id found in the receipt text (rule 'text' only). */
+  textId?: string;
   /** The payee id read is one of ours (matchUpi), whatever row the credit went to (Laxmi rows included). */
   idOurs: boolean;
 }
@@ -744,7 +746,7 @@ export function foldUpiRevenueWithCredits(input: UpiFoldInput): { fold: UpiReven
     if (tag) a.tags.set(tag, (a.tags.get(tag) ?? 0) + 1);
     acc.set(key, a);
     const label = key === null ? undefined : labelOf.get(key);
-    counted.push({ key: upiRowKey(key), row: label ? upiLabelKey(label) : upiRowKey(key), proof: r, rupees: amt, match: !placed ? 'none' : placed.rule === 'qr' ? 'name' : 'id', rule: placed?.rule ?? null, idOurs });
+    counted.push({ key: upiRowKey(key), row: label ? upiLabelKey(label) : upiRowKey(key), proof: r, rupees: amt, match: !placed ? 'none' : placed.rule === 'qr' ? 'name' : 'id', rule: placed?.rule ?? null, ...(placed?.rule === 'text' ? { textId: placed.id } : {}), idOurs });
   }
   for (const id of qrOf.keys()) if (!acc.has(id)) acc.set(id, newAcc());
   const share = (v: number) => (rupees > 0 ? Math.round((v / rupees) * 10_000) / 10_000 : 0);
@@ -839,7 +841,7 @@ export interface UpiRevenueItem {
   match: 'id' | 'name' | 'none';
   /** The rule that placed it (header: Rules): 'id' / 'text' confirmed, 'qr' likely; null on the other, noupi and laxmi rows. */
   rule: UpiRule | null;
-  /** The payee id read, masked ("****3302@fbpe"); null when none was read. */
+  /** The payee id read, or our id found in the receipt text (rule 'text'), masked ("****3302@fbpe"); null when none. */
   payeeUpi: string | null;
   /** Initials of our banking name read (RL, GC…); null when none of ours was read. */
   payeeTag: string | null;
@@ -866,8 +868,8 @@ const iso = (v: unknown): string | null => {
 export function upiRowItems(credits: UpiCountedCredit[], key: string, hosts: Map<string, string> = new Map()): UpiRevenueItem[] {
   return credits
     .filter((c) => c.key === key || c.row === key)
-    .map(({ proof: r, rupees, match, rule, idOurs }) => {
-      const read = normUpi(r.payeeUpiId);
+    .map(({ proof: r, rupees, match, rule, textId, idOurs }) => {
+      const read = textId ?? normUpi(r.payeeUpiId);
       const tel = Number(r.telegramMsgId);
       return {
         proofId: typeof r.proofId === 'string' && r.proofId ? r.proofId : null,
