@@ -66,6 +66,19 @@ interface UserAccessData {
 
 type JoinableChannel = (Channel | ActiveChannel) & { accessHash?: string | null };
 
+/**
+ * The only paths /sendToAll may relay to every client's tg-aut. Exact match: no prefix, no decoding,
+ * no case folding. It used to relay any caller-chosen path (e.g. exec/<cmd> ran a shell on every VM).
+ * Add an entry only for an endpoint internal code really sends.
+ */
+export const SEND_TO_ALL_ENDPOINTS: ReadonlySet<string> = new Set(['leavechannels?batchNotice=1']);
+
+export function assertSendToAllEndpoint(endpoint: unknown): asserts endpoint is string {
+  if (typeof endpoint !== 'string' || !SEND_TO_ALL_ENDPOINTS.has(endpoint)) {
+    throw new BadRequestException('endpoint not allowed');
+  }
+}
+
 @Injectable()
 export class AppService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(AppService.name);
@@ -300,6 +313,7 @@ export class AppService implements OnModuleInit, OnModuleDestroy {
   }
 
   async sendToAll(endpoint: string) {
+    assertSendToAllEndpoint(endpoint);
     const clients = await this.clientService.findAll();
     for (const client of clients) {
       const url = `${client.repl}/${endpoint}`;

@@ -89,7 +89,6 @@ const IGNORE_PATHS: (string | RegExp)[] = [
     /^\/favicon(?:$|\/)/i,
     /^\/favicon.ico(?:$|\/)/i,
     /^\/blockuserall(?:$|\/)/i,
-    /^\/sendtoall(?:$|\/)/i,
     /^\/sendtochannel(?:$|\/)/i,
     /^\/apim(?:$|\/)/i,
     '/apim',

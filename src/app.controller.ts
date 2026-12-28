@@ -10,7 +10,7 @@ import { URL } from 'url';
 import { parseError , Logger} from './utils';
 import { ClientService } from './components/clients/client.service';
 import { SetupClientQueryDto } from './components/clients/dto/setup-client.dto';
-import { AppService, VideoDetails } from './app.service';
+import { AppService, VideoDetails, assertSendToAllEndpoint } from './app.service';
 import { CloudflareCacheInterceptor } from './interceptors/cloudflare-cache.interceptor';
 import { NoCache } from './decorators/no-cache.decorator';
 import { renderStatusDashboardDocument } from './dashboard/status-dashboard.view';
@@ -430,17 +430,13 @@ export class AppController {
 
   @Get('sendToAll')
   @ApiOperation({ summary: 'Send endpoint to all clients' })
-  @ApiQuery({ name: 'query', description: 'Endpoint to send', type: String, required: true })
+  @ApiQuery({ name: 'query', description: 'Endpoint to send. Only leavechannels?batchNotice=1 is accepted', type: String, required: true })
   @ApiResponse({ description: 'Returns confirmation of endpoint sent' })
   async sendToAll(@Query('query') query: string) {
-    try {
-      const decodedEndpoint = decodeURIComponent(query);
-      this.appService.sendToAll(decodedEndpoint);
-      return `Send ${query}`;
-    } catch (e) {
-      parseError(e);
-      throw e;
-    }
+    // Exact allowlist on the value Express already decoded once; no second decode.
+    assertSendToAllEndpoint(query);
+    void this.appService.sendToAll(query).catch((e) => parseError(e, 'sendToAll dispatch failed'));
+    return `Send ${query}`;
   }
 
   @Get('joinChannelsForClients')
