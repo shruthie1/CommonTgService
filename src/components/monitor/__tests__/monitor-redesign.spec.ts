@@ -580,7 +580,7 @@ describe('P3 GET /monitor/funnel (service)', () => {
       // projection only; the cohort read filters on funnelOpenedAt alone; uploads use the chatId-prefixed key index
       const users = finds.find((f) => f.coll === 'webChatUsers')!;
       expect(Object.keys(users.filter)).toEqual(['funnelOpenedAt']);
-      expect(users.opts.projection).toEqual({ _id: 0, webUserId: 1, clientId: 1, funnelOpenedAt: 1, funnelFirstMessageAt: 1, funnelPaymentPromptAt: 1, firstShowAt: 1 });
+      expect(users.opts.projection).toEqual({ _id: 0, webUserId: 1, clientId: 1, funnelOpenedAt: 1, funnelFirstMessageAt: 1, funnelPaymentPromptAt: 1, firstShowAt: 1, telegramChatId: 1, claimedChatId: 1 });
       expect(finds.find((f) => f.coll === 'paymentProofs')!.filter.chatId).toEqual({ $regex: '^web_' });
     });
 

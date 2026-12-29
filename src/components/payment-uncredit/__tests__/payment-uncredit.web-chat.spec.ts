@@ -164,4 +164,38 @@ describe('PaymentUncreditService — web_* proof support', () => {
     expect(h.pg.query.mock.calls[1][0]).toContain('payment_unvoid(');
     expect(h.getWebUser()).toMatchObject({ totalPaid: 150, callCredits: 2 });
   });
+
+  it('identity 2026-12-29: a linked web proof (ledgerChatId) voids and unvoids its row under the Telegram chat id; Telegram userData is never read or written', async () => {
+    const now = Date.now();
+    const h = makeHarness(
+      { _id: 'w1', webChatId: 'web_u_1234', clientId: 'arpitha1', telegramChatId: '1118622422', totalPaid: 150, callCredits: 2, blocked: false },
+      {
+        _id: 'p1', proofId: 'arpitha1-web_u_1234-9002', chatId: 'web_u_1234', clientId: 'arpitha1', profile: 'arpitha1',
+        telegramMsgId: 9002, amount: 150, creditAmount: 150, servedAt: new Date(now - 60_000), createdAt: new Date(now - 60_000),
+        verdict: { outcome: 'credited' }, ledgerChatId: '1118622422',
+      },
+    );
+    const usersCol: any = (h.service as any).userDataModel.collection;
+    usersCol.updateOne = jest.fn();
+    h.pg.isEnabled.mockReturnValue(true);
+    h.pg.query.mockImplementation(async (sql: string) => (
+      sql.includes('payment_void(')
+        ? [{ status: 'voided', payment_id: '43', amount: 150, day: '2026-12-29', payers_taken: false, payers_mobile: null }]
+        : [{ status: 'unvoided', payment_id: '43', amount: 150, day: '2026-12-29', payers_given: false }]
+    ));
+    const res: any = await h.service.uncredit('arpitha1-web_u_1234-9002', { reason: 'fake', by: 'ops' }, now);
+    expect(res.postgres).toMatchObject({ status: 'voided', linked: true, paymentId: '43' });
+    expect(h.pg.query.mock.calls[0][1].slice(0, 5)).toEqual(['arpitha1-web_u_1234-9002', '1118622422', 'arpitha1', 'arpitha1', 150]);
+    expect(h.getWebUser()).toMatchObject({ totalPaid: 0, callCredits: 0 });
+    expect(usersCol.findOne).not.toHaveBeenCalled();
+    expect(usersCol.updateOne).not.toHaveBeenCalled();
+    expect(h.paymentProofs.chatChanged).toHaveBeenCalledWith('web_u_1234');
+
+    const rec: any = await h.service.recredit('arpitha1-web_u_1234-9002', { by: 'ops' }, now + 1000);
+    expect(rec.postgres).toMatchObject({ status: 'unvoided', paymentId: '43' });
+    expect(h.pg.query.mock.calls[1][0]).toContain('payment_unvoid(');
+    expect(h.pg.query.mock.calls[1][1]).toEqual(['arpitha1-web_u_1234-9002', '1118622422']);
+    expect(h.getWebUser()).toMatchObject({ totalPaid: 150, callCredits: 2 });
+    expect(usersCol.updateOne).not.toHaveBeenCalled();
+  });
 });

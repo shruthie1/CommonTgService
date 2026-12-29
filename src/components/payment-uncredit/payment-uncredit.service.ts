@@ -9,7 +9,7 @@ import { AnalyticsPgError, AnalyticsPgReader } from '../daily-analytics/analytic
 import { ChannelCategory } from '../bots/channel-category.enum';
 import { getBotsServiceInstance } from '../../utils';
 import { PaymentProofsService } from '../payment-proofs/payment-proofs.service';
-import { moneyCredited, parseProofId, proofIdOf } from '../payment-proofs/payment-proofs.classify';
+import { moneyCredited, parseProofId, proofIdOf, proofLedgerChatId } from '../payment-proofs/payment-proofs.classify';
 import { PAYMENT_PROOF_MODEL } from '../payment-proofs/schemas/payment-proof.schema';
 import { amountOf, liveCall, planRecredit, planUncredit, UserDataUndo } from './uncredit.plan';
 import {
@@ -90,6 +90,8 @@ type ProofRow = {
     reasons?: string[]; ask?: { kind?: string; reasons?: string[] }; utr?: string;
     uncredited?: UncreditJournal;
     handCredit?: HandCreditJournal;
+    /** payment_event chat_id of this credit when it differs from chatId (linked web visitor; proofLedgerChatId). */
+    ledgerChatId?: string;
 };
 
 function clean(value: unknown, max: number): string {
@@ -263,6 +265,8 @@ export class PaymentUncreditService {
             // 3. Postgres (one statement, atomic). Web chats too (owner 2026-12-20): tg-aut writes web credits to
             // payment_event (persona = the proof's profile), so their void must leave revenue like a Telegram one. A web
             // row carries mobile 'web', so payment_void takes no Telegram payer for it. Postgres off: web goes on unlinked.
+            // A linked visitor's row is booked under the Telegram chat id (proof.ledgerChatId, 2026-12-29): the void
+            // addresses that row by proof id there; Mongo stays on the web path (webChatUsers, never Telegram userData).
             if (!journal.undo.pg && isWeb && !this.pg.isEnabled()) {
                 journal.undo.pg = { status: 'no_row', linked: false, paymentId: null, day: null, payersTaken: false };
                 await this.setJournal(proof._id, { 'uncredited.undo.pg': journal.undo.pg });
@@ -272,7 +276,7 @@ export class PaymentUncreditService {
                 const pg = await this.pgCall<PgVoid>(
                     `SELECT status, payment_id::text AS payment_id, amount, day::text AS day, payers_taken, payers_mobile
                        FROM payment_void($1, $2, $3, $4, $5::integer, $6::timestamptz, $7, $8)`,
-                    [proofId, proof.chatId, proof.clientId, proof.profile, A, new Date(proof.servedAt).toISOString(), voidReason, by],
+                    [proofId, proofLedgerChatId(proof), proof.clientId, proof.profile, A, new Date(proof.servedAt).toISOString(), voidReason, by],
                 );
                 if (!pg.row) throw new StepError('postgres', pg.error ?? 'no row');
                 // One greppable line per void result (owner 2026-11-19), the unlinked fallback included: voided / already
@@ -341,7 +345,7 @@ export class PaymentUncreditService {
             this.logger.error(`uncredit ${proofId}: ${failedAt} failed: ${failure}; compensating`);
             let compensated = false;
             try {
-                await this.undoSteps(proof._id, journal, proof.chatId, proofId);
+                await this.undoSteps(proof._id, journal, proofLedgerChatId(proof), proofId);
                 await this.release(proof._id, journal);
                 compensated = true;
             } catch (e) {
@@ -388,7 +392,7 @@ export class PaymentUncreditService {
         let stats2: string = 'unchanged';
         let postgres: Record<string, unknown> = { status: before.pg ? 'skipped' : 'none' };
         try {
-            const r = await this.undoSteps(proof._id, journal, proof.chatId, proofId);
+            const r = await this.undoSteps(proof._id, journal, proofLedgerChatId(proof), proofId);
             userData = r.userData ?? userData;
             stats2 = r.stats2 ?? stats2;
             postgres = r.postgres ?? postgres;
@@ -659,7 +663,8 @@ export class PaymentUncreditService {
      * Undo what the journal holds, newest first (userData, stats2, Postgres), $unset-ing each journal key right after
      * its step so a retry resumes where it stopped. Shared by Recredit and the Uncredit compensation.
      */
-    private async undoSteps(id: unknown, journal: UncreditJournal, chatId: string, proofId: string) {
+    /** `ledgerChat` = the payment_event chat_id of the proof's credit (proofLedgerChatId). */
+    private async undoSteps(id: unknown, journal: UncreditJournal, ledgerChat: string, proofId: string) {
         const out: { userData?: { status: string; restored: string[]; skipped: string[] }; stats2?: string; postgres?: Record<string, unknown> } = {};
         const wu = journal.undo.webUser;
         if (wu) {
@@ -727,7 +732,7 @@ export class PaymentUncreditService {
             if (pg.linked) {
                 const r = await this.pgCall<PgUnvoid>(
                     `SELECT status, payment_id::text AS payment_id, amount, day::text AS day, payers_given FROM payment_unvoid($1, $2)`,
-                    [proofId, chatId],
+                    [proofId, ledgerChat],
                 );
                 if (!r.row) throw new Error(`Postgres: ${r.error}`);
                 if (r.row.status === 'fake_marked') {

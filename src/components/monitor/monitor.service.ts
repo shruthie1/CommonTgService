@@ -33,6 +33,7 @@ import {
 } from './monitor-merge';
 import { firstDays, FleetPayers, fleetPayers, payersBlock } from './monitor-payers';
 import { WebProofRow, WebUserRow, webFunnelBlock, webFunnelUnavailable } from './monitor-web-funnel';
+import { ledgerChatIdOf, webChatIdOf } from '../web-chat/web-chat.service';
 import {
   ByFamily,
   byFamily,
@@ -1004,7 +1005,9 @@ export class MonitorService implements OnModuleInit, OnModuleDestroy {
         'webChatUsers',
         // only the cohort matters (opened in the history window); one field keeps an index option simple
         { funnelOpenedAt: { $gte: since } },
-        { _id: 0, webUserId: 1, clientId: 1, funnelOpenedAt: 1, funnelFirstMessageAt: 1, funnelPaymentPromptAt: 1, firstShowAt: 1 },
+        // telegramChatId / claimedChatId: link a visitor's web credits booked under its Telegram chat id (ledgerChatIdOf;
+        // counts only, never returned)
+        { _id: 0, webUserId: 1, clientId: 1, funnelOpenedAt: 1, funnelFirstMessageAt: 1, funnelPaymentPromptAt: 1, firstShowAt: 1, telegramChatId: 1, claimedChatId: 1 },
         'mongo.web_users',
         t,
       );
@@ -1016,6 +1019,7 @@ export class MonitorService implements OnModuleInit, OnModuleDestroy {
         firstMessage: ms(r.funnelFirstMessageAt),
         paymentPrompt: ms(r.funnelPaymentPromptAt),
         firstShow: ms(r.firstShowAt),
+        tg: ((l) => (l === webChatIdOf(String(r.webUserId ?? '')) ? null : l))(ledgerChatIdOf({ webUserId: String(r.webUserId ?? ''), telegramChatId: r.telegramChatId, claimedChatId: r.claimedChatId })),
       }));
     }).then((l) => l.value);
   }

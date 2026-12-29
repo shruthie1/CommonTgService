@@ -89,6 +89,16 @@ export function moneyCredited(p: { verdict?: { outcome?: string } | null; served
     return typeof p.creditAmount === 'number' && p.creditAmount > 0;
 }
 
+/**
+ * The payment_event chat_id of a proof's credit (identity contract 2026-12-29): `ledgerChatId` when tg-aut stored one
+ * (a web proof of a visitor linked to a Telegram chat), else the proof's chatId (old rows, unlinked web, Telegram).
+ * The proof's own chatId stays the channel key: `web_` there still selects the web path.
+ */
+export function proofLedgerChatId(p: { chatId: string; ledgerChatId?: unknown }): string {
+    const v = typeof p.ledgerChatId === 'string' ? p.ledgerChatId.trim() : '';
+    return v || p.chatId;
+}
+
 /** `<clientId>-<chatId>-<telegramMsgId>`; supports numeric Telegram chatIds and `web_<id>` web-chat IDs. */
 export function parseProofId(proofId: unknown): { clientId: string; chatId: string; telegramMsgId: number } | null {
     if (typeof proofId !== 'string' || proofId.length > 160) return null;

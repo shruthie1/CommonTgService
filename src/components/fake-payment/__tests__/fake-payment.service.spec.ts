@@ -106,7 +106,7 @@ describe('FakePaymentService', () => {
     it('a failed coverage read is logged and never fails the mark', async () => {
         const warn = jest.spyOn((service as any).logger, 'warn').mockImplementation(() => undefined);
         const query = pg.query.bind(pg);
-        pg.query = async (sql: string, params: unknown[] = [], onError?: (e: any) => void) => {
+        (pg as any).query = async (sql: string, params: unknown[] = [], onError?: (e: any) => void): Promise<any> => {
             if (sql.includes('count(DISTINCT client_id)')) { onError?.({ kind: 'query', message: 'timeout' }); return undefined; }
             return query(sql, params, onError);
         };
@@ -162,7 +162,7 @@ describe('FakePaymentService', () => {
         const query = pg.query.bind(pg);
         let release!: () => void;
         const gate = new Promise<void>((r) => { release = r; });
-        pg.query = async (sql: string, params: unknown[] = [], onError?: (e: any) => void) => {
+        (pg as any).query = async (sql: string, params: unknown[] = [], onError?: (e: any) => void): Promise<any> => {
             if (sql.includes('count(DISTINCT client_id)')) await gate;
             return query(sql, params, onError);
         };
@@ -180,7 +180,7 @@ describe('FakePaymentService', () => {
     it('mark responds and notifies when the coverage read rejects; the rejection is logged as pg coverage unavailable', async () => {
         const logs = spyLogs();
         const query = pg.query.bind(pg);
-        pg.query = async (sql: string, params: unknown[] = [], onError?: (e: any) => void) => {
+        (pg as any).query = async (sql: string, params: unknown[] = [], onError?: (e: any) => void): Promise<any> => {
             if (sql.includes('count(DISTINCT client_id)')) throw new Error('pool exhausted');
             return query(sql, params, onError);
         };
@@ -201,13 +201,13 @@ describe('FakePaymentService', () => {
         await expect(service.mark('1118622422', { by: 'ops', reason: 'r' })).rejects.toBeInstanceOf(HttpException);
         pg.fail = null;
         const query = pg.query.bind(pg);
-        pg.query = async (sql: string, params: unknown[] = [], onError?: (e: any) => void) => {
+        (pg as any).query = async (sql: string, params: unknown[] = [], onError?: (e: any) => void): Promise<any> => {
             if (sql.includes('count(DISTINCT client_id)')) { onError?.({ kind: 'query', message: idErr }); return undefined; }
             return query(sql, params, onError);
         };
         await service.mark('1118622422', { by: 'ops', reason: 'r' });
         await flush();
-        pg.query = async (sql: string, params: unknown[] = [], onError?: (e: any) => void) => {
+        (pg as any).query = async (sql: string, params: unknown[] = [], onError?: (e: any) => void): Promise<any> => {
             if (sql.includes('count(DISTINCT client_id)')) throw new Error(`timeout reading chat 1118622422`);
             return query(sql, params, onError);
         };
@@ -393,7 +393,10 @@ describe('FakePaymentService', () => {
         expect(marked.mongo).toEqual({ rows: 1, newlyMarked: 1 });
         // Web chats call the same Postgres function as Telegram chats (takes effect once payment_event has web rows).
         expect(pg.calls).toEqual([{ sql: 'SELECT * FROM fake_payment_mark($1)', params: ['web_u_web_99'] }]);
-        expect(marked.postgres).toEqual({ markedNow: 3, payments: 3, amountMarked: 350, payerDays: 2, payerDaysSkipped: 0 });
+        expect(marked.postgres).toEqual({
+            markedNow: 3, payments: 3, amountMarked: 350, payerDays: 2, payerDaysSkipped: 0,
+            linkedWeb: { proofs: 0, voided: 0, already: 0, noRow: 0, ambiguous: 0, fakeMarked: 0 },
+        });
 
         const st = await service.status('web_u_web_99');
         expect(st.marked).toBe(true);
@@ -407,12 +410,86 @@ describe('FakePaymentService', () => {
             'SELECT * FROM fake_payment_unmark($1)',
         ]);
         expect(pg.calls[pg.calls.length - 1].params).toEqual(['web_u_web_99']);
-        expect((unblocked as any).postgres).toEqual({ unmarkedNow: 3, amountRestored: 350, payerDays: 2 });
+        expect((unblocked as any).postgres).toEqual({
+            unmarkedNow: 3, amountRestored: 350, payerDays: 2,
+            linkedWeb: { proofs: 0, unvoided: 0, notVoided: 0, keptOtherVoid: 0, fakeMarked: 0 },
+        });
 
         const afterDoc = await webCol.findOne({ webChatId: 'web_u_web_99' });
         expect(afterDoc?.blocked).toBe(false);
         expect(afterDoc?.fakeAttempts).toBe(0);
         expect(afterDoc?.auditLog).toHaveLength(2);
+    });
+
+    it('identity 2026-12-29: a web fake of a visitor linked to a Telegram chat voids only its web proofs\' rows; the Telegram chat, its userData and its other payments stay untouched', async () => {
+        const webCol = connection.collection('webChatUsers');
+        const proofCol = connection.collection('paymentProofs');
+        await webCol.deleteMany({});
+        await proofCol.deleteMany({});
+        await webCol.insertOne({ webUserId: 'u-link-7', webChatId: 'web_u_link_7', clientId: 'ramya1', telegramChatId: '1118622422', blocked: false });
+        const served = new Date(Date.now() - 3_600_000);
+        await proofCol.insertMany([
+            // linked web credit: booked under the Telegram chat id
+            { proofId: 'ramya1-web_u_link_7-11', chatId: 'web_u_link_7', clientId: 'ramya1', profile: 'ramya', telegramMsgId: 11, creditAmount: 100, servedAt: served, verdict: { outcome: 'credited' }, ledgerChatId: '1118622422' },
+            // old web credit: no ledgerChatId, booked under web_<id> (the chat-level mark covers it)
+            { proofId: 'ramya1-web_u_link_7-10', chatId: 'web_u_link_7', clientId: 'ramya1', profile: 'ramya', telegramMsgId: 10, creditAmount: 50, servedAt: served, verdict: { outcome: 'credited' } },
+            // already uncredited: Uncredit owns it
+            { proofId: 'ramya1-web_u_link_7-12', chatId: 'web_u_link_7', clientId: 'ramya1', profile: 'ramya', telegramMsgId: 12, creditAmount: 75, servedAt: served, verdict: { outcome: 'credited' }, ledgerChatId: '1118622422', uncredited: { state: 'done' } },
+            // the Telegram user's own proof
+            { proofId: 'ramya1-1118622422-5', chatId: '1118622422', clientId: 'ramya1', profile: 'ramya', telegramMsgId: 5, creditAmount: 150, servedAt: served, verdict: { outcome: 'credited' } },
+        ]);
+        const voidedReasons = new Map<string, string>();
+        const query = pg.query.bind(pg);
+        (pg as any).query = async (sql: string, params: unknown[] = [], onError?: (e: any) => void): Promise<any> => {
+            if (sql.includes('payment_void(')) {
+                pg.calls.push({ sql, params });
+                voidedReasons.set(String(params[0]), String(params[6]));
+                return [{ status: 'voided' }];
+            }
+            if (sql.includes('SELECT void_reason')) {
+                pg.calls.push({ sql, params });
+                const r = voidedReasons.get(String(params[1]));
+                return r === undefined ? [] : [{ void_reason: r }];
+            }
+            if (sql.includes('payment_unvoid(')) { pg.calls.push({ sql, params }); return [{ status: 'unvoided' }]; }
+            return query(sql, params, onError);
+        };
+        const before = await model.collection.find({ chatId: '1118622422' }).toArray();
+
+        const marked: any = await service.mark('web_u_link_7', { by: 'tg-chats', reason: 'edited web receipt' });
+        expect(marked.postgres.linkedWeb).toEqual({ proofs: 1, voided: 1, already: 0, noRow: 0, ambiguous: 0, fakeMarked: 0 });
+        // no chat-wide mark on the Telegram chat id: payment_event_owner would zero all its revenue
+        expect(pg.calls.filter((c) => c.sql.includes('fake_payment_mark')).map((c) => c.params)).toEqual([['web_u_link_7']]);
+        const voids = pg.calls.filter((c) => c.sql.includes('payment_void('));
+        expect(voids.map((c) => c.params.slice(0, 5))).toEqual([['ramya1-web_u_link_7-11', '1118622422', 'ramya1', 'ramya', 100]]);
+        expect(String(voids[0].params[6])).toBe('web fake: edited web receipt');
+        // Telegram userData rows unchanged (no fakePaymentAt, payAmount, canReply)
+        expect(await model.collection.find({ chatId: '1118622422' }).toArray()).toEqual(before);
+        expect((await webCol.findOne({ webChatId: 'web_u_link_7' }))?.blocked).toBe(true);
+
+        const unmarked: any = await service.unmark('web_u_link_7', { by: 'tg-chats', reason: 'false positive' });
+        expect(unmarked.postgres.linkedWeb).toEqual({ proofs: 1, unvoided: 1, notVoided: 0, keptOtherVoid: 0, fakeMarked: 0 });
+        expect(pg.calls.filter((c) => c.sql.includes('payment_unvoid(')).map((c) => c.params)).toEqual([['ramya1-web_u_link_7-11', '1118622422']]);
+        expect(pg.calls.filter((c) => c.sql.includes('fake_payment_unmark')).map((c) => c.params)).toEqual([['web_u_link_7']]);
+        expect(await model.collection.find({ chatId: '1118622422' }).toArray()).toEqual(before);
+    });
+
+    it('identity 2026-12-29: a web unmark never unvoids a linked row voided for another reason', async () => {
+        const webCol = connection.collection('webChatUsers');
+        const proofCol = connection.collection('paymentProofs');
+        await webCol.deleteMany({});
+        await proofCol.deleteMany({});
+        await webCol.insertOne({ webUserId: 'u-link-8', webChatId: 'web_u_link_8', clientId: 'ramya1', telegramChatId: '1118622422', blocked: true, blockedBy: 'ops' });
+        await proofCol.insertOne({ proofId: 'ramya1-web_u_link_8-3', chatId: 'web_u_link_8', clientId: 'ramya1', profile: 'ramya', telegramMsgId: 3, creditAmount: 60, servedAt: new Date(), verdict: { outcome: 'credited' }, ledgerChatId: '1118622422' });
+        const query = pg.query.bind(pg);
+        (pg as any).query = async (sql: string, params: unknown[] = [], onError?: (e: any) => void): Promise<any> => {
+            if (sql.includes('SELECT void_reason')) { pg.calls.push({ sql, params }); return [{ void_reason: 'manual fix' }]; }
+            if (sql.includes('payment_unvoid(')) { pg.calls.push({ sql, params }); return [{ status: 'unvoided' }]; }
+            return query(sql, params, onError);
+        };
+        const res: any = await service.unmark('web_u_link_8', { by: 'ops', reason: 'ok' });
+        expect(res.postgres.linkedWeb).toEqual({ proofs: 1, unvoided: 0, notVoided: 0, keptOtherVoid: 1, fakeMarked: 0 });
+        expect(pg.calls.some((c) => c.sql.includes('payment_unvoid('))).toBe(false);
     });
 
     it('web_<id>: the proof gate never takes over an operator block, and cannot unblock it (409); an operator re-block takes over', async () => {

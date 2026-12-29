@@ -93,6 +93,27 @@ export class WebChatUser {
   // First successful consume-credit (a paid show was played). Written by the server, never by the browser.
   @Prop({ type: Date })
   firstShowAt?: Date;
+
+  // PROVEN linked Telegram chat (tg-aut writes it: #code claim or the ?c= reverse link, 2026-12-29). When set, tg-aut books
+  // new web payments in payment_event under this chat id (mobile stays 'web'). Server-side only: no CMS response
+  // returns these fields, and logs mask the chat id to the last 4.
+  @Prop({ trim: true })
+  telegramChatId?: string;
+
+  @Prop({ type: Date })
+  telegramLinkedAt?: Date;
+
+  @Prop({ type: Date })
+  transcriptGrantedAt?: Date;
+
+  // UNPROVEN chat id the browser sent through tg-aut POST /web-chat/link-chat (#tg=<chatId>, amendment 1, 2026-12-29).
+  // tg-aut writes it only after checking this client's userData has the chat; the latest claim wins. Used only for the
+  // ledger chat id, Telegram->web blocks and reports, never for transcripts or credits. Never in a CMS response.
+  @Prop({ trim: true })
+  claimedChatId?: string;
+
+  @Prop({ type: Date })
+  claimedChatIdAt?: Date;
 }
 
 export const WebChatUserSchema = SchemaFactory.createForClass(WebChatUser);

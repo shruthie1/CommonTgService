@@ -7,7 +7,9 @@ import { ChannelCategory } from '../bots/channel-category.enum';
 import { getBotsServiceInstance } from '../../utils';
 import { maskDigitRuns } from '../../utils/redact-secrets';
 import { PaymentProofsService } from '../payment-proofs/payment-proofs.service';
-import { parseProofId } from '../payment-proofs/payment-proofs.classify';
+import { moneyCredited, parseProofId, proofIdOf, proofLedgerChatId } from '../payment-proofs/payment-proofs.classify';
+import { PAYMENT_PROOF_COLLECTION } from '../payment-proofs/schemas/payment-proof.schema';
+import { amountOf } from '../payment-uncredit/uncredit.plan';
 import { FakePaymentHistoryEntry } from '../payment-proofs/payment-proofs.views';
 import { isWebChatFake, isWebChatId, WEB_CHAT_ID_RE, WEB_CHAT_USERS } from './web-fake';
 
@@ -77,6 +79,19 @@ const ROW_PROJECTION = {
     fakePaymentBy: 1, fakePaymentReason: 1, fakePaymentPrev: 1, fakePaymentProofIds: 1, fakePaymentHistory: 1,
 };
 
+/**
+ * Web fake of a visitor linked to a Telegram chat (identity contract 2026-12-29): tg-aut books the visitor's new web
+ * payments under the Telegram chat id. A chat-wide fake_payment_mark on that id would zero the Telegram user's whole
+ * revenue (payment_event_owner) for a stranger's forwarded link, so the web mark voids only the web proofs' own rows
+ * (payment_void by proof id, this reason prefix) and the unmark unvoids only rows carrying the prefix.
+ */
+export const WEB_FAKE_VOID_PREFIX = 'web fake';
+
+export interface LinkedWebVoids { proofs: number; voided: number; already: number; noRow: number; ambiguous: number; fakeMarked: number }
+export interface LinkedWebUnvoids { proofs: number; unvoided: number; notVoided: number; keptOtherVoid: number; fakeMarked: number }
+
+type LinkedWebProof = { proofId?: string; chatId: string; clientId: string; profile: string; telegramMsgId: number; amount?: number; creditAmount?: number; servedAt?: Date; verdict?: { outcome?: string }; ledgerChatId?: string };
+
 function clean(value: unknown, max: number): string {
     return typeof value === 'string' ? value.trim().slice(0, max) : '';
 }
@@ -126,6 +141,78 @@ export class FakePaymentService {
 
     private isWebChatId(chatId: string): boolean {
         return isWebChatId(chatId);
+    }
+
+    /**
+     * Credited web proofs of this web chat whose payment_event row is booked under another chat id (linked visitor).
+     * Proofs an Uncredit journal holds are left to Uncredit / Recredit.
+     */
+    private async linkedWebProofs(webChatId: string): Promise<LinkedWebProof[]> {
+        if (typeof this.userDataModel.db?.collection !== 'function') return [];
+        const rows = await this.userDataModel.db.collection(PAYMENT_PROOF_COLLECTION).find(
+            { chatId: webChatId, ledgerChatId: { $exists: true, $nin: [null, '', webChatId] }, uncredited: { $exists: false } },
+            { projection: { proofId: 1, chatId: 1, clientId: 1, profile: 1, telegramMsgId: 1, amount: 1, creditAmount: 1, servedAt: 1, verdict: 1, ledgerChatId: 1 } },
+        ).toArray() as unknown as LinkedWebProof[];
+        return rows.filter((p) => moneyCredited(p) && !!p.servedAt && amountOf(p.creditAmount ?? p.amount) > 0
+            && proofLedgerChatId(p) !== webChatId);
+    }
+
+    private linkedWebFailed(action: 'mark' | 'unmark', chatId: string, by: string, reason: string, error: string | undefined): never {
+        this.logger.error(`fake-payment ${action} ${FakePaymentService.masked(chatId)}: linked web proofs, Postgres failed: ${maskDigitRuns(error)}`);
+        this.notify('error', `Fake payment ${action}: Postgres FAILED on linked web payments (repeat the ${action})`, chatId, by, reason, [
+            { label: 'Postgres error', value: String(error) },
+        ]);
+        throw new HttpException(
+            { message: `Mongo and chat-level Postgres done; linked web payments failed. Repeat the ${action}.`, chatId, postgresError: error },
+            HttpStatus.BAD_GATEWAY,
+        );
+    }
+
+    /** Web mark, linked visitor: void each credited web proof's own payment_event row (never the Telegram chat's mark). */
+    private async voidLinkedWebProofs(chatId: string, by: string, reason: string): Promise<LinkedWebVoids> {
+        const out: LinkedWebVoids = { proofs: 0, voided: 0, already: 0, noRow: 0, ambiguous: 0, fakeMarked: 0 };
+        for (const p of await this.linkedWebProofs(chatId)) {
+            out.proofs++;
+            const pg = await this.pgCall<{ status: string }>(
+                'SELECT status FROM payment_void($1, $2, $3, $4, $5::integer, $6::timestamptz, $7, $8)',
+                [proofIdOf(p), proofLedgerChatId(p), p.clientId, p.profile, amountOf(p.creditAmount ?? p.amount),
+                    new Date(p.servedAt as Date).toISOString(), `${WEB_FAKE_VOID_PREFIX}: ${reason}`.slice(0, 300), by],
+            );
+            if (!pg.row) this.linkedWebFailed('mark', chatId, by, reason, pg.error);
+            const st = pg.row.status;
+            if (st === 'voided') out.voided++;
+            else if (st === 'already') out.already++;
+            else if (st === 'ambiguous') out.ambiguous++;
+            else if (st === 'fake_marked') out.fakeMarked++;
+            else out.noRow++;
+        }
+        return out;
+    }
+
+    /** Web unmark, linked visitor: unvoid only the rows the web mark voided (void_reason prefix); other voids stay. */
+    private async unvoidLinkedWebProofs(chatId: string, by: string, reason: string): Promise<LinkedWebUnvoids> {
+        const out: LinkedWebUnvoids = { proofs: 0, unvoided: 0, notVoided: 0, keptOtherVoid: 0, fakeMarked: 0 };
+        for (const p of await this.linkedWebProofs(chatId)) {
+            out.proofs++;
+            const proofId = proofIdOf(p);
+            const ledger = proofLedgerChatId(p);
+            let failure: AnalyticsPgError | undefined;
+            const found = await this.pg.query<{ void_reason: string | null }>(
+                `SELECT void_reason FROM payment_event
+                  WHERE chat_id = $1 AND void_proof_id = $2 AND voided_at IS NOT NULL ORDER BY id LIMIT 1`,
+                [ledger, proofId],
+                (e) => { failure = e; },
+            );
+            if (!found) this.linkedWebFailed('unmark', chatId, by, reason, pgMessage(failure));
+            if (!found.length) { out.notVoided++; continue; }
+            if (!String(found[0].void_reason ?? '').startsWith(`${WEB_FAKE_VOID_PREFIX}:`)) { out.keptOtherVoid++; continue; }
+            const pg = await this.pgCall<{ status: string }>('SELECT status FROM payment_unvoid($1, $2)', [proofId, ledger]);
+            if (!pg.row) this.linkedWebFailed('unmark', chatId, by, reason, pg.error);
+            if (pg.row.status === 'unvoided') out.unvoided++;
+            else if (pg.row.status === 'fake_marked') out.fakeMarked++;
+            else out.notVoided++;
+        }
+        return out;
     }
 
     private async rows(chatId: string): Promise<Row[]> {
@@ -330,8 +417,11 @@ export class FakePaymentService {
             }
             await this.paymentProofs?.chatChanged(chatId);
             const mongo = { rows: matched, newlyMarked };
-            // Same Postgres mark as a Telegram chat: it takes effect once the web chat has payment_event rows.
-            const postgres = await this.pgMarkOrThrow(chatId, by, reason, mongo);
+            // Same Postgres mark as a Telegram chat on the rows booked under web_<id> (old rows, unlinked visitors).
+            // Rows of a linked visitor sit under the Telegram chat id: only those proofs' rows are voided, never the
+            // Telegram chat's own mark or its other payments (identity contract 2026-12-29). Telegram userData untouched.
+            const chatMark = await this.pgMarkOrThrow(chatId, by, reason, mongo);
+            const postgres = { ...chatMark, linkedWeb: await this.voidLinkedWebProofs(chatId, by, reason) };
             this.logger.warn(`fake-payment mark ${FakePaymentService.masked(chatId)} by ${by}: web ${newlyMarked}/${matched}, pg ${JSON.stringify(postgres)}`);
             return { chatId, marked: true, mongo, postgres };
         }
@@ -432,7 +522,8 @@ export class FakePaymentService {
             }
             await this.paymentProofs?.chatChanged(chatId);
             const mongo = { rowsUnmarked };
-            const postgres = await this.pgUnmarkOrThrow(chatId, by, reason, mongo);
+            const chatUnmark = await this.pgUnmarkOrThrow(chatId, by, reason, mongo);
+            const postgres = { ...chatUnmark, linkedWeb: await this.unvoidLinkedWebProofs(chatId, by, reason) };
             this.logger.warn(`fake-payment unmark ${FakePaymentService.masked(chatId)} by ${by}: web ${rowsUnmarked}, pg ${JSON.stringify(postgres)}`);
             return { chatId, marked: false, mongo, postgres };
         }

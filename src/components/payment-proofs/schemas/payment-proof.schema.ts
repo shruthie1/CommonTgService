@@ -63,6 +63,11 @@ export interface PaymentProofRow {
     image?: { host?: string; bytes?: number; mime?: string; sha256?: string; stored?: boolean };
     ocr?: Record<string, unknown>;
     review?: ProofReview;
+    /**
+     * Chat id tg-aut booked this proof's payment_event row under (web proofs of a linked visitor: the Telegram chat id;
+     * 2026-12-29). Absent on old rows and on Telegram proofs: use proofLedgerChatId(), never chatId, for payment_event.
+     */
+    ledgerChatId?: string;
     /** Credited by hand in tg-chats (CMS payment-uncredit credit(), owner 2026-12-26); 'done' = credited. */
     handCredit?: { state?: 'pending' | 'done' | 'failed'; at?: Date; by?: string; amount?: number };
 }

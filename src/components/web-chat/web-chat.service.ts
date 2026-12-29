@@ -8,6 +8,17 @@ export function webChatIdOf(webUserId: string): string {
   return `web_${webUserId.replace(/[^a-zA-Z0-9_]/g, '_').slice(0, 48)}`;
 }
 
+/**
+ * The chat id a web visitor's NEW payments are booked under in payment_event (identity contract 2026-12-29,
+ * amendment 1): telegramChatId (proven link) ?? claimedChatId (unproven #tg= claim) ?? web_<webUserId>. Read it only
+ * from the server row. Existing payments use the proof's ledgerChatId ?? chatId (proofLedgerChatId): the link can
+ * change after a payment.
+ */
+export function ledgerChatIdOf(doc: { webUserId: string; telegramChatId?: unknown; claimedChatId?: unknown }): string {
+  const pick = (v: unknown) => (typeof v === 'string' ? v.trim() : '');
+  return pick(doc.telegramChatId) || pick(doc.claimedChatId) || webChatIdOf(doc.webUserId);
+}
+
 export interface WebChatStateDto {
   webUserId: string;
   clientId: string;

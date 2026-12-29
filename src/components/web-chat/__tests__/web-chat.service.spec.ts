@@ -1,5 +1,5 @@
 import { BadRequestException } from '@nestjs/common';
-import { WebChatService } from '../web-chat.service';
+import { ledgerChatIdOf, WebChatService } from '../web-chat.service';
 
 function createQueryChain<T>(result: T) {
   return {
@@ -38,7 +38,51 @@ describe('WebChatService', () => {
     jest.restoreAllMocks();
   });
 
+  it('amendment 1: ledgerChatIdOf = telegramChatId ?? claimedChatId ?? web_<id>', () => {
+    expect(ledgerChatIdOf({ webUserId: 'u-1', telegramChatId: '111222333', claimedChatId: '444555666' })).toBe('111222333');
+    expect(ledgerChatIdOf({ webUserId: 'u-1', claimedChatId: '444555666' })).toBe('444555666');
+    expect(ledgerChatIdOf({ webUserId: 'u-1', telegramChatId: ' ', claimedChatId: null })).toBe('web_u_1');
+    expect(ledgerChatIdOf({ webUserId: 'u-1' })).toBe('web_u_1');
+  });
+
+  it('amendment 1: the public POST /web-chat/state body cannot write telegramChatId, claimedChatId, telegramLinkedAt, claimedChatIdAt or transcriptGrantedAt', async () => {
+    await service.upsertState({
+      webUserId: 'web-1', clientId: 'shruthi1', stage: 'chat',
+      telegramChatId: '111222333', claimedChatId: '444555666', telegramLinkedAt: new Date(),
+      claimedChatIdAt: new Date(), transcriptGrantedAt: new Date(),
+    } as any);
+    const update = JSON.stringify(webChatUserModel.findOneAndUpdate.mock.calls[0][1]);
+    for (const f of ['telegramChatId', 'claimedChatId', 'telegramLinkedAt', 'claimedChatIdAt', 'transcriptGrantedAt']) {
+      expect(update).not.toContain(f);
+    }
+    expect(update).not.toContain('111222333');
+    expect(update).not.toContain('444555666');
+  });
+
   describe('getState', () => {
+    it('identity 2026-12-29: never returns the linked Telegram chat id fields (getState, upsertState, consumeCredit)', async () => {
+      const linked = {
+        webUserId: 'web-1', clientId: 'shruthi1', stage: 'chat', totalPaid: 50, highestPaid: 50, callCredits: 1,
+        telegramChatId: '1118622422', telegramLinkedAt: new Date(), transcriptGrantedAt: new Date(),
+        claimedChatId: '1118622423', claimedChatIdAt: new Date(),
+      };
+      webChatUserModel.findOne.mockReturnValue(createQueryChain(linked));
+      webChatUserModel.findOneAndUpdate.mockReturnValue(createQueryChain(linked));
+      const outs = [
+        await service.getState('web-1', 'shruthi1'),
+        await service.upsertState({ webUserId: 'web-1', clientId: 'shruthi1' }),
+        await service.consumeCredit({ webUserId: 'web-1', clientId: 'shruthi1' }),
+      ];
+      for (const o of outs) {
+        expect(JSON.stringify(o)).not.toContain('111862242');
+        expect(o).not.toHaveProperty('claimedChatId');
+        expect(o).not.toHaveProperty('claimedChatIdAt');
+        expect(o).not.toHaveProperty('telegramChatId');
+        expect(o).not.toHaveProperty('telegramLinkedAt');
+        expect(o).not.toHaveProperty('transcriptGrantedAt');
+      }
+    });
+
     it('returns zeroed default state when user does not exist', async () => {
       const state = await service.getState(' web-1 ', 'Shruthi1');
       expect(webChatUserModel.findOne).toHaveBeenCalledWith({

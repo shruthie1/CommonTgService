@@ -12,9 +12,13 @@
  *    firstShowAt inside the range.
  *  - uploaded: paymentProofs rows (chatId web_*) of the visitor's chat and client inside the range. Slightly undercounts.
  *  - credited: clean web credits (monitor-merge toCredit: voided rows are not in payment_event_owner, fake-marked chats
- *    and ₹1,000+ are not clean) of the visitor's chat and client inside the range. Same rule as payers.
+ *    and ₹1,000+ are not clean) of the visitor's chat and client inside the range. Same rule as payers. A web credit
+ *    is a payment_event row with mobile 'web' (Credit.web), never a chat id prefix: a visitor linked to a Telegram chat
+ *    (webChatUsers.telegramChatId, 2026-12-29) has new rows under that chat id and old rows under web_<id>; both count.
  *  - paid_again: credited visitors with a clean credit in the range on a later IST day than their first ever one.
  *    Subset of credited. watched_show and paid_again are not ordered against each other or against credited.
+ *    A linked visitor's first day is its first WEB credit under the Telegram chat id (its Telegram payments do not
+ *    count), or its first web_<id> credit when earlier.
  *  - trackedFrom: first IST day the step has data. No step counts before "opened" is tracked (the earliest
  *    funnelOpenedAt): null = no stamp yet, so the page says "tracking starts when this goes live" instead of 0.
  */
@@ -31,6 +35,8 @@ export interface WebUserRow {
   firstMessage?: number | null;
   paymentPrompt?: number | null;
   firstShow?: number | null;
+  /** linked Telegram chat id (webChatUsers.telegramChatId): in memory only, never in a response */
+  tg?: string | null;
 }
 /** One web paymentProofs row, projected. */
 export interface WebProofRow {
@@ -109,6 +115,25 @@ export function webFunnelBlock(a: {
     cs.add(r.c);
   }
   const member = (chat: string, c: string | null) => opened.get(chat)?.has(c) === true;
+  // linked visitors: ledger (Telegram) chat id -> client -> the visitors' web chat ids
+  const linked = new Map<string, Map<string | null, Set<string>>>();
+  for (const r of cohort) {
+    const tg = typeof r.tg === 'string' ? r.tg.trim() : '';
+    if (!tg) continue;
+    let byClient = linked.get(tg);
+    if (!byClient) linked.set(tg, (byClient = new Map()));
+    let chats = byClient.get(r.c);
+    if (!chats) byClient.set(r.c, (chats = new Set()));
+    chats.add(webChatIdOf(r.u));
+  }
+  // first web credit day per ledger chat (a linked chat's Telegram credits are not web)
+  const webFirst = new Map<string, string>();
+  for (const c of a.credits) {
+    if (c.web !== true || !c.clean || !linked.has(c.chat)) continue;
+    const d = istDate(c.ms);
+    const f = webFirst.get(c.chat);
+    if (f === undefined || d < f) webFirst.set(c.chat, d);
+  }
 
   const userStep = (f: UserField): number => {
     const s = new Set<string>();
@@ -119,11 +144,21 @@ export function webFunnelBlock(a: {
   for (const p of a.proofs) if (inRange(p.ms) && member(p.chat, p.c)) uploaded.add(p.chat);
   const credited = new Set<string>();
   const again = new Set<string>();
+  const firstOf = (webChat: string, ledger: string | null): string | undefined => {
+    const own = a.first.get(webChat);
+    const viaLedger = ledger === null ? undefined : webFirst.get(ledger);
+    return own === undefined ? viaLedger : viaLedger === undefined || own < viaLedger ? own : viaLedger;
+  };
+  const visitorLedger = new Map<string, string>();
+  for (const [tg, byClient] of linked) for (const chats of byClient.values()) for (const w of chats) visitorLedger.set(w, tg);
   for (const c of a.credits) {
-    if (c.web !== true || !c.clean || !inRange(c.ms) || !member(c.chat, c.client)) continue;
-    credited.add(c.chat);
-    const f = a.first.get(c.chat);
-    if (f !== undefined && f < istDate(c.ms)) again.add(c.chat);
+    if (c.web !== true || !c.clean || !inRange(c.ms)) continue;
+    const visitors = member(c.chat, c.client) ? [c.chat] : [...(linked.get(c.chat)?.get(c.client) ?? [])];
+    for (const w of visitors) {
+      credited.add(w);
+      const f = firstOf(w, visitorLedger.get(w) ?? null);
+      if (f !== undefined && f < istDate(c.ms)) again.add(w);
+    }
   }
 
   const openedFrom = firstStamp('opened');
