@@ -140,6 +140,11 @@ export class PaymentUncreditService {
     private get proofs() { return this.proofModel.collection; }
     private get users() { return this.userDataModel.collection; }
     private get stats2() { return this.userDataModel.db.collection('stats2'); }
+    /** The saved payee ids (`upi-ids`, flat keys), read fresh: an id added a moment ago counts. */
+    private async ourUpiIds(): Promise<string[]> {
+        const doc = await this.userDataModel.db.collection('upi-ids').findOne({}) as Record<string, unknown> | null;
+        return Object.values(doc ?? {}).filter((v): v is string => typeof v === 'string' && v.includes('@'));
+    }
     private get webUsers() {
         return typeof this.userDataModel.db?.collection === 'function'
             ? this.userDataModel.db.collection('webChatUsers')
@@ -427,6 +432,7 @@ export class PaymentUncreditService {
      *   3. Postgres payment_event (source 'screenshot', ts = servedAt, proof_id) + daily_client / daily_mobile counters;
      *   4. userData of the proof's persona: tg-db creditPayment (creditKeys, payAmount, lifetimePaid / lifetimeCredits,
      *      first / lastPaidAt) and highestPayAmount raised to the payment (hand-credit.plan creditPipeline).
+     * A receipt refused only as UPI_NOT_OURS may be credited once its payee id is in `upi-ids` (hand-credit.plan).
      * Records money only: no message to the user, no call. Idempotent: a done credit answers changed:false; a failed one
      * resumes on the next Credit. 409 already_credited | credit_in_progress | fake_marked | blocked | no_user_row |
      * fake_verdict | not_held | amount_missing | over_limit | amount_too_small | proof_too_old; 502 step_failed.
@@ -451,7 +457,7 @@ export class PaymentUncreditService {
             refuse('already_credited', 'this payment was already credited (Uncredit / Recredit it instead)');
         }
         if (!held) {
-            const why = creditRefusal(proof);
+            const why = creditRefusal(proof, await this.ourUpiIds());
             if (why) refuse(why.code, why.message);
         }
         if (!this.pg.isEnabled()) throw new ServiceUnavailableException('analytics Postgres is not configured (ANALYTICS_DB_URL)');

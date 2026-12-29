@@ -173,6 +173,49 @@ describe('PaymentUncreditService.credit (hand credit)', () => {
         expect((await user()).lifetimePaid).toBe(100);
     });
 
+    describe('refused only because our payee id was missing from the list (UPI_NOT_OURS)', () => {
+        const OURS = 'paytm-10000001@paytm';
+        const wrongPayee = (over: Record<string, unknown> = {}, verdict: Record<string, unknown> = {}) => proofs.collection.updateOne({ telegramMsgId: MSG }, { $set: {
+            payeeUpiId: OURS, ask: { kind: 'fraud', state: 'resolved', reasons: ['UPI_NOT_OURS'] },
+            verdict: { outcome: 'fraud_ask', reasons: ['UPI_NOT_OURS'], fakeSignals: [], ...verdict }, ...over,
+        } });
+        const list = (id: string) => connection.collection('upi-ids').insertOne({ paytmX: id, updatedAt: new Date(NOW) } as any);
+        afterEach(async () => { await connection.collection('upi-ids').deleteMany({}); });
+
+        it('credits it once the id is in the list', async () => {
+            await wrongPayee();
+            await list(OURS);
+            const res: any = await service.credit(PROOF_ID, {}, NOW);
+            expect(res).toMatchObject({ changed: true, credited: { amount: 300 }, userData: 'applied' });
+            expect(pg.inserts()).toHaveLength(1);
+            expect((await user()).payAmount).toBe(300);
+        });
+
+        it.each<[string, Record<string, unknown>, Record<string, unknown>, string]>([
+            ['the id is still not in the list', {}, {}, 'paytm-99999999@paytm'],
+            ['the id only shares its start with ours', { payeeUpiId: 'paytm-100000012@paytm' }, {}, OURS],
+            ['no payee id was read', { payeeUpiId: '' }, {}, OURS],
+            ['another fake reason stands', {}, { reasons: ['UPI_NOT_OURS', 'EDITED_PICTURE'] }, OURS],
+            ['a persona payee', {}, { reasons: ['UPI_NOT_OURS', 'PERSONA_PAYEE'] }, OURS],
+            ['the image model saw a fake sign', {}, { fakeSignals: ['edited amount'] }, OURS],
+            ['the bot blocked it as fake', {}, { outcome: 'fake_blocked' }, OURS],
+        ])('still refuses when %s', async (_n, over, verdict, id) => {
+            await wrongPayee(over, verdict);
+            await list(id);
+            const e = await service.credit(PROOF_ID, {}, NOW).catch((x) => x);
+            expect(e.getResponse()).toMatchObject({ code: 'fake_verdict' });
+            expect(pg.inserts()).toHaveLength(0);
+            expect((await proof()).servedAt).toBeUndefined();
+        });
+
+        it('₹1,000 and over stays refused', async () => {
+            await wrongPayee({ amount: 1000 });
+            await list(OURS);
+            const e = await service.credit(PROOF_ID, {}, NOW).catch((x) => x);
+            expect(e.getResponse()).toMatchObject({ code: 'over_limit' });
+        });
+    });
+
     it('a failed step answers 502 and the next Credit finishes it without booking twice', async () => {
         pg.failCredit = 1;
         const err = await service.credit(PROOF_ID, {}, NOW).catch((e) => e);

@@ -68,24 +68,42 @@ export interface CreditableProof {
     amount?: unknown;
     creditAmount?: unknown;
     servedAt?: unknown;
-    verdict?: { outcome?: unknown; reasons?: unknown } | null;
+    verdict?: { outcome?: unknown; reasons?: unknown; fakeSignals?: unknown } | null;
     reasons?: unknown;
+    payeeUpiId?: unknown;
     ask?: { kind?: unknown; reasons?: unknown } | null;
 }
 
 const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
 
+const upiKey = (v: unknown): string => (typeof v === 'string' ? v.replace(/\s+/g, '').split('&')[0].toLowerCase() : '');
+
+/** SAME_PAYMENT_AS_WARNING only repeats the first refusal of the same payment; it is no evidence of its own. */
+const WRONG_PAYEE_REASONS: ReadonlySet<string> = new Set(['UPI_NOT_OURS', 'SAME_PAYMENT_AS_WARNING']);
+
+/**
+ * The bot asked for proof only because the payee id was missing from our list, and the list has that exact id now
+ * (owner 2026-12-30: nidhi2 ₹350 paid to our own Paytm id). Any other reason or image-model signal keeps it a fake.
+ */
+function refusedForOurOwnId(p: CreditableProof, outcome: string, reasons: string[], ourUpiIds: readonly string[]): boolean {
+    const payee = upiKey(p.payeeUpiId);
+    return outcome === 'fraud_ask' && payee.includes('@') && reasons.includes('UPI_NOT_OURS')
+        && reasons.every((r) => WRONG_PAYEE_REASONS.has(r)) && !strings(p.verdict?.fakeSignals).length
+        && ourUpiIds.some((id) => upiKey(id) === payee);
+}
+
 /**
  * Why this proof may not be hand-credited, or null. Already credited and the user checks (blocked, fake mark) are the
  * service's; this is the screenshot alone: a fake verdict or fake reason, an outcome that is not a hold, the amount.
  */
-export function creditRefusal(p: CreditableProof): { code: string; message: string } | null {
+export function creditRefusal(p: CreditableProof, ourUpiIds: readonly string[] = []): { code: string; message: string } | null {
     const outcome = typeof p.verdict?.outcome === 'string' ? p.verdict.outcome : p.ask?.kind === 'fraud' ? 'fraud_ask' : p.ask?.kind === 'old_time' ? 'old_time' : 'other';
     const reasons = [...strings(p.verdict?.reasons), ...strings(p.reasons), ...strings(p.ask?.reasons)];
-    if (FAKE_OUTCOMES.has(outcome) || reasons.some(isFakeReason)) {
+    const ourPayee = refusedForOurOwnId(p, outcome, reasons, ourUpiIds);
+    if (!ourPayee && (FAKE_OUTCOMES.has(outcome) || reasons.some(isFakeReason))) {
         return { code: 'fake_verdict', message: 'the bot judged this screenshot fake: not credited' };
     }
-    if (!CREDITABLE_OUTCOMES.has(outcome)) {
+    if (!ourPayee && !CREDITABLE_OUTCOMES.has(outcome)) {
         return { code: 'not_held', message: `this screenshot was not held for a check (bot outcome ${outcome}): not credited` };
     }
     const raw = Number(p.amount);
