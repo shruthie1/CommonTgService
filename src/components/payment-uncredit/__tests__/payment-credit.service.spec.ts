@@ -216,6 +216,35 @@ describe('PaymentUncreditService.credit (hand credit)', () => {
         });
     });
 
+    describe('confirmGenuine: the owner overrules the bot', () => {
+        const verdict = (outcome: string, reasons: string[], over: Record<string, unknown> = {}) => proofs.collection.updateOne(
+            { telegramMsgId: MSG }, { $set: { verdict: { outcome, reasons }, ask: { kind: 'fraud', state: 'resolved', reasons }, ...over } });
+
+        it.each(['fraud_ask', 'fake_blocked'])('credits a %s receipt once and keeps the override in the journal', async (outcome) => {
+            await verdict(outcome, ['PERSONA_PAYEE', 'UPI_NOT_OURS']);
+            const refused = await service.credit(PROOF_ID, {}, NOW).catch((x) => x);
+            expect(refused.getResponse()).toMatchObject({ code: 'fake_verdict' });
+            const truthy = await service.credit(PROOF_ID, { confirmGenuine: 'true' }, NOW).catch((x) => x);
+            expect(truthy.getResponse()).toMatchObject({ code: 'fake_verdict' });
+            expect(await service.credit(PROOF_ID, { by: 'owner', confirmGenuine: true }, NOW)).toMatchObject({ changed: true, credited: { amount: 300 } });
+            expect((await proof()).handCredit).toMatchObject({ state: 'done', confirmGenuine: true });
+            expect(await service.credit(PROOF_ID, { confirmGenuine: true }, NOW)).toMatchObject({ changed: false });
+            expect(pg.inserts()).toHaveLength(1);
+        });
+
+        it.each<[string, string, Record<string, unknown>]>([
+            ['over_limit', 'fraud_ask', { amount: 1000 }],
+            ['amount_missing', 'fraud_ask', { amount: 0 }],
+            ['fake_verdict', 'cross_client', {}],
+            ['not_held', 'not_ours', {}],
+        ])('still refuses %s (%s)', async (code, outcome, over) => {
+            await verdict(outcome, [], over);
+            const e = await service.credit(PROOF_ID, { confirmGenuine: true }, NOW).catch((x) => x);
+            expect(e.getResponse()).toMatchObject({ code });
+            expect(pg.inserts()).toHaveLength(0);
+        });
+    });
+
     it('a failed step answers 502 and the next Credit finishes it without booking twice', async () => {
         pg.failCredit = 1;
         const err = await service.credit(PROOF_ID, {}, NOW).catch((e) => e);

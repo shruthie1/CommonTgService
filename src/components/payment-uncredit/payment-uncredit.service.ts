@@ -73,6 +73,8 @@ export interface UncreditJournal {
  * journal. Each step records what it did before the next starts, and a repeat Credit resumes from it.
  */
 export interface HandCreditJournal {
+    /** The owner overruled the bot's fake verdict. */
+    confirmGenuine?: true;
     state: 'pending' | 'done' | 'failed';
     at: Date;
     by: string;
@@ -433,11 +435,12 @@ export class PaymentUncreditService {
      *   4. userData of the proof's persona: tg-db creditPayment (creditKeys, payAmount, lifetimePaid / lifetimeCredits,
      *      first / lastPaidAt) and highestPayAmount raised to the payment (hand-credit.plan creditPipeline).
      * A receipt refused only as UPI_NOT_OURS may be credited once its payee id is in `upi-ids` (hand-credit.plan).
+     * `confirmGenuine: true` = the owner checked the bank and overrules a fraud_ask / fake_blocked verdict (kept in the journal).
      * Records money only: no message to the user, no call. Idempotent: a done credit answers changed:false; a failed one
      * resumes on the next Credit. 409 already_credited | credit_in_progress | fake_marked | blocked | no_user_row |
      * fake_verdict | not_held | amount_missing | over_limit | amount_too_small | proof_too_old; 502 step_failed.
      */
-    async credit(rawProofId: string, body: { by?: unknown } = {}, nowMs = Date.now()) {
+    async credit(rawProofId: string, body: { by?: unknown; confirmGenuine?: unknown } = {}, nowMs = Date.now()) {
         const by = clean(body.by, MAX_BY) || DEFAULT_BY;
         const proof = await this.proofOrThrow(rawProofId);
         this.refuseIfTooOld(proof, 'credit', nowMs);
@@ -449,6 +452,7 @@ export class PaymentUncreditService {
         };
         if (this.isWebChatId(proof.chatId)) throw new BadRequestException('web chat payments are credited in the web chat tools, not here');
         const held = proof.handCredit;
+        const confirmGenuine = body.confirmGenuine === true;
         if (held?.state === 'done') return { proofId, changed: false, credited: creditPublic(held) };
         if (held?.state === 'pending' && nowMs - new Date(held.at).getTime() < PENDING_STALE_MS) {
             refuse('credit_in_progress', 'another Credit of this payment is running');
@@ -457,7 +461,7 @@ export class PaymentUncreditService {
             refuse('already_credited', 'this payment was already credited (Uncredit / Recredit it instead)');
         }
         if (!held) {
-            const why = creditRefusal(proof, await this.ourUpiIds());
+            const why = creditRefusal(proof, await this.ourUpiIds(), confirmGenuine);
             if (why) refuse(why.code, why.message);
         }
         if (!this.pg.isEnabled()) throw new ServiceUnavailableException('analytics Postgres is not configured (ANALYTICS_DB_URL)');
@@ -478,7 +482,7 @@ export class PaymentUncreditService {
             await this.setJournal(proof._id, { 'handCredit.state': 'pending', 'handCredit.at': journal.at });
         } else {
             const A = creditAmountOf(proof);
-            journal = { state: 'pending', at: new Date(nowMs), by, amount: A, key: creditKeyOf(proof.telegramMsgId, { clientId: proof.clientId, mobile: proof.mobile }) };
+            journal = { state: 'pending', at: new Date(nowMs), by, amount: A, key: creditKeyOf(proof.telegramMsgId, { clientId: proof.clientId, mobile: proof.mobile }), ...(confirmGenuine ? { confirmGenuine: true as const } : {}) };
             const txn = await this.proofs.findOne({ _id: proof._id as any }, { projection: { 'ocr.txnId': 1 } }) as { ocr?: { txnId?: unknown } } | null;
             const refs = servedRefsOf({ utr: proof.utr, txnId: txn?.ocr?.txnId });
             let claimed = false;
@@ -570,6 +574,7 @@ export class PaymentUncreditService {
         };
         this.logger.warn(`credit ${proofId} by ${by} ₹${A}: ${JSON.stringify(answer)}`);
         this.notify('info', `Payment credited by hand (₹${A})`, proof, by, [
+            ...(journal.confirmGenuine ? [{ label: 'Bot verdict', value: 'overruled: checked as genuine' }] : []),
             { label: 'Postgres', value: `${answer.postgres.status}${answer.postgres.payer ? ', payer counted' : ''}` },
             { label: 'userData', value: String(answer.userData) },
         ]);

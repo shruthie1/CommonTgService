@@ -92,18 +92,21 @@ function refusedForOurOwnId(p: CreditableProof, outcome: string, reasons: string
         && ourUpiIds.some((id) => upiKey(id) === payee);
 }
 
+/** Outcomes the owner may overrule after checking the bank (confirmGenuine): the bot asked for proof, or blocked the user. */
+const OVERRULABLE_OUTCOMES: ReadonlySet<string> = new Set(['fraud_ask', 'fake_blocked']);
+
 /**
  * Why this proof may not be hand-credited, or null. Already credited and the user checks (blocked, fake mark) are the
  * service's; this is the screenshot alone: a fake verdict or fake reason, an outcome that is not a hold, the amount.
  */
-export function creditRefusal(p: CreditableProof, ourUpiIds: readonly string[] = []): { code: string; message: string } | null {
+export function creditRefusal(p: CreditableProof, ourUpiIds: readonly string[] = [], confirmGenuine = false): { code: string; message: string } | null {
     const outcome = typeof p.verdict?.outcome === 'string' ? p.verdict.outcome : p.ask?.kind === 'fraud' ? 'fraud_ask' : p.ask?.kind === 'old_time' ? 'old_time' : 'other';
     const reasons = [...strings(p.verdict?.reasons), ...strings(p.reasons), ...strings(p.ask?.reasons)];
-    const ourPayee = refusedForOurOwnId(p, outcome, reasons, ourUpiIds);
-    if (!ourPayee && (FAKE_OUTCOMES.has(outcome) || reasons.some(isFakeReason))) {
+    const genuine = refusedForOurOwnId(p, outcome, reasons, ourUpiIds) || (confirmGenuine && OVERRULABLE_OUTCOMES.has(outcome));
+    if (!genuine && (FAKE_OUTCOMES.has(outcome) || reasons.some(isFakeReason))) {
         return { code: 'fake_verdict', message: 'the bot judged this screenshot fake: not credited' };
     }
-    if (!ourPayee && !CREDITABLE_OUTCOMES.has(outcome)) {
+    if (!genuine && !CREDITABLE_OUTCOMES.has(outcome)) {
         return { code: 'not_held', message: `this screenshot was not held for a check (bot outcome ${outcome}): not credited` };
     }
     const raw = Number(p.amount);

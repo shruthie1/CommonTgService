@@ -44,8 +44,11 @@ export class PaymentUncreditController {
             'fake_verdict | not_held | amount_missing | over_limit | amount_too_small | proof_too_old; 502 {failedAt} (press Credit again to finish)',
     })
     @ApiParam({ name: 'proofId', description: '<clientId>-<chatId>-<telegramMsgId>' })
-    @ApiBody({ schema: { type: 'object', properties: { by: { type: 'string', description: "default 'tg-chats'" } } } })
-    credit(@Param('proofId') proofId: string, @Body() body: { by?: string }) {
+    @ApiBody({ schema: { type: 'object', properties: {
+        by: { type: 'string', description: "default 'tg-chats'" },
+        confirmGenuine: { type: 'boolean', description: 'the owner checked the bank: credit it although the bot asked for proof or blocked it as fake' },
+    } } })
+    credit(@Param('proofId') proofId: string, @Body() body: { by?: string; confirmGenuine?: boolean }) {
         return this.service.credit(proofId, body ?? {});
     }
 
