@@ -56,4 +56,16 @@ export class FakePaymentController {
     notFake(@Param('chatId') chatId: string, @Body() body: { by?: string; reason?: string }) {
         return this.service.notFake(chatId, body ?? {});
     }
+
+    @Post(':chatId/telegram-unblock')
+    @HttpCode(200)
+    @ApiOperation({
+        summary: 'Telegram unblock only (retry after not-fake): tg-aut /unblockuser on each client of the chat\'s persona rows, ' +
+            'or only the named clients. No DB write. Per-client ok / failed; web chats skipped',
+    })
+    @ApiParam({ name: 'chatId' })
+    @ApiBody({ schema: { type: 'object', properties: { clientIds: { type: 'array', items: { type: 'string' }, description: 'only these clients; default all' } } } })
+    telegramUnblock(@Param('chatId') chatId: string, @Body() body: { clientIds?: unknown }) {
+        return this.service.telegramUnblock(chatId, body?.clientIds);
+    }
 }

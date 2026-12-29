@@ -14,15 +14,16 @@ import { FakeSign, FakeSignKey, HumanAnswer, countAnswers, fakeChance, fakeCutof
  *  - muted  ("Fake & muted"): one entry per chat with fakePaymentAt or a canReply 0 row that has proofs in the
  *           window, plus every marked chat. Source = operator mark, payment-check fraud block (open fraud ask with
  *           blockedAt) or unknown (abuse cheatCount bans and ops blocks record nothing; cheatCount is reset to 0).
- *  - refused ("Refused but looks genuine"): one entry per uncredited proof that passes every genuine check and was
- *           not credited later in the chat within 24 h.
+ *  - refused ("Refused"): one entry per uncredited proof that passes every genuine check and was not credited later
+ *           in the chat within 24 h (kind genuine), plus, from 2026-12-30, one per payment the bot called fake (kind
+ *           fake, see RefusedKind), whatever other view shows the chat.
  *  - check also takes a chat whose details-page ask (`ask.kind` 'old_time': proof-gate holdAsk / MODEL_DOUBT / re-send
  *           ask, e.g. NO_UTR_VELOCITY on a ₹350 / ₹600 no-UTR receipt) is still open ASK_UNANSWERED_MS after it
  *           opened, when the chat had credits before the ask (owner 2026-11-23): those earlier credits get a second
  *           look. A stamp older than the overdue time does not count for such a chat. The ask counts as answered when
  *           tg-aut resolved it or the chat (any persona) was credited after it opened, and the reason goes. `asks` reports each asked chat's decision (logged).
  *
- * A chat is in one view only: muted, else check, else refused. Every entry carries `stamp`: the operator's latest
+ * A chat is in one view only: muted, else check, else refused (kind genuine; a fake refusal shows beside the other views). Every entry carries `stamp`: the operator's latest
  * stamp when every proof its card shows is stamped (check: history, muted: evidence or else all its proofs, refused:
  * the proof), else null. The service hides stamped entries (and marked chats with no proof left, which cannot be
  * stamped) unless includeReviewed=1; see isHiddenEntry.
@@ -153,11 +154,25 @@ export interface MutedEntry {
     noProofs: boolean;
 }
 
+/**
+ * Why a refused proof is listed (additive 2026-12-30, owner: "loosen the filters so we can get this in TG Chats"):
+ * `genuine` = refused but passes every genuine check (the rule below, unchanged); `fake` = the bot called it fake (asked
+ * for proof, blocked, or the image model refused it), one entry per payment. Genuine payments wrongly called fake
+ * (nidhi2 ₹350 UPI_NOT_OURS, ramya1 ₹150 PERSONA_PAYEE + UPI_NOT_OURS, ramya2 ₹350 UTR_REUSED_OTHER_AMOUNT) were in no
+ * list before: real fake codes fail looksGenuine, and their chats were blocked or in check.
+ */
+export type RefusedKind = 'genuine' | 'fake';
+
 export interface RefusedEntry extends ProofCard {
     username: string | null;
     name: string | null;
     refusedReason: string;
     stamp: ReviewStamp | null;
+    kind: RefusedKind;
+    /** The chat is blocked now: canReply 0 on a persona, or marked fake. Unblock lifts it (and the Telegram block). */
+    blocked: boolean;
+    /** The payment check of this screenshot blocked the user (ask.blockedAt), whether or not it was lifted since. */
+    blockedByBot: boolean;
 }
 
 /** Hidden unless includeReviewed=1: stamped, or a marked chat with no proof to stamp. */
@@ -225,6 +240,9 @@ const NOT_A_MISSED_CREDIT_OUTCOMES: ReadonlySet<string> = new Set(['not_receipt'
 export const NOT_A_MISSED_CREDIT_CODES: ReadonlySet<string> = new Set([
     'FAILED_PAYMENT_TO_SCREEN', 'FAILED_PAYMENT', 'NOT_FINISHED', 'STATUS_UNCLEAR', 'NO_AMOUNT', 'OVER_1000', 'NOT_PAID_TO_US',
 ]);
+
+/** Outcomes where the bot called the screenshot fake: the `fake` refused entries. */
+const FAKE_REFUSAL_OUTCOMES: ReadonlySet<string> = new Set(['fraud_ask', 'fake_blocked', 'model_blocked']);
 
 const REFUSED_LABELS: Record<string, string> = {
     fraud_ask: 'Payment check asked for proof', fake_blocked: 'Blocked as fake', not_ours: 'Not paid to us',
@@ -518,14 +536,30 @@ export function buildViews(items: ReviewItem[], users: Map<string, ChatUser[]>, 
 
     const refused: RefusedEntry[] = [];
     const inCheck = new Set(check.map((e) => e.chatId));
+    /** Refused but passes every genuine check: only for a chat in no other view (the rule since 2026-11-07). */
+    const genuineRefusal = (chat: string, list: ReviewItem[], x: ReviewItem): boolean => {
+        if (inMuted(chat) || inCheck.has(chat) || !looksGenuine(x)) return false;
+        const t = msOf(x.row);
+        if (list.some((y) => y.c.credited && msOf(y.row) > t && msOf(y.row) - t <= DAY_MS)) return false;
+        const sha = shaOf(x.row);
+        return !(sha && (shaCount.get(sha) ?? 0) > 1);
+    };
+    /**
+     * Called fake by the bot, one entry per payment: re-sends are repeats, and a later credit of the same amount in the
+     * chat within 24 h means the payment was credited after all. Listed whatever other view shows the chat. A failed or
+     * unfinished payment is no missed credit.
+     */
+    const fakeRefusal = (list: ReviewItem[], x: ReviewItem): boolean => {
+        if (!FAKE_REFUSAL_OUTCOMES.has(String(x.c.outcome)) || x.c.reasons.some((code) => NOT_A_MISSED_CREDIT_CODES.has(code))) return false;
+        const t = msOf(x.row);
+        return !list.some((y) => y.c.credited && y.c.amount === x.c.amount && msOf(y.row) > t && msOf(y.row) - t <= DAY_MS);
+    };
     for (const [chat, list] of byChat) {
-        if (inMuted(chat) || inCheck.has(chat)) continue;
+        const blocked = inMuted(chat);
         for (const x of list) {
-            if (x.c.credited || x.c.repeat || !looksGenuine(x)) continue;
-            const t = msOf(x.row);
-            if (list.some((y) => y.c.credited && msOf(y.row) > t && msOf(y.row) - t <= DAY_MS)) continue;
-            const sha = shaOf(x.row);
-            if (sha && (shaCount.get(sha) ?? 0) > 1) continue;
+            if (x.c.credited || x.c.repeat) continue;
+            const kind: RefusedKind | null = genuineRefusal(chat, list, x) ? 'genuine' : fakeRefusal(list, x) ? 'fake' : null;
+            if (!kind) continue;
             const label = REFUSED_LABELS[String(x.c.outcome)] ?? 'Not credited';
             refused.push({
                 ...proofCard(x),
@@ -533,6 +567,9 @@ export function buildViews(items: ReviewItem[], users: Map<string, ChatUser[]>, 
                 name: nameOf(chat),
                 refusedReason: x.c.reasons.length ? `${label}: ${x.c.reasons.join(', ')}` : label,
                 stamp: x.c.stamp,
+                kind,
+                blocked,
+                blockedByBot: x.row.ask?.kind === 'fraud' && !!x.row.ask.blockedAt,
             });
         }
     }

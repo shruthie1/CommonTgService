@@ -12,6 +12,9 @@ import { PAYMENT_PROOF_COLLECTION } from '../payment-proofs/schemas/payment-proo
 import { amountOf } from '../payment-uncredit/uncredit.plan';
 import { FakePaymentHistoryEntry } from '../payment-proofs/payment-proofs.views';
 import { isWebChatFake, isWebChatId, WEB_CHAT_ID_RE, WEB_CHAT_USERS } from './web-fake';
+import { clientsForProfiles, defaultTelegramGet, TelegramClientRef, TelegramGet, TelegramUnblock, unblockOnClients } from './telegram-unblock';
+
+const CLIENTS_COLLECTION = 'clients';
 
 /**
  * Operator fake-payment mark (owner decision 2026-11-02; tg-platform docs/design/2026-11-02-fake-payment-flag.md).
@@ -580,10 +583,16 @@ export class FakePaymentService {
     }
 
     /**
-     * "Not fake" from the payments review. An operator mark: the unmark (restore + Postgres, history kept). Otherwise
-     * a payment-check fraud block or a mute with no record: canReply 1 and limitTime 0 on the chat's muted rows, every
-     * open fraud ask of the chat closed, an 'unmute' history entry on every row. cheatCount is never written.
-     * Idempotent: nothing muted and nothing open = no write (source 'none').
+     * "Not fake" from the payments review (the tg-chats Unblock). It lifts every block of the chat, then unblocks the
+     * user in Telegram on every client of every persona row (Telegram chats only):
+     *   1. An operator or proof-gate mark: the unmark (restore + Postgres, history kept).
+     *   2. Then, always: every open fraud ask of the chat closed and canReply 1 + limitTime 0 on every row still muted,
+     *      with an 'unmute' history entry on every row. Step 2 also runs after step 1 (fix 2026-12-30): a mark placed on
+     *      top of a payment-check fraud block saves canReply 0 as the pre-mark value, so the unmark alone left those
+     *      persona rows muted and the open fraud ask in place (tg-aut re-blocks from an open ask on the next touch).
+     *   3. Telegram: tg-aut /unblockuser on each client (telegram-unblock.ts). Never throws: the DB unblock stands, the
+     *      response names the clients that failed, and POST /fake-payment/:chatId/telegram-unblock retries them.
+     * cheatCount is never written. Idempotent: nothing marked, muted or open = no DB write (source 'none').
      */
     async notFake(rawChatId: string, body: { by?: unknown; reason?: unknown } = {}) {
         const chatId = this.chatIdOrThrow(rawChatId);
@@ -597,19 +606,32 @@ export class FakePaymentService {
                 changed: res.mongo.rowsUnmarked > 0,
                 rowsUnmuted: res.mongo.rowsUnmarked,
                 asksClosed: [] as string[],
+                telegram: { skipped: 'web_chat' as const, clients: [], ok: [], failed: [] } as TelegramUnblock,
             };
         }
-        const rows = await this.rows(chatId);
-        if (rows.some((r) => r.fakePaymentAt != null)) {
+        if ((await this.rows(chatId)).some((r) => r.fakePaymentAt != null)) {
             const res = await this.unmark(chatId, { by, reason });
-            return { ...res, source: 'operator_mark' as const, changed: true, rowsUnmuted: res.mongo.rowsUnmarked, asksClosed: [] as string[] };
+            const lifted = await this.unmute(chatId, by, reason);
+            const telegram = await this.telegramUnblock(chatId);
+            return {
+                ...res, source: 'operator_mark' as const, changed: true, rowsUnmuted: res.mongo.rowsUnmarked,
+                rowsUnmutedAfterUnmark: lifted.rowsUnmuted, asksClosed: lifted.asksClosed, telegram,
+            };
         }
         if (!this.paymentProofs) throw new ServiceUnavailableException('payment proofs service unavailable');
+        const lifted = await this.unmute(chatId, by, reason);
+        const telegram = await this.telegramUnblock(chatId);
+        return { chatId, ...lifted, telegram };
+    }
+
+    /** Step 2 of notFake: close the chat's open fraud asks and unmute every row still at canReply 0. */
+    private async unmute(chatId: string, by: string, reason: string) {
         const now = new Date();
-        const closed = await this.paymentProofs.closeFraudAsks(chatId, by, now);
+        const closed = this.paymentProofs ? await this.paymentProofs.closeFraudAsks(chatId, by, now) : { proofIds: [] as string[], blocked: 0 };
+        const rows = await this.rows(chatId);
         const muted = rows.filter((r) => r.canReply === 0);
         if (!muted.length && !closed.proofIds.length) {
-            return { chatId, source: 'none' as const, changed: false, rowsUnmuted: 0, asksClosed: [] as string[] };
+            return { source: 'none' as const, changed: false, rowsUnmuted: 0, asksClosed: [] as string[] };
         }
         const source = closed.blocked > 0 ? 'fraud_block' as const : 'unknown' as const;
         const entry: FakePaymentHistoryEntry = { action: 'unmute', by, reason, at: now, proofIds: closed.proofIds, source };
@@ -628,7 +650,36 @@ export class FakePaymentService {
             { label: 'Persona rows unmuted', value: `${muted.length} of ${rows.length}` },
             { label: 'Fraud asks closed', value: String(closed.proofIds.length) },
         ]);
-        return { chatId, source, changed: true, rowsUnmuted: muted.length, asksClosed: closed.proofIds };
+        return { source, changed: true, rowsUnmuted: muted.length, asksClosed: closed.proofIds };
+    }
+
+    /** HTTP for the Telegram step; a field so tests can replace it. */
+    telegramGet: TelegramGet = defaultTelegramGet;
+
+    /**
+     * Step 3 of notFake, and the retry route: tg-aut /unblockuser on each client of the chat's persona rows (or only
+     * the named clients). Read-only on our DB. Never throws on a client failure; a bad lookup returns an error entry.
+     */
+    async telegramUnblock(rawChatId: string, onlyClientIds?: unknown): Promise<TelegramUnblock> {
+        const chatId = this.chatIdOrThrow(rawChatId);
+        if (this.isWebChatId(chatId)) return { skipped: 'web_chat', clients: [], ok: [], failed: [] };
+        const only = Array.isArray(onlyClientIds)
+            ? onlyClientIds.filter((c): c is string => typeof c === 'string' && c.trim() !== '').map((c) => c.trim()).slice(0, 50)
+            : undefined;
+        let targets: TelegramClientRef[] = [];
+        try {
+            const profiles = (await this.rows(chatId)).map((r) => r.profile);
+            const clients = typeof this.userDataModel.db?.collection === 'function'
+                ? await this.userDataModel.db.collection(CLIENTS_COLLECTION).find({}, { projection: { _id: 0, clientId: 1, dbcoll: 1, repl: 1 } }).toArray() as unknown as TelegramClientRef[]
+                : [];
+            targets = clientsForProfiles(clients, profiles, only);
+        } catch (e) {
+            this.logger.warn(`fake-payment telegram-unblock ${FakePaymentService.masked(chatId)}: client lookup failed: ${maskDigitRuns((e as Error)?.message ?? e)}`);
+            return { clients: [], ok: [], failed: [], error: 'client lookup failed' };
+        }
+        const res = await unblockOnClients(chatId, targets, this.telegramGet);
+        this.logger.warn(`fake-payment telegram-unblock ${FakePaymentService.masked(chatId)}: ok [${res.ok.join(',')}] failed [${res.clients.filter((c) => !c.ok).map((c) => `${c.clientId}:${c.error}`).join(',')}]`);
+        return res;
     }
 
     /** Audit trail in the ops channel. Fire-and-forget: the write already happened, a failed notice must not undo it. */

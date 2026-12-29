@@ -66,8 +66,8 @@ describe('PaymentProofsService views', () => {
     it('view=check: one entry per chat with history and clientHost on every card', async () => {
         const r = await service.views({ view: 'check' }, NOW);
         expect(r.view).toBe('check');
-        // 400 (canReply 0) is in muted only; 900 (marked, no proof left) is hidden: nothing to stamp.
-        expect(r.counts).toEqual({ check: 1, muted: 1, refused: 1 });
+        // 400 (canReply 0) is in muted, and its blocked fake refusal in refused too; 900 (marked, no proof left) is hidden.
+        expect(r.counts).toEqual({ check: 1, muted: 1, refused: 2 });
         const e = (r.entries as any[]).find((x) => x.chatId === '100');
         expect(e).toMatchObject({ username: 'payer100', totalCredited: 600, highValue: true, fakeSignal: false });
         expect(e.history).toHaveLength(2);
@@ -156,7 +156,8 @@ describe('PaymentProofsService views', () => {
 
     it('view=refused and the client filter', async () => {
         const r = await service.views({ view: 'refused' }, NOW);
-        expect((r.entries as any[]).map((x) => x.chatId)).toEqual(['300']);
+        // 300 looks genuine; 400's fake_blocked PERSONA_PAYEE payment shows as called fake, with the chat blocked now.
+        expect((r.entries as any[]).map((x) => [x.chatId, x.kind, x.blocked, x.blockedByBot])).toEqual([['400', 'fake', true, true], ['300', 'genuine', false, false]]);
         expect((await service.views({ view: 'refused', client: 'other1' }, NOW)).entries).toEqual([]);
     });
 

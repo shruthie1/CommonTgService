@@ -4,7 +4,7 @@
  * Pure rules over rows already run through classify + buildReviewModel; fixtures are small realistic chats.
  */
 import { DEFAULT_REVIEW_OPTIONS, buildReviewModel, classify, stampOf } from '../payment-proofs.classify';
-import { ASK_UNANSWERED_MS, ChatUser, buildViews, isHiddenEntry, isRealFakeReason } from '../payment-proofs.views';
+import { ASK_UNANSWERED_MS, ChatUser, RefusedEntry, RefusedKind, buildViews, isHiddenEntry, isRealFakeReason } from '../payment-proofs.views';
 
 const T0 = Date.parse('2026-11-06T06:00:00Z'); // 11:30 IST
 let n = 0;
@@ -24,6 +24,9 @@ const refused = (outcome: string, reasons: string[], over: Record<string, unknow
     row({ amount: 100, verdict: { outcome, reasons, payee: 'ours', fakeScore: 0, fakeSignals: [] }, ...over });
 const user = (chatId: string, profile: string, over: Partial<ChatUser> = {}): ChatUser =>
     ({ chatId, profile, clientId: `${profile}1`, username: `u${chatId.slice(-4)}`, canReply: 1, payAmount: 0, ...over });
+
+/** The refused entries of one kind: genuine (refused but looks genuine) or fake (the bot called it fake). */
+const ofKind = (v: { refused: RefusedEntry[] }, kind: RefusedKind) => v.refused.filter((e) => e.kind === kind);
 
 function views(rows: any[], users: ChatUser[] = []) {
     const items = rows.map((r) => ({ row: r, c: classify(r) }));
@@ -240,20 +243,75 @@ describe('view refused ("Refused but looks genuine")', () => {
         ['unfinished receipt', { verdict: { outcome: 'not_receipt', reasons: ['NOT_FINISHED'], payee: 'ours', fakeScore: 0 } }],
         ['over the ₹1,000 rule', { verdict: { outcome: 'over_limit', reasons: ['OVER_1000'], payee: 'ours', fakeScore: 0 } }],
         ['credited on another client', { verdict: { outcome: 'cross_client', reasons: ['CREDITED_ELSEWHERE'], payee: 'ours', fakeScore: 0 } }],
-    ])('skips: %s', (_label, over) => {
-        expect(views([genuine(over)]).refused).toEqual([]);
+    ])('not genuine: %s', (_label, over) => {
+        expect(ofKind(views([genuine(over)]), 'genuine')).toEqual([]);
     });
 
     it('skips a non-unique image and a proof credited later in the chat within 24 h', () => {
         const v1 = views([genuine({ imageSha256: 'dup' }), credited(100, { chatId: 'Z', imageSha256: 'dup' })]);
-        expect(v1.refused).toEqual([]);
+        expect(ofKind(v1, 'genuine')).toEqual([]);
         const v2 = views([genuine(), credited(100, { chatId: 'R' })]);
         expect(v2.refused).toEqual([]);
     });
 
-    it('credited proofs and marked chats never appear', () => {
+    it('credited proofs never appear; a marked chat\'s refusal is no genuine one', () => {
         expect(views([credited(100, { chatId: 'R' })]).refused).toEqual([]);
-        expect(views([genuine()], [user('R', 'ramya', { fakePaymentAt: new Date(T0), canReply: 0 })]).refused).toEqual([]);
+        expect(ofKind(views([genuine()], [user('R', 'ramya', { fakePaymentAt: new Date(T0), canReply: 0 })]), 'genuine')).toEqual([]);
+    });
+});
+
+/**
+ * Refused, kind fake (owner 2026-12-30: "loosen the filters so we can get this in TG Chats ... fake or blocked or
+ * refused"). Shapes from live chats of 2026-12-29: a genuine payment the bot called fake, then re-sent many times.
+ */
+describe('view refused, kind fake: payments the bot called fake, one per payment', () => {
+    const at = (min: number) => ({ createdAt: new Date(T0 + min * 60_000), time: { state: 'known', epochMs: T0 + min * 60_000 - 60_000 } });
+    const block = (reasons: string[]) => ({ ask: { kind: 'fraud', state: 'resolved', reasons, blockedAt: new Date(T0) } });
+    const ask = (amount: number, reasons: string[], payee: string, over: Record<string, unknown> = {}) =>
+        row({ amount, verdict: { outcome: 'fraud_ask', reasons, payee, fakeScore: 0, fakeSignals: [] }, ...over });
+
+    it('nidhi2 shape: ₹350 UPI_NOT_OURS blocked, then same-payment re-sends: one blocked entry', () => {
+        const sha = 'nidhi-350';
+        const v = views([
+            credited(150, { chatId: 'N', ...at(0) }),
+            ask(350, ['UPI_NOT_OURS'], 'foreign', { chatId: 'N', imageSha256: sha, ...at(10), ...block(['UPI_NOT_OURS']) }),
+            ask(350, ['UPI_NOT_OURS', 'SAME_PAYMENT_AS_WARNING'], 'foreign', { chatId: 'N', imageSha256: sha, ...at(14) }),
+            ask(350, ['UPI_NOT_OURS', 'SAME_PAYMENT_AS_WARNING'], 'foreign', { chatId: 'N', imageSha256: sha, ...at(18) }),
+        ], [user('N', 'nidhi', { clientId: 'nidhi2', canReply: 0 })]);
+        expect(v.muted.map((e) => e.chatId)).toEqual(['N']);
+        const fake = ofKind(v, 'fake');
+        expect(fake).toHaveLength(1);
+        expect(fake[0]).toMatchObject({ chatId: 'N', amount: 350, outcome: 'fraud_ask', blocked: true, blockedByBot: true, refusedReason: 'Payment check asked for proof: UPI_NOT_OURS' });
+    });
+
+    it('ramya1 shape: ₹150 PERSONA_PAYEE + UPI_NOT_OURS blocked, unblocked since, chat in check: listed, not blocked now', () => {
+        const v = views([
+            credited(50, { chatId: 'R1', ...at(0) }),
+            ask(150, ['PERSONA_PAYEE', 'UPI_NOT_OURS'], 'persona', { chatId: 'R1', ...at(60), ...block(['PERSONA_PAYEE', 'UPI_NOT_OURS']) }),
+        ], [user('R1', 'ramya')]);
+        const fake = ofKind(v, 'fake');
+        expect(fake.map((e) => [e.chatId, e.amount, e.blocked, e.blockedByBot])).toEqual([['R1', 150, false, true]]);
+        expect(fake[0].reasons).toEqual(['PERSONA_PAYEE', 'UPI_NOT_OURS']);
+    });
+
+    it('ramya2 shape: ₹350 UTR_REUSED_OTHER_AMOUNT blocked stays; ₹50 asks credited a minute later go', () => {
+        const v = views([
+            credited(50, { chatId: 'R2', utr: 'UTR424242424242', ...at(0) }),
+            ask(350, ['UTR_REUSED_OTHER_AMOUNT'], 'ours', { chatId: 'R2', utr: 'UTR424242424242', ...at(10), ...block(['UTR_REUSED_OTHER_AMOUNT']) }),
+            ask(50, ['NO_REAL_REFERENCE', 'FAKE_WARNING_OPEN'], 'ours', { chatId: 'R2', ...at(20) }),
+            credited(50, { chatId: 'R2', ...at(25) }),
+        ], [user('R2', 'ramya', { clientId: 'ramya2' })]);
+        expect(ofKind(v, 'fake').map((e) => [e.chatId, e.amount, e.reasons])).toEqual([['R2', 350, ['UTR_REUSED_OTHER_AMOUNT']]]);
+    });
+
+    it('not listed: credited, repeats, failed payments, not ours, other outcomes', () => {
+        const v = views([
+            row({ chatId: 'X', amount: 100, verdict: { outcome: 'fake_blocked', reasons: ['FAILED_PAYMENT_TO_SCREEN'], payee: 'ours', fakeScore: 0 } }),
+            row({ chatId: 'X', amount: 100, verdict: { outcome: 'not_ours', reasons: ['NOT_PAID_TO_US'], payee: 'foreign', fakeScore: 0 } }),
+            row({ chatId: 'X', amount: 100, verdict: { outcome: 'repeat', reasons: ['REPEAT_FILE'], payee: 'ours', fakeScore: 0 } }),
+            row({ chatId: 'X', amount: 100, verdict: { outcome: 'not_receipt', reasons: ['NOT_FINISHED'], payee: 'ours', fakeScore: 0 } }),
+        ]);
+        expect(ofKind(v, 'fake')).toEqual([]);
     });
 });
 
@@ -287,7 +345,7 @@ describe('review stamp (owner 2026-11-07)', () => {
         ], [user('A', 'ramya', { canReply: 0 })]);
         expect(v.muted.map((e) => e.chatId)).toEqual(['A']);
         expect(v.check.map((e) => e.chatId)).toEqual(['B']);
-        expect(v.refused.map((e) => e.chatId)).toEqual(['C']);
+        expect(ofKind(v, 'genuine').map((e) => e.chatId)).toEqual(['C']);
     });
 
     it('a marked chat with no proof left is hidden (nothing to stamp)', () => {

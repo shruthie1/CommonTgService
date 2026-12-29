@@ -17,6 +17,7 @@ describe('FakePaymentController: mark / unmark need no write key', () => {
         unmark: async (chatId: string) => { calls.push(`unmark:${chatId}`); return { chatId, marked: false }; },
         status: async (chatId: string) => ({ chatId, marked: false }),
         notFake: async (chatId: string, body: any) => { calls.push(`notFake:${chatId}:${body.by ?? ''}`); return { chatId, changed: true }; },
+        telegramUnblock: async (chatId: string, ids: any) => { calls.push(`tg:${chatId}:${JSON.stringify(ids ?? null)}`); return { clients: [], ok: [], failed: [] }; },
     };
     const saved = process.env.OPS_WRITE_KEY;
 
@@ -58,5 +59,11 @@ describe('FakePaymentController: mark / unmark need no write key', () => {
         const res = await request(app.getHttpServer()).post('/fake-payment/1118622422/not-fake').send({ by: 'ops', reason: 'real' });
         expect(res.status).toBe(200);
         expect(calls).toEqual(['notFake:1118622422:ops']);
+    });
+
+    it('POST /fake-payment/:chatId/telegram-unblock passes clientIds through (retry of failed clients)', async () => {
+        const res = await request(app.getHttpServer()).post('/fake-payment/1118622422/telegram-unblock').send({ clientIds: ['kavya2'] });
+        expect(res.status).toBe(200);
+        expect(calls).toEqual(['tg:1118622422:["kavya2"]']);
     });
 });
