@@ -41,6 +41,7 @@ import { ClientChannelsModule } from './components/client-channels/client-channe
 import { WebPushModule } from './components/web-push/web-push.module';
 import { ReviewAlertsModule } from './components/review-alerts/review-alerts.module';
 import { WebChatModule } from './components/web-chat/web-chat.module';
+import { UpiAccountsModule } from './components/upi-accounts/upi-accounts.module';
 import { AppService } from './app.service';
 import { RuntimeConfigService } from './control-plane/config/runtime-config.service';
 import { ScheduledJobsService } from './control-plane/jobs/scheduled-jobs.service';
@@ -84,6 +85,7 @@ import { AccountMaintenanceService } from './control-plane/maintenance/account-m
     WebPushModule,
     ReviewAlertsModule,
     WebChatModule,
+    UpiAccountsModule,
     FileModule.register(),
   ],
   providers: [

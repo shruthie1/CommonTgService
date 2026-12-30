@@ -676,6 +676,27 @@ export class ClientService implements OnModuleDestroy, OnModuleInit {
     }
   }
 
+  /**
+   * Sets clients.qrId only while it still holds `expected` (UPI accounts job, upi-accounts.service.ts). Returns false
+   * when the client is gone or its qrId changed meanwhile. Same cache and external-map refresh as update(); no
+   * per-client notice (the caller sends one notice per batch). Ids are never logged.
+   */
+  async setQrIdIf(clientId: string, expected: string | null, qrId: string): Promise<boolean> {
+    this.ensureInitialized();
+    if (typeof qrId !== 'string' || !qrId.trim()) throw new BadRequestException('qrId must be a non-empty string');
+    const filter: Record<string, unknown> = expected
+      ? { clientId, qrId: expected }
+      : { clientId, $or: [{ qrId: { $exists: false } }, { qrId: null }, { qrId: '' }] };
+    const updated = await this.executeWithRetry(() =>
+      this.clientModel.findOneAndUpdate(filter, { $set: { qrId } }, { returnDocument: 'after' }).lean().exec(),
+    );
+    if (!updated) return false;
+    this.clientsMap.set(clientId, updated as Client);
+    this.performPostUpdateTasks(updated as Client);
+    this.logger.log(`client-update kind=qr_set client=${clientId}`);
+    return true;
+  }
+
   async search(filter: ClientSearchFilter | ClientMongoQuery): Promise<Client[]> {
     try {
       const workingFilter = this.processTextSearchFields({ ...filter });

@@ -24,6 +24,7 @@ import { PaymentHealthService } from '../../components/payment-health/payment-he
 import { ClientChannelPostsService } from '../../components/client-channels/client-channel-posts.service';
 import { WebPushService } from '../../components/web-push/web-push.service';
 import { ReviewAlertsService } from '../../components/review-alerts/review-alerts.service';
+import { UpiAccountsService } from '../../components/upi-accounts/upi-accounts.service';
 
 const IST = 'Asia/Kolkata';
 /**
@@ -76,6 +77,7 @@ export class ScheduledJobsService implements OnModuleInit, OnModuleDestroy {
     @Optional() private readonly channelPosts?: ClientChannelPostsService,
     @Optional() private readonly webPushService?: WebPushService,
     @Optional() private readonly reviewAlerts?: ReviewAlertsService,
+    @Optional() private readonly upiAccounts?: UpiAccountsService,
   ) {}
 
   onModuleInit(): void {
@@ -135,6 +137,13 @@ export class ScheduledJobsService implements OnModuleInit, OnModuleDestroy {
     // subscription one read and done. One process per run by its own lease row (controlPlaneJobRuns 'review-alerts').
     this.register('cms-review-alerts', '* * * * *', async () => {
       await this.reviewAlerts?.runOnce();
+    }, { quiet: true });
+
+    // UPI accounts (upi-accounts.service.ts): every 5 min keep clients.qrId on a usable id and bring it home. Empty
+    // upiAccounts collection = one count and done. One process per run by its own lease row (controlPlaneJobRuns
+    // 'upi-accounts'), the same lease the API writes take.
+    this.register('cms-upi-accounts', '*/5 * * * *', async () => {
+      await this.upiAccounts?.reconcile();
     }, { quiet: true });
 
     // Run buffer warmup advancement 4× daily (was once) at spread, non-round IST times so no

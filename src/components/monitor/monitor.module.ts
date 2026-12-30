@@ -42,6 +42,6 @@ import { PoolSnapshotWriter } from './pool-snapshot.writer';
       }),
     },
   ],
-  exports: [PoolSnapshotWriter],
+  exports: [PoolSnapshotWriter, MonitorService],
 })
 export class MonitorModule {}

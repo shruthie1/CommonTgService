@@ -131,7 +131,7 @@ import {
   SqlQuery,
 } from './monitor-sql';
 import { chatRows, coverageNotes, coverageOf, foldParked, loadParked, PARKED_CHAT_CHUNK, ParkedIO, ParkedLoaded } from './monitor-parked';
-import { foldUpiRevenueWithCredits, proofKeyOf, UPI_PROOF_PROJECTION, UpiCountedCredit, UpiLedgerRow, UpiRevenueFold, upiRowsFromLedger, UpiWindow, upiRowItems } from './monitor-upi';
+import { foldUpiRevenueWithCredits, proofKeyOf, UPI_PROOF_PROJECTION, UpiCountedCredit, UpiLedgerRow, UpiRevenueFold, upiRowsFromLedger, UpiWindow, upiRowItems, UPI_LAXMI_KEY } from './monitor-upi';
 import { parseProofId } from '../payment-proofs/payment-proofs.classify';
 import {
   addDays,
@@ -3202,6 +3202,23 @@ export class MonitorService implements OnModuleInit, OnModuleDestroy {
       likely: moneyOf(items.filter((i) => i.rule === 'qr')),
       notes,
     };
+  }
+
+  /**
+   * Money of the window from the SAME cached fold as GET /monitor/upi-revenue (no second calculation), for the UPI
+   * accounts job: `byKey` = ₹ per id row key (upiRowKey(normUpi(id))), confirmed + likely; `byClient` = ₹ per clientId
+   * over every counted credit except the laxmi row. Throws (503) when the fold is unavailable.
+   */
+  async upiMoneyByIdAndClient(window: UpiWindow): Promise<{ asOf: number; today: string; byKey: Record<string, number>; byClient: Record<string, number> }> {
+    const { meta, snap } = await this.upiRevenueSnapshot(window);
+    const byKey: Record<string, number> = {};
+    const byClient: Record<string, number> = {};
+    for (const c of snap.credits) {
+      byKey[c.key] = (byKey[c.key] ?? 0) + c.rupees;
+      const client = c.proof?.clientId;
+      if (c.key !== UPI_LAXMI_KEY && typeof client === 'string' && client) byClient[client] = (byClient[client] ?? 0) + c.rupees;
+    }
+    return { asOf: meta.asOf, today: meta.to, byKey, byClient };
   }
 
   /** One fold per window (60 s fresh, stale up to 15 min), shared by the table and its drill-down. Mongo failure = 503. */
