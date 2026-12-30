@@ -1,6 +1,6 @@
 import {
-    MAX_SINGLE_PER_WINDOW, alertPayload, blockWhy, creditWhy, pickBlockAlerts, pickCreditAlerts, rankAlerts, splitForSummary,
-    summaryPayload, AlertCandidate,
+    MAX_SINGLE_PER_WINDOW, alertPayload, blockWhy, creditWhy, pickBlockAlerts, pickCreditAlerts, pickPaidAlerts, pickRefusedAlerts, rankAlerts,
+    splitForSummary, summaryPayload, AlertCandidate,
 } from '../review-alerts.rules';
 import { MIN, NOW, RowSpec, row, snapshotOf } from './fixtures';
 import { ChatUser } from '../../payment-proofs/payment-proofs.views';
@@ -198,5 +198,157 @@ describe('review alerts: payload, rank, summary', () => {
         const p = summaryPayload(xs);
         expect(p).toEqual(expect.objectContaining({ type: 'review-alert', title: '5 to review', tag: 'review:summary' }));
         expect(p.body).not.toContain('987654321');
+    });
+});
+
+describe('pickPaidAlerts (owner 2026-12-30): every credited payment of ₹200 or more', () => {
+    const paid = (...specs: RowSpec[]) => pickPaidAlerts(snapshotOf(specs.map((o) => row(o))).items, NOW);
+
+    it('₹200 is told, ₹199 is not', () => {
+        expect(paid({ ago: 1, outcome: 'credited', amount: 200 }, { ago: 1, outcome: 'credited', amount: 199 }).map((a) => a.amount)).toEqual([200]);
+    });
+
+    it('two payments of one chat on one day are two alerts, each with its own tag', () => {
+        const two = paid({ ago: 9, outcome: 'credited', amount: 300 }, { ago: 1, outcome: 'credited', amount: 250 });
+        expect(two.map((a) => a.amount)).toEqual([300, 250]);
+        expect(new Set(two.map((a) => a.key)).size).toBe(2);
+        expect(new Set(two.map((a) => alertPayload(a).tag)).size).toBe(2);
+    });
+
+    it.each(['other', 'old_time', 'fraud_ask', 'not_ours', 'repeat', 'over_limit'])('not credited (%s): no paid alert', (outcome) => {
+        expect(paid({ ago: 1, outcome, amount: 350 })).toEqual([]);
+    });
+
+    it('older than an hour: no backlog', () => {
+        expect(paid({ ago: 61, outcome: 'credited', amount: 350 })).toEqual([]);
+    });
+
+    it('the push says the amount and client, opens the credited list of that chat, and carries no chat id in its text', () => {
+        const p = alertPayload(paid({ ago: 1, outcome: 'credited', amount: 350, chatId: '5550009' })[0]);
+        expect(p).toMatchObject({ lane: 'paid', title: 'Paid ₹350', body: '₹350 credited · ramya1', url: '/review?tab=all&result=credited&chat=5550009' });
+        expect(`${p.title} ${p.body}`).not.toContain('5550009');
+    });
+});
+
+describe('pickRefusedAlerts: Check this payment (a refused screenshot that may be genuine)', () => {
+    /** The payment check asked for proof on a soft sign and blocked the chat 5 min later (canReply 0, system mark). */
+    const blockedAsk = (ago: number, reasons = ['TXN_ID_DATE_MISMATCH']): RowSpec['ask'] => ({
+        kind: 'fraud', state: 'open', reasons, openedAt: new Date(NOW - ago * MIN), blockedAt: new Date(NOW - (ago - 5) * MIN),
+    });
+    const blocked = (o: Partial<RowSpec> & { ago: number }): RowSpec => ({
+        outcome: 'fraud_ask', reasons: ['TXN_ID_DATE_MISMATCH'], amount: 150, ask: blockedAsk(o.ago, o.reasons ?? ['TXN_ID_DATE_MISMATCH']), ...o,
+    });
+    const unreadable = (o: Partial<RowSpec> & { ago: number }): RowSpec => ({ outcome: 'other', reasons: ['PAYEE_UNKNOWN'], payee: 'unknown', amount: 150, ...o });
+    const botMark = (chatId = '5550001'): ChatUser => ({ chatId, profile: 'ramya', canReply: 0, fakePaymentAt: new Date(NOW - 10 * MIN), fakePaymentBy: 'system:proof-gate' });
+    const refused = (rows: PaymentProofRow[], users: ChatUser[] = [botMark()], now = NOW) => {
+        const s = snapshotOf(rows, users, now);
+        return pickRefusedAlerts(s.items, s.users, now);
+    };
+    const due = (specs: RowSpec[], users?: ChatUser[], now = NOW) => refused(specs.map((o) => row(o, now)), users, now).due;
+
+    it('blocked by the bot on a soft sign: alerts, even though the chat is blocked (canReply 0, system mark)', () => {
+        const d = due([blocked({ ago: 20 })]);
+        expect(d).toEqual([expect.objectContaining({ key: '5550001:refused:2026-12-26', lane: 'refused', amount: 150, reasons: ['blocked'], why: 'Blocked by bot' })]);
+    });
+
+    it('payee unreadable (outcome other + PAYEE_UNKNOWN): alerts', () => {
+        expect(due([unreadable({ ago: 20 })], [])).toEqual([expect.objectContaining({ lane: 'refused', reasons: ['payee_unknown'], why: 'Payee unreadable' })]);
+    });
+
+    it('neither reason: no alert (asked for proof but not blocked; other without PAYEE_UNKNOWN; PAYEE_UNKNOWN on another outcome)', () => {
+        expect(due([{ ago: 20, outcome: 'fraud_ask', reasons: ['TXN_ID_DATE_MISMATCH'], ask: { kind: 'fraud', state: 'open', openedAt: new Date(NOW - 20 * MIN) } }], [])).toEqual([]);
+        expect(due([{ ago: 20, outcome: 'other', reasons: ['AMOUNT_BELOW_MIN'], payee: 'unknown' }], [])).toEqual([]);
+        expect(due([{ ago: 20, outcome: 'old_time', reasons: ['PAYEE_UNKNOWN'] }], [])).toEqual([]);
+        expect(due([{ ago: 20, outcome: 'credited', reasons: ['PAYEE_UNKNOWN'] }], [])).toEqual([]);
+    });
+
+    it.each(['blocked', 'payee_unknown'])('%s: ₹20 to under ₹1,000 only', (why) => {
+        const make = why === 'blocked' ? blocked : unreadable;
+        expect(due([make({ ago: 20, amount: 20 })]).map((a) => a.amount)).toEqual([20]);
+        expect(due([make({ ago: 20, amount: 19 })])).toEqual([]);
+        expect(due([make({ ago: 20, amount: 999 })]).map((a) => a.amount)).toEqual([999]);
+        expect(due([make({ ago: 20, amount: 1000 })])).toEqual([]);
+    });
+
+    const PROVEN = ['DISCLAIMER_SHORT', 'DISCLAIMER_LONG', 'SECOND_FAKE', 'LAXMI_PAYEE', 'PERSONA_PAYEE', 'UPI_NOT_OURS', 'FAKE_TEXT',
+        'EDITED_PICTURE', 'AI_WATERMARK', 'BLOCKLIST_A', 'UTR_REUSED_OTHER_AMOUNT'];
+    it.each(PROVEN)('hard proof %s: never alerts, blocked or unreadable', (code) => {
+        expect(due([blocked({ ago: 20, reasons: [code] })])).toEqual([]);
+        expect(due([unreadable({ ago: 20, reasons: ['PAYEE_UNKNOWN', code] })], [])).toEqual([]);
+    });
+
+    it('hard proof only in the ask (SECOND_FAKE on the block): no alert', () => {
+        expect(due([{ ...blocked({ ago: 20 }), ask: blockedAsk(20, ['SECOND_FAKE']) }])).toEqual([]);
+    });
+
+    it.each(['FAILED_PAYMENT', 'FAILED_PAYMENT_TO_SCREEN', 'NOT_FINISHED', 'STATUS_FAILED', 'STATUS_PENDING'])('failed or unfinished payment (%s): no alert', (code) => {
+        expect(due([blocked({ ago: 20, reasons: ['TXN_ID_DATE_MISMATCH', code] })])).toEqual([]);
+        expect(due([unreadable({ ago: 20, reasons: ['PAYEE_UNKNOWN', code] })], [])).toEqual([]);
+    });
+
+    it.each(['cross_client', 'not_ours', 'repeat', 'not_receipt', 'over_limit'])('outcome %s: no alert, even when the bot blocked', (outcome) => {
+        expect(due([blocked({ ago: 20, outcome })])).toEqual([]);
+    });
+
+    it('a repeat in the chat (same image again) alerts once, for the first screenshot', () => {
+        const a = row(unreadable({ ago: 30, sha: 'img-r' }));
+        const b = row(unreadable({ ago: 20, sha: 'img-r' }));
+        const d = refused([a, b], []).due;
+        expect(d.map((x) => x.proofId)).toEqual([`${a.clientId}-${a.chatId}-${a.telegramMsgId}`]);
+    });
+
+    it('a reused receipt: same UTR credited in another chat, or same image as another chat: no alert', () => {
+        expect(refused([row({ chatId: 'A1', ago: 50, outcome: 'credited', utr: 'TXN111222333' }), row(unreadable({ chatId: 'B1', ago: 20, utr: 'TXN111222333' }))], []).due).toEqual([]);
+        expect(refused([row({ chatId: 'A2', ago: 50, outcome: 'not_ours', sha: 'img-x' }), row(unreadable({ chatId: 'B2', ago: 20, sha: 'img-x' }))], []).due).toEqual([]);
+    });
+
+    it('credited since in the chat: no alert; a credit before it does not count', () => {
+        expect(due([blocked({ ago: 30 }), { ago: 15, outcome: 'credited' }])).toEqual([]);
+        expect(due([{ ago: 40, outcome: 'credited' }, blocked({ ago: 30 })])).toHaveLength(1);
+    });
+
+    it('reviewed (stamped after the block): no alert', () => {
+        expect(due([blocked({ ago: 30, review: { decision: 'fine', at: new Date(NOW - 2 * MIN) } })])).toEqual([]);
+        expect(due([unreadable({ ago: 30, review: { decision: 'fake', at: new Date(NOW - 2 * MIN) } })], [])).toEqual([]);
+    });
+
+    it('marked fake by an operator: no alert; the payment check\'s own mark does not count', () => {
+        const op: ChatUser = { chatId: '5550001', profile: 'ramya', canReply: 0, fakePaymentAt: new Date(NOW - 2 * MIN), fakePaymentBy: 'tg-chats' };
+        const noBy: ChatUser = { chatId: '5550001', profile: 'ramya', canReply: 0, fakePaymentAt: new Date(NOW - 2 * MIN) };
+        expect(due([blocked({ ago: 20 })], [op])).toEqual([]);
+        expect(due([blocked({ ago: 20 })], [noBy])).toEqual([]);
+        expect(due([blocked({ ago: 20 })], [botMark(), { chatId: '5550001', profile: 'kavya', canReply: 1 }])).toHaveLength(1);
+    });
+
+    it('waits like Credit it: under ₹300 10 min, ₹300+ 3 min, and nextDueAt says when', () => {
+        const r = row(unreadable({ ago: 0, amount: 100 }));
+        const early = refused([r], [], NOW + 10 * MIN - 1000);
+        expect(early).toEqual({ due: [], nextDueAt: NOW + 10 * MIN });
+        expect(refused([r], [], NOW + 10 * MIN).due).toHaveLength(1);
+        expect(refused([row(unreadable({ ago: 0, amount: 300 }))], [], NOW + 3 * MIN).due).toHaveLength(1);
+    });
+
+    it('no backlog: 60 min old alerts, 61 min old does not', () => {
+        expect(due([unreadable({ ago: 60 })], [])).toHaveLength(1);
+        expect(due([unreadable({ ago: 61 })], [])).toEqual([]);
+    });
+
+    it('one alert per chat and IST day: the highest amount; another chat is its own alert', () => {
+        const d = due([unreadable({ ago: 50, amount: 100 }), blocked({ ago: 40, amount: 250 }), unreadable({ ago: 30, amount: 50 }), unreadable({ chatId: '5550002', ago: 30, amount: 40 })]);
+        expect(d.map((a) => [a.key, a.amount]).sort()).toEqual([['5550001:refused:2026-12-26', 250], ['5550002:refused:2026-12-26', 40]]);
+    });
+
+    it('the push: amount, client and reason; opens the not-credited list of that chat; no chat id or name in its text', () => {
+        const p = alertPayload(due([blocked({ ago: 20, chatId: '5550009', amount: 50 })], [botMark('5550009')])[0]);
+        expect(p).toEqual({
+            type: 'review-alert', lane: 'refused', title: 'Check this payment ₹50', body: '₹50 refused · ramya1 · Blocked by bot',
+            url: '/review?tab=all&result=not_credited&chat=5550009', tag: 'review:refused:5550009',
+        });
+        expect(`${p.title} ${p.body}`).not.toContain('5550009');
+    });
+
+    it('a summary of refused alerts only opens the not-credited list', () => {
+        const xs = due(['5551', '5552'].map((chatId) => unreadable({ chatId, ago: 20 })), []);
+        expect(summaryPayload(xs)).toEqual(expect.objectContaining({ lane: 'refused', url: '/review?tab=all&result=not_credited' }));
     });
 });

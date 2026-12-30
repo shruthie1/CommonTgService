@@ -115,10 +115,10 @@ describe('ReviewAlertsService: minute job', () => {
         const w = world();
         const svc = w.make();
         await w.subscribe(svc);
-        w.add({ chatId: '888', ago: 2, outcome: 'credited', amount: 200, reasons: ['EDITED_PICTURE'] });
+        w.add({ chatId: '888', ago: 2, outcome: 'credited', amount: 150, reasons: ['EDITED_PICTURE'] });
         await svc.runOnce(NOW);
         expect(w.sent).toHaveLength(1);
-        expect(w.sent[0].payload).toEqual(expect.objectContaining({ lane: 'block', title: 'Block it? ₹200', url: '/review/check/888', tag: 'review:block:888' }));
+        expect(w.sent[0].payload).toEqual(expect.objectContaining({ lane: 'block', title: 'Block it? ₹150', url: '/review/check/888', tag: 'review:block:888' }));
     });
 
     it('double send: the next minutes send nothing again, and do not reread the window with nothing new', async () => {
@@ -231,7 +231,7 @@ describe('ReviewAlertsService: minute job', () => {
         await svc.runOnce(NOW);
         expect(w.sent).toEqual([]);
         expect(w.alerts.docs).toEqual([]);
-        w.add({ chatId: '888', ago: 1, outcome: 'credited', amount: 500, reasons: ['EDITED_PICTURE'] });
+        w.add({ chatId: '888', ago: 1, outcome: 'credited', amount: 150, reasons: ['EDITED_PICTURE'] });
         await svc.runOnce(NOW + MIN);
         expect(w.sent.map((s) => s.payload.lane)).toEqual(['block']);
     });
@@ -291,7 +291,7 @@ describe('ReviewAlertsService: minute job', () => {
         w.add({ chatId: '777', ago: 15 });
         await svc.runOnce(NOW);
         w.results.delete(s.endpoint);
-        w.add({ chatId: '777', ago: 0, outcome: 'credited', amount: 350 }, NOW + MIN);
+        w.add({ chatId: '777', ago: 0, outcome: 'credited', amount: 150 }, NOW + MIN);
         expect(await svc.runOnce(NOW + MIN)).toEqual(expect.objectContaining({ dropped: 1, claimed: 0 }));
         expect(w.alerts.docs[0].state).toBe('dropped');
         expect(w.sent).toHaveLength(0);
@@ -393,5 +393,103 @@ describe('/review-alerts routes need the API key (global AuthGuard)', () => {
 
     it.each(routes)('%s %s is allowed with the API key', (method, path) => {
         expect(new AuthGuard().canActivate(ctx(req(path, method, { 'x-api-key': 'santoor' })))).toBe(true);
+    });
+});
+
+describe('ReviewAlertsService: paid alerts (owner 2026-12-30)', () => {
+    const paidTitles = (w: ReturnType<typeof world>) => w.sent.filter((x) => x.payload.lane === 'paid').map((x) => x.payload.title);
+
+    it('live lanes: five payments in one minute are five pushes, never a summary; the next run sends nothing again', async () => {
+        const w = world();
+        const svc = w.makeLive();
+        await w.subscribe(svc);
+        for (const amount of [200, 250, 300, 350, 400]) w.add({ chatId: `555${amount}`, ago: 1, outcome: 'credited', amount });
+        await svc.runOnce(NOW);
+        expect(paidTitles(w).sort()).toEqual(['Paid ₹200', 'Paid ₹250', 'Paid ₹300', 'Paid ₹350', 'Paid ₹400']);
+        expect(w.sent.some((x) => x.payload.tag === 'review:summary')).toBe(false);
+        await w.makeLive().runOnce(NOW + MIN);
+        expect(paidTitles(w)).toHaveLength(5);
+    });
+
+    it('paid pushes do not use up the single "Block it?" pushes', async () => {
+        const w = world();
+        const svc = w.makeLive();
+        await w.subscribe(svc);
+        for (let i = 0; i < 4; i++) w.add({ chatId: `55501${i}`, ago: 2, outcome: 'credited', amount: 300 });
+        await svc.runOnce(NOW);
+        w.add({ chatId: '5550200', ago: 0, outcome: 'credited', amount: 50, reasons: ['EDITED_PICTURE'] }, NOW + MIN);
+        await svc.runOnce(NOW + MIN);
+        expect(w.sent.filter((x) => x.payload.lane === 'block').map((x) => x.payload.title)).toEqual(['Block it? ₹50']);
+    });
+
+    it('a failed paid push is sent again the next minute', async () => {
+        const w = world();
+        const svc = w.makeLive();
+        const phone = await w.subscribe(svc);
+        w.results.set(phone.endpoint, { ok: false, status: 500 });
+        w.add({ ago: 1, outcome: 'credited', amount: 350 });
+        await svc.runOnce(NOW);
+        w.results.delete(phone.endpoint);
+        await svc.runOnce(NOW + MIN);
+        expect(paidTitles(w)).toEqual(['Paid ₹350']);
+    });
+});
+
+describe('ReviewAlertsService: Check this payment (refused, may be genuine)', () => {
+    const refusedSent = (w: ReturnType<typeof world>) => w.sent.filter((x) => x.payload.lane === 'refused').map((x) => x.payload);
+    const botBlock = (ago: number, reasons = ['TXN_ID_DATE_MISMATCH']): RowSpec => ({
+        ago, outcome: 'fraud_ask', reasons, amount: 150,
+        ask: { kind: 'fraud', state: 'open', reasons, openedAt: new Date(NOW - ago * MIN), blockedAt: new Date(NOW - (ago - 5) * MIN) },
+    });
+    const systemMark = (chatId: string): ChatUser => ({ chatId, profile: 'ramya', canReply: 0, fakePaymentAt: new Date(NOW - 10 * MIN), fakePaymentBy: 'system:proof-gate' });
+
+    it('live lanes: a chat the bot blocked on a soft sign gets one push and one alert row', async () => {
+        const w = world();
+        const svc = w.makeLive();
+        await w.subscribe(svc);
+        w.setUsers([systemMark('7001')]);
+        w.add({ chatId: '7001', ...botBlock(20) });
+        await svc.runOnce(NOW);
+        expect(refusedSent(w)).toEqual([{
+            type: 'review-alert', lane: 'refused', title: 'Check this payment ₹150', body: '₹150 refused · ramya1 · Blocked by bot',
+            url: '/review?tab=all&result=not_credited&chat=7001', tag: 'review:refused:7001',
+        }]);
+        expect(w.alerts.docs).toEqual([expect.objectContaining({ _id: '7001:refused:2026-12-26', lane: 'refused', state: 'sent', reasons: ['blocked'] })]);
+        await w.makeLive().runOnce(NOW + MIN);
+        expect(refusedSent(w)).toHaveLength(1);
+    });
+
+    it('payee unreadable: sent when its wait ends with no new screenshot, also while the credit lane is held', async () => {
+        const w = world();
+        const svc = w.makeLive();
+        await w.subscribe(svc);
+        w.add({ chatId: '7002', ago: 0, amount: 100, outcome: 'other', reasons: ['PAYEE_UNKNOWN'], payee: 'unknown' });
+        expect(await svc.runOnce(NOW)).toEqual(expect.objectContaining({ picked: 0 }));
+        expect(await svc.runOnce(NOW + 5 * MIN)).toEqual({ skipped: 'nothing_new' });
+        await svc.runOnce(NOW + 10 * MIN);
+        expect(refusedSent(w).map((p) => p.body)).toEqual(['₹100 refused · ramya1 · Payee unreadable']);
+    });
+
+    it('a clear fake the bot blocked (persona payee) or a chat an operator marked fake: no push', async () => {
+        const w = world();
+        const svc = w.makeLive();
+        await w.subscribe(svc);
+        w.setUsers([systemMark('7003'), { chatId: '7004', profile: 'ramya', canReply: 0, fakePaymentAt: new Date(NOW - 2 * MIN), fakePaymentBy: 'tg-chats' }]);
+        w.add({ chatId: '7003', ...botBlock(20, ['PERSONA_PAYEE']) });
+        w.add({ chatId: '7004', ...botBlock(20) });
+        await svc.runOnce(NOW);
+        expect(refusedSent(w)).toEqual([]);
+    });
+
+    it('one push per chat and day: a second refused screenshot of a lower amount sends nothing', async () => {
+        const w = world();
+        const svc = w.makeLive();
+        await w.subscribe(svc);
+        w.setUsers([systemMark('7005')]);
+        w.add({ chatId: '7005', ...botBlock(30) });
+        await svc.runOnce(NOW);
+        w.add({ chatId: '7005', ...botBlock(20), amount: 50 });
+        await svc.runOnce(NOW + MIN);
+        expect(refusedSent(w).map((p) => p.title)).toEqual(['Check this payment ₹150']);
     });
 });

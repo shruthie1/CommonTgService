@@ -8,7 +8,7 @@ import { PaymentProofsService } from '../payment-proofs/payment-proofs.service';
 import { PAYMENT_PROOF_MODEL } from '../payment-proofs/schemas/payment-proof.schema';
 import {
     ALERT_FRESH_MS, AlertCandidate, AlertLane, PushPayload, SUMMARY_WINDOW_MS, alertPayload, pickBlockAlerts, pickCreditAlerts,
-    rankAlerts, splitForSummary, summaryPayload,
+    pickPaidAlerts, pickRefusedAlerts, rankAlerts, splitForSummary, summaryPayload,
 } from './review-alerts.rules';
 import {
     OPERATOR_PUSH_SUBSCRIPTION_MODEL, OperatorPushSubscriptionRow, REVIEW_ALERT_MODEL, ReviewAlertRow,
@@ -50,7 +50,8 @@ const isDuplicateKey = (e: unknown) => (e as { code?: number })?.code === 11000;
 const str = (v: unknown) => (typeof v === 'string' ? v.trim() : '');
 
 /**
- * Review push alerts to operator phones (docs/design/2026-12-26-review-push-alerts.md): "Credit it?" and "Block it?".
+ * Review push alerts to operator phones (docs/design/2026-12-26-review-push-alerts.md): "Credit it?" (held), "Block it?",
+ * "Paid" and "Check this payment".
  * runOnce() is the CMS minute job: one cheap subscription check, a lease so one process runs, one newest-screenshot
  * read, and the rules over the cached payment-proofs window only when something is new or due.
  */
@@ -175,8 +176,12 @@ export class ReviewAlertsService {
             if (Number.isFinite(t) && t > seen) seen = t;
         }
         const credit = this.lanes.includes('credit') ? pickCreditAlerts(snap.items, snap.users, now, snap.marked) : { due: [], nextDueAt: null };
-        this.nextDueAt = credit.nextDueAt;
-        const picks = rankAlerts([...credit.due, ...pickBlockAlerts(snap.check, snap.items, now)]);
+        const refused = pickRefusedAlerts(snap.items, snap.users, now);
+        const waits = [credit.nextDueAt, refused.nextDueAt].filter((t): t is number => t !== null);
+        this.nextDueAt = waits.length ? Math.min(...waits) : null;
+        const picks = rankAlerts([
+            ...credit.due, ...refused.due, ...pickBlockAlerts(snap.check, snap.items, now), ...pickPaidAlerts(snap.items, now),
+        ]);
 
         const pickKeys = new Set(picks.map((p) => p.key));
         let dropped = 0;
@@ -195,9 +200,12 @@ export class ReviewAlertsService {
             return result;
         }
 
-        const recentSingles = await this.alerts.countDocuments({ state: 'sent', summary: { $ne: true }, sentAt: { $gte: new Date(now - SUMMARY_WINDOW_MS) } });
-        const { singles, summary } = splitForSummary(claimed, recentSingles);
-        for (const c of singles) await this.finish([c], await this.sendToAll(alertPayload(c), vapid, now), token, now, false, result);
+        // A payment always gets its own push: it is neither folded into "N to review" nor counted toward it.
+        const paid = claimed.filter((c) => c.lane === 'paid');
+        const toReview = claimed.filter((c) => c.lane !== 'paid');
+        const recentSingles = await this.alerts.countDocuments({ state: 'sent', lane: { $ne: 'paid' }, summary: { $ne: true }, sentAt: { $gte: new Date(now - SUMMARY_WINDOW_MS) } });
+        const { singles, summary } = splitForSummary(toReview, recentSingles);
+        for (const c of [...paid, ...singles]) await this.finish([c], await this.sendToAll(alertPayload(c), vapid, now), token, now, false, result);
         if (summary.length) {
             result.summary = summary.length;
             await this.finish(summary, await this.sendToAll(summaryPayload(summary), vapid, now), token, now, true, result);

@@ -31,8 +31,8 @@ export const OperatorPushSubscriptionSchema = new mongoose.Schema(
 OperatorPushSubscriptionSchema.index({ endpoint: 1 }, { unique: true });
 
 /**
- * One alert per chat, lane and IST day: `_id` = chatId:lane:day is the claim (unique), so two processes or a re-run
- * never send it twice. state: claimed (sending) -> sent | failed (retried up to MAX_SEND_ATTEMPTS) ; dropped = a
+ * One alert per chat, lane and IST day (`_id` = chatId:lane:day), or per payment (`_id` = proofId:paid). The unique
+ * `_id` is the claim, so two processes or a re-run never send it twice. state: claimed (sending) -> sent | failed (retried up to MAX_SEND_ATTEMPTS) ; dropped = a
  * failed alert whose screenshot no longer qualifies. Kept REVIEW_ALERT_TTL_DAYS on createdAt.
  */
 export const REVIEW_ALERT_MODEL = 'ReviewAlert';
@@ -42,12 +42,12 @@ export type ReviewAlertState = 'claimed' | 'sent' | 'failed' | 'dropped';
 export interface ReviewAlertRow {
     _id: string;
     chatId: string;
-    lane: 'credit' | 'block';
+    lane: 'credit' | 'block' | 'paid' | 'refused';
     day: string;
     clientId: string;
     proofId: string;
     amount: number;
-    /** Reason codes (credit) or sign labels (block) behind the alert. */
+    /** Reason codes (credit), sign labels (block) or the refused reason (`blocked` | `payee_unknown`) behind the alert. */
     reasons: string[];
     state: ReviewAlertState;
     claimToken: string;

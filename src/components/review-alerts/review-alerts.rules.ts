@@ -2,11 +2,11 @@ import { REVIEW_FAKE_SCORE, ReviewItem, isFakeReason, istDay, normUtr } from '..
 import { ChatUser, CheckEntry, NOT_A_MISSED_CREDIT_CODES, isRealFakeReason } from '../payment-proofs/payment-proofs.views';
 
 /**
- * Review push alerts (docs/design/2026-12-26-review-push-alerts.md). Pure: picks the "Credit it?" and "Block it?"
- * alerts from the cached payment-proofs window. No reads, no clock: `now` comes in.
+ * Review push alerts (docs/design/2026-12-26-review-push-alerts.md). Pure: picks the "Credit it?", "Block it?", "Paid"
+ * and "Check this payment" alerts from the cached payment-proofs window. No reads, no clock: `now` comes in.
  */
 
-export type AlertLane = 'credit' | 'block';
+export type AlertLane = 'credit' | 'block' | 'paid' | 'refused';
 
 const MIN_MS = 60_000;
 /** Credit it: lowest amount. */
@@ -17,13 +17,17 @@ export const CREDIT_MAX_AMOUNT = 1000;
 export const CREDIT_HIGH_AMOUNT = 300;
 export const CREDIT_WAIT_HIGH_MS = 3 * MIN_MS;
 export const CREDIT_WAIT_LOW_MS = 10 * MIN_MS;
+/** Paid: every credited payment of this amount or more is told, one push each (owner 2026-12-30). */
+export const PAID_MIN_AMOUNT = 200;
 /** Only screenshots from the last hour alert: the first run never sends a backlog. */
 export const ALERT_FRESH_MS = 60 * MIN_MS;
 /** Details asked on ₹300+ is included even with no details sent (design table). */
 export const DETAILS_ASK_CODES: ReadonlySet<string> = new Set(['NO_UTR_VELOCITY', 'DETAILS_PAGE_AWAITED']);
+/** Check this payment: tg-aut could not read the payee (verdict outcome `other`). */
+export const PAYEE_UNKNOWN = 'PAYEE_UNKNOWN';
 
 export interface AlertCandidate {
-    /** reviewAlerts _id: chatId:lane:day (IST day of the screenshot). */
+    /** reviewAlerts _id: chatId:lane:day (IST day of the screenshot); a paid alert is per payment, proofId:paid. */
     key: string;
     lane: AlertLane;
     chatId: string;
@@ -102,56 +106,137 @@ export function creditWhy(codes: string[]): string {
     return code ? code.toLowerCase().replace(/_/g, ' ') : 'Not credited';
 }
 
-/**
- * Credit it alerts due at `now`: one per chat and IST day (the highest amount). A screenshot is due its wait after it
- * arrived and only within ALERT_FRESH_MS. Dropped when the chat is marked fake or muted (canReply 0), when the chat
- * (any persona) was credited after it, or when its UTR was credited anywhere. `nextDueAt` = the earliest candidate
- * not yet due (null = none), so the job knows when to look again with no new screenshot.
- */
-export function pickCreditAlerts(
-    items: ReviewItem[], users: Map<string, ChatUser[]>, now: number, marked: ReadonlySet<string> = new Set(),
-): { due: AlertCandidate[]; nextDueAt: number | null } {
-    const byChat = new Map<string, ReviewItem[]>();
-    const creditedUtrs = new Set<string>();
-    const shaChats = new Map<string, Set<string>>();
+/** What both "not credited" lanes look up: screenshots per chat, every credited UTR, and the chats that sent each image. */
+interface ChatIndex {
+    byChat: Map<string, ReviewItem[]>;
+    creditedUtrs: Set<string>;
+    shaChats: Map<string, Set<string>>;
+}
+
+function indexChats(items: ReviewItem[]): ChatIndex {
+    const ix: ChatIndex = { byChat: new Map(), creditedUtrs: new Set(), shaChats: new Map() };
     for (const x of items) {
         const chat = String(x.row.chatId);
-        byChat.set(chat, [...(byChat.get(chat) ?? []), x]);
+        ix.byChat.set(chat, [...(ix.byChat.get(chat) ?? []), x]);
         const utr = x.c.credited ? normUtr(x.row.utr) : null;
-        if (utr) creditedUtrs.add(utr);
+        if (utr) ix.creditedUtrs.add(utr);
         const sha = shaOf(x);
-        if (sha) shaChats.set(sha, (shaChats.get(sha) ?? new Set()).add(chat));
+        if (sha) ix.shaChats.set(sha, (ix.shaChats.get(sha) ?? new Set()).add(chat));
     }
+    return ix;
+}
+
+/** Settled or copied: its UTR was credited anywhere, its image was sent in another chat, or the chat was credited after it. */
+function settledOrCopied(x: ReviewItem, chatList: ReviewItem[], ix: ChatIndex): boolean {
+    const utr = normUtr(x.row.utr);
+    if (utr && ix.creditedUtrs.has(utr)) return true;
+    const sha = shaOf(x);
+    if (sha && (ix.shaChats.get(sha)?.size ?? 0) > 1) return true;
+    const at = msOf(x);
+    return chatList.some((y) => y.c.credited && msOf(y) > at);
+}
+
+/** One alert per key: the highest amount, the newest on a tie. */
+function keepBest(best: Map<string, AlertCandidate>, c: AlertCandidate): void {
+    const prev = best.get(c.key);
+    if (prev && (prev.amount > c.amount || (prev.amount === c.amount && prev.at >= c.at))) return;
+    best.set(c.key, c);
+}
+
+/**
+ * The "not credited" lanes (Credit it?, Check this payment): one alert per chat and IST day (the highest amount). A
+ * screenshot is due its wait after it arrived and only within ALERT_FRESH_MS; settled or copied ones drop. `skipChat`
+ * drops a whole chat, `whyOf` says why the screenshot alerts (null = it does not). `nextDueAt` = the earliest
+ * candidate not yet due (null = none), so the job knows when to look again with no new screenshot.
+ */
+function pickUncredited(
+    lane: 'credit' | 'refused', items: ReviewItem[], users: Map<string, ChatUser[]>, now: number,
+    skipChat: (chat: string, rows: ChatUser[]) => boolean, whyOf: (x: ReviewItem) => { reasons: string[]; why: string } | null,
+): { due: AlertCandidate[]; nextDueAt: number | null } {
+    const ix = indexChats(items);
     const best = new Map<string, AlertCandidate>();
     let nextDueAt: number | null = null;
-    for (const [chat, list] of byChat) {
-        const rows = users.get(chat) ?? [];
-        if (marked.has(chat) || rows.some((u) => !!u.fakePaymentAt || u.canReply === 0)) continue;
+    for (const [chat, list] of ix.byChat) {
+        if (skipChat(chat, users.get(chat) ?? [])) continue;
         for (const x of list) {
             const at = msOf(x);
-            if (!Number.isFinite(at) || now - at > ALERT_FRESH_MS || !isCreditCandidate(x)) continue;
-            const utr = normUtr(x.row.utr);
-            if (utr && creditedUtrs.has(utr)) continue;
-            const sha = shaOf(x);
-            if (sha && (shaChats.get(sha)?.size ?? 0) > 1) continue;
-            if (list.some((y) => y.c.credited && msOf(y) > at)) continue;
+            if (!Number.isFinite(at) || now - at > ALERT_FRESH_MS) continue;
+            const why = whyOf(x);
+            if (!why || settledOrCopied(x, list, ix)) continue;
             const dueAt = at + creditWaitMs(x.c.amount!);
             if (dueAt > now) {
                 nextDueAt = nextDueAt === null ? dueAt : Math.min(nextDueAt, dueAt);
                 continue;
             }
             const day = istDay(at);
-            const key = alertKey(chat, 'credit', day);
-            const prev = best.get(key);
-            if (prev && (prev.amount > x.c.amount! || (prev.amount === x.c.amount && prev.at >= at))) continue;
-            const codes = codesOf(x);
-            best.set(key, {
-                key, lane: 'credit', chatId: chat, day, clientId: String(x.row.clientId), proofId: x.c.proofId,
-                amount: x.c.amount!, reasons: codes, why: creditWhy(codes), at,
+            keepBest(best, {
+                key: alertKey(chat, lane, day), lane, chatId: chat, day, clientId: String(x.row.clientId), proofId: x.c.proofId,
+                amount: x.c.amount!, ...why, at,
             });
         }
     }
     return { due: [...best.values()], nextDueAt };
+}
+
+/**
+ * Credit it alerts due at `now` (see pickUncredited). Dropped when the chat is marked fake or muted (canReply 0), when
+ * the chat (any persona) was credited after it, or when its UTR was credited anywhere.
+ */
+export function pickCreditAlerts(
+    items: ReviewItem[], users: Map<string, ChatUser[]>, now: number, marked: ReadonlySet<string> = new Set(),
+): { due: AlertCandidate[]; nextDueAt: number | null } {
+    return pickUncredited(
+        'credit', items, users, now,
+        (chat, rows) => marked.has(chat) || rows.some((u) => !!u.fakePaymentAt || u.canReply === 0),
+        (x) => {
+            if (!isCreditCandidate(x)) return null;
+            const codes = codesOf(x);
+            return { reasons: codes, why: creditWhy(codes) };
+        },
+    );
+}
+
+export type RefusedWhy = 'blocked' | 'payee_unknown';
+const REFUSED_WORDS: Record<RefusedWhy, string> = { blocked: 'Blocked by bot', payee_unknown: 'Payee unreadable' };
+/** Refused for a reason that is no doubt about the receipt: never a Check this payment push. */
+const REFUSED_NEVER_OUTCOMES: ReadonlySet<string> = new Set(['credited', 'repeat', 'cross_client', 'not_ours', 'not_receipt', 'over_limit']);
+/** A failed or pending payment is no money (on top of NOT_A_MISSED_CREDIT_CODES). */
+const NOT_PAID_CODES: ReadonlySet<string> = new Set(['STATUS_FAILED', 'STATUS_PENDING']);
+/** Hard proof the receipt is fake or not ours: a second fake, the wrong payee name, made-up text, an edited picture, a reused UTR. */
+const PROVEN_FAKE_CODES: ReadonlySet<string> = new Set([
+    'SECOND_FAKE', 'LAXMI_PAYEE', 'PERSONA_PAYEE', 'UPI_NOT_OURS', 'FAKE_TEXT', 'EDITED_PICTURE', 'AI_WATERMARK',
+]);
+const PROVEN_FAKE_PREFIXES = ['DISCLAIMER_', 'BLOCKLIST_', 'UTR_REUSED'];
+export const isProvenFake = (code: string) => PROVEN_FAKE_CODES.has(code) || PROVEN_FAKE_PREFIXES.some((p) => code.startsWith(p));
+
+/**
+ * Why a refused screenshot may still be genuine, or null: the payment check blocked the chat over it (ask.blockedAt)
+ * on a soft sign, or tg-aut could not read the payee (outcome `other` + PAYEE_UNKNOWN). ₹20 to under ₹1,000, not
+ * credited, not a repeat or reused receipt, not reviewed, no failed payment and no hard proof of a fake.
+ */
+export function refusedWhy(x: ReviewItem): RefusedWhy | null {
+    const { c, row } = x;
+    if (c.credited || c.repeat || c.reviewed || c.reusedFrom || REFUSED_NEVER_OUTCOMES.has(String(c.outcome))) return null;
+    if (c.amount === null || c.amount < CREDIT_MIN_AMOUNT || c.amount >= CREDIT_MAX_AMOUNT) return null;
+    const codes = codesOf(x);
+    if (codes.some((code) => NOT_A_MISSED_CREDIT_CODES.has(code) || NOT_PAID_CODES.has(code) || isProvenFake(code))) return null;
+    if (row.ask?.kind === 'fraud' && !!row.ask.blockedAt) return 'blocked';
+    if (c.outcome === 'other' && codes.includes(PAYEE_UNKNOWN)) return 'payee_unknown';
+    return null;
+}
+
+/** Marked fake by a person (the payment check's own marks carry `system:`, like SYSTEM_MARK_BY). */
+const operatorMarked = (rows: ChatUser[]) => rows.some((u) => !!u.fakePaymentAt && !String(u.fakePaymentBy ?? '').startsWith('system:'));
+
+/**
+ * Check this payment alerts due at `now` (see pickUncredited): a refused screenshot that may be genuine (refusedWhy).
+ * A chat blocked by the payment check still alerts; a chat an operator marked fake does not.
+ */
+export function pickRefusedAlerts(items: ReviewItem[], users: Map<string, ChatUser[]>, now: number): { due: AlertCandidate[]; nextDueAt: number | null } {
+    return pickUncredited('refused', items, users, now, (_chat, rows) => operatorMarked(rows), (x) => {
+        const why = refusedWhy(x);
+        return why ? { reasons: [why], why: REFUSED_WORDS[why] } : null;
+    });
 }
 
 /** A sign label without anything a person wrote or a model read (image model signs can quote the receipt). */
@@ -190,6 +275,21 @@ export function pickBlockAlerts(check: CheckEntry[], items: ReviewItem[], now: n
     return out;
 }
 
+/** Paid alerts: every credited, not uncredited screenshot of ₹200 or more within ALERT_FRESH_MS. No wait, one per payment. */
+export function pickPaidAlerts(items: ReviewItem[], now: number): AlertCandidate[] {
+    const out: AlertCandidate[] = [];
+    for (const x of items) {
+        const at = msOf(x);
+        if (!x.c.credited || x.c.amount === null || x.c.amount < PAID_MIN_AMOUNT) continue;
+        if (!Number.isFinite(at) || now - at > ALERT_FRESH_MS) continue;
+        out.push({
+            key: `${x.c.proofId}:paid`, lane: 'paid', chatId: String(x.row.chatId), day: istDay(at), clientId: String(x.row.clientId),
+            proofId: x.c.proofId, amount: x.c.amount, reasons: [], why: '', at,
+        });
+    }
+    return out;
+}
+
 /** Rank: ₹ amount, then the newest screenshot (the user is active). */
 export function rankAlerts(xs: AlertCandidate[]): AlertCandidate[] {
     return [...xs].sort((a, b) => b.amount - a.amount || b.at - a.at || (a.key < b.key ? -1 : 1));
@@ -197,6 +297,18 @@ export function rankAlerts(xs: AlertCandidate[]): AlertCandidate[] {
 
 export function alertPayload(c: AlertCandidate): PushPayload {
     const chat = encodeURIComponent(c.chatId);
+    if (c.lane === 'paid') {
+        return {
+            type: 'review-alert', lane: 'paid', title: `Paid ₹${c.amount}`, body: `₹${c.amount} credited · ${c.clientId}`,
+            url: `/review?tab=all&result=credited&chat=${chat}`, tag: `review:paid:${c.proofId}`,
+        };
+    }
+    if (c.lane === 'refused') {
+        return {
+            type: 'review-alert', lane: 'refused', title: `Check this payment ₹${c.amount}`, body: `₹${c.amount} refused · ${c.clientId} · ${c.why}`,
+            url: `/review?tab=all&result=not_credited&chat=${chat}`, tag: `review:refused:${c.chatId}`,
+        };
+    }
     if (c.lane === 'block') {
         return {
             type: 'review-alert', lane: 'block', title: `Block it? ₹${c.amount}`,
@@ -212,7 +324,7 @@ export function alertPayload(c: AlertCandidate): PushPayload {
 
 /** "N to review": more than MAX_SINGLE_PER_WINDOW alerts in the window become one push. */
 export function summaryPayload(xs: AlertCandidate[]): PushPayload {
-    const lane: AlertLane = xs.some((x) => x.lane === 'block') ? 'block' : 'credit';
+    const lane: AlertLane = xs.some((x) => x.lane === 'block') ? 'block' : xs.some((x) => x.lane === 'credit') ? 'credit' : 'refused';
     const total = xs.reduce((s, x) => s + x.amount, 0);
     return {
         type: 'review-alert', lane, title: `${xs.length} to review`, body: `₹${total} in ${xs.length} screenshots`,
