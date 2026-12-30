@@ -24,6 +24,7 @@ export function matches(doc: Doc, filter: Doc): boolean {
                 case '$gte': return v !== undefined && v !== null && (val(v) as number) >= (val(arg) as number);
                 case '$ne': return val(v) !== val(arg);
                 case '$in': return (arg as unknown[]).map(val).includes(val(v));
+                case '$nin': return !(arg as unknown[]).map(val).includes(val(v));
                 case '$exists': return (v !== undefined) === !!arg;
                 default: throw new Error(`fake collection: unsupported operator ${op}`);
             }

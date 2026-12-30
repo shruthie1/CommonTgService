@@ -24,6 +24,10 @@ export interface RowSpec {
     sha?: string;
     review?: PaymentProofRow['review'];
     ask?: PaymentProofRow['ask'];
+    profile?: string;
+    /** Credited by hand this many minutes before NOW (handCredit 'done'; tg-aut's verdict stays a hold). */
+    handCreditAgo?: number;
+    uncredited?: PaymentProofRow['uncredited'];
 }
 
 export function row(o: RowSpec, now = NOW): PaymentProofRow {
@@ -32,7 +36,7 @@ export function row(o: RowSpec, now = NOW): PaymentProofRow {
     return {
         _id: `p${String(id).padStart(6, '0')}`,
         chatId: o.chatId ?? '5550001',
-        profile: 'ramya',
+        profile: o.profile ?? 'ramya',
         clientId: o.clientId ?? 'ramya1',
         telegramMsgId: id,
         createdAt: new Date(now - o.ago * MIN),
@@ -46,6 +50,11 @@ export function row(o: RowSpec, now = NOW): PaymentProofRow {
         },
         ...(o.review ? { review: o.review } : {}),
         ...(o.ask ? { ask: o.ask } : {}),
+        ...(o.handCreditAgo === undefined ? {} : {
+            creditAmount: o.amount ?? 350, servedAt: new Date(now - o.handCreditAgo * MIN),
+            handCredit: { state: 'done' as const, at: new Date(now - o.handCreditAgo * MIN), by: 'tg-chats', amount: o.amount ?? 350 },
+        }),
+        ...(o.uncredited ? { uncredited: o.uncredited } : {}),
     };
 }
 

@@ -8,6 +8,7 @@ import { Request } from 'express';
 import { AuthGuard } from '../../../guards/auth.guard';
 import { PaymentProofRow } from '../../payment-proofs/schemas/payment-proof.schema';
 import { ChatUser } from '../../payment-proofs/payment-proofs.views';
+import type { CallStamps } from '../../payment-proofs/payment-proofs.service';
 import { MAX_SEND_ATTEMPTS, REVIEW_ALERTS_LEASE_ID, REVIEW_ALERTS_LEASE_MS, ReviewAlertsService, STALE_CLAIM_MS } from '../review-alerts.service';
 import { FakeCollection, FakeDb } from './fake-collection';
 import { MIN, NOW, RowSpec, pushSubscription, row, snapshotOf } from './fixtures';
@@ -36,8 +37,12 @@ function world() {
         }),
     };
     const snapshots = { calls: 0 };
+    /** userData call stamps by chatId:profile (PaymentProofsService.callStamps). */
+    const calls = new Map<string, CallStamps>();
     const proofs = {
         alertSnapshot: jest.fn(async (now: number) => { snapshots.calls += 1; return snapshotOf(rows, users, now); }),
+        callStamps: jest.fn(async (keys: { chatId: string; profile: string }[]) =>
+            new Map(keys.flatMap((k) => { const v = calls.get(`${k.chatId}:${k.profile}`); return v ? [[`${k.chatId}:${k.profile}`, v] as const] : []; }))),
     };
     const model = (col: FakeCollection) => ({ collection: col, db });
     const makeLive = () => new ReviewAlertsService(model(subs) as any, model(alerts) as any, model(proofRows) as any, webPush as any, proofs as any);
@@ -46,8 +51,14 @@ function world() {
     const add = (spec: RowSpec, now = NOW) => {
         const r = row(spec, now);
         rows.push(r);
-        proofRows.docs.push({ _id: r._id, createdAt: r.createdAt });
+        proofRows.docs.push({ _id: r._id, createdAt: r.createdAt, ...(r.handCredit ? { handCredit: r.handCredit } : {}) });
         return r;
+    };
+    /** Credit an existing screenshot by hand at `at` (what CMS payment-uncredit credit() leaves on the proof). */
+    const handCredit = (r: PaymentProofRow, at: number) => {
+        const h = { state: 'done' as const, at: new Date(at), by: 'tg-chats', amount: r.amount };
+        Object.assign(r, { creditAmount: r.amount, servedAt: new Date(at), handCredit: h });
+        Object.assign(proofRows.docs.find((d) => d._id === r._id)!, { handCredit: h });
     };
     const subscribe = async (svc: ReviewAlertsService, name = 'a') => {
         const s = pushSubscription(name);
@@ -55,7 +66,7 @@ function world() {
         return s;
     };
     return {
-        db, subs, alerts, proofRows, rows, sent, results, webPush, proofs, snapshots, make, makeLive, add, subscribe,
+        db, subs, alerts, proofRows, rows, sent, results, webPush, proofs, snapshots, calls, make, makeLive, add, handCredit, subscribe,
         setUsers: (u: ChatUser[]) => { users = u; },
         runs: () => db.collection('controlPlaneJobRuns'),
     };
@@ -491,5 +502,62 @@ describe('ReviewAlertsService: Check this payment (refused, may be genuine)', ()
         w.add({ chatId: '7005', ...botBlock(20), amount: 50 });
         await svc.runOnce(NOW + MIN);
         expect(refusedSent(w).map((p) => p.title)).toEqual(['Check this payment ₹150']);
+    });
+});
+
+describe('ReviewAlertsService: No call yet (hand credit, no connected call in 15 min)', () => {
+    it('no new screenshot fleet-wide: a credit hours after the screenshot is found, waits 15 min, then one push', async () => {
+        const w = world();
+        const svc = w.makeLive();
+        await w.subscribe(svc);
+        const r = w.add({ chatId: '6660001', ago: 180, amount: 100, outcome: 'old_time' });
+        await svc.runOnce(NOW - 10 * MIN);
+        expect(await svc.runOnce(NOW - 5 * MIN)).toEqual({ skipped: 'nothing_new' });
+        w.handCredit(r, NOW);
+        // The credit changes no createdAt; the job still looks (its own read), and nothing is due yet.
+        expect(await svc.runOnce(NOW)).toEqual(expect.objectContaining({ picked: 0 }));
+        expect(await svc.runOnce(NOW + 5 * MIN)).toEqual({ skipped: 'nothing_new' });
+        expect(await svc.runOnce(NOW + 14 * MIN)).toEqual({ skipped: 'nothing_new' });
+        expect(await svc.runOnce(NOW + 15 * MIN)).toEqual(expect.objectContaining({ picked: 1, sent: 1, summary: 0 }));
+        expect(w.sent).toHaveLength(1);
+        expect(w.sent[0].payload).toEqual(expect.objectContaining({
+            lane: 'nocall', title: 'No call yet ₹100', url: '/review?tab=all&result=credited&chat=6660001',
+        }));
+        expect(w.alerts.docs).toEqual([expect.objectContaining({ _id: `${w.sent[0].payload.tag.split(':')[2]}:nocall`, lane: 'nocall', state: 'sent' })]);
+        // Next minute and a process restart: not sent again.
+        expect(await svc.runOnce(NOW + 16 * MIN)).toEqual({ skipped: 'nothing_new' });
+        expect(await w.makeLive().runOnce(NOW + 17 * MIN)).toEqual(expect.objectContaining({ picked: 1, claimed: 0, sent: 0 }));
+        expect(w.sent).toHaveLength(1);
+    });
+
+    it('a call that connects before the 15 min end: no push', async () => {
+        const w = world();
+        const svc = w.makeLive();
+        await w.subscribe(svc);
+        const r = w.add({ chatId: '6660002', ago: 30, amount: 150, outcome: 'old_time' });
+        w.handCredit(r, NOW);
+        await svc.runOnce(NOW);
+        w.calls.set('6660002:ramya', { callProgress: { v7: { updatedAt: NOW + 6 * MIN } } });
+        expect(await svc.runOnce(NOW + 15 * MIN)).toEqual(expect.objectContaining({ picked: 0, sent: 0 }));
+        expect(w.proofs.callStamps).toHaveBeenLastCalledWith([{ chatId: '6660002', profile: 'ramya' }]);
+        expect(w.sent).toHaveLength(0);
+    });
+
+    it('call stamps are read only when a hand credit is owed a call', async () => {
+        const w = world();
+        const svc = w.makeLive();
+        await w.subscribe(svc);
+        w.add({ chatId: '777', ago: 2, outcome: 'credited', amount: 500 });
+        await svc.runOnce(NOW);
+        expect(w.proofs.callStamps).not.toHaveBeenCalled();
+    });
+
+    it('each payment gets its own push: four at once are four pushes, never "N to review"', async () => {
+        const w = world();
+        const svc = w.makeLive();
+        await w.subscribe(svc);
+        for (const chat of ['6661', '6662', '6663', '6664']) w.add({ chatId: chat, ago: 40, amount: 100, handCreditAgo: 15 });
+        expect(await svc.runOnce(NOW)).toEqual(expect.objectContaining({ picked: 4, sent: 4, summary: 0 }));
+        expect(w.sent.map((x) => x.payload.lane)).toEqual(['nocall', 'nocall', 'nocall', 'nocall']);
     });
 });

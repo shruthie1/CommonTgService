@@ -1,5 +1,6 @@
 import {
-    MAX_SINGLE_PER_WINDOW, alertPayload, blockWhy, creditWhy, pickBlockAlerts, pickCreditAlerts, pickPaidAlerts, pickRefusedAlerts, rankAlerts,
+    MAX_SINGLE_PER_WINDOW, alertPayload, blockWhy, creditWhy, owedCallCredits, pickBlockAlerts, pickCreditAlerts, pickNoCallAlerts, pickPaidAlerts,
+    pickRefusedAlerts, rankAlerts,
     splitForSummary, summaryPayload, AlertCandidate,
 } from '../review-alerts.rules';
 import { MIN, NOW, RowSpec, row, snapshotOf } from './fixtures';
@@ -350,5 +351,100 @@ describe('pickRefusedAlerts: Check this payment (a refused screenshot that may b
     it('a summary of refused alerts only opens the not-credited list', () => {
         const xs = due(['5551', '5552'].map((chatId) => unreadable({ chatId, ago: 20 })), []);
         expect(summaryPayload(xs)).toEqual(expect.objectContaining({ lane: 'refused', url: '/review?tab=all&result=not_credited' }));
+    });
+});
+
+describe('review alerts: No call yet (hand credit with no connected call)', () => {
+    type Stamps = Parameters<typeof pickNoCallAlerts>[1];
+    const noCall = (rows: PaymentProofRow[], opts: { users?: ChatUser[]; calls?: Stamps; now?: number; marked?: Set<string> } = {}) => {
+        const now = opts.now ?? NOW;
+        const s = snapshotOf(rows, opts.users ?? [], now, opts.marked ?? new Set());
+        return pickNoCallAlerts(owedCallCredits(s.items, s.users, now, s.marked), opts.calls ?? new Map(), now);
+    };
+    const handCredited = (o: Partial<RowSpec> = {}) => row({ chatId: '6660001', ago: 30, amount: 100, handCreditAgo: 15, ...o });
+
+    it('alerts 15 min after the credit, not at 14 (nextDueAt = the 15th minute)', () => {
+        const due = noCall([handCredited({ handCreditAgo: 15 })]);
+        expect(due.due).toEqual([expect.objectContaining({
+            key: expect.stringMatching(/:nocall$/), lane: 'nocall', chatId: '6660001', amount: 100, at: NOW - 15 * MIN,
+        })]);
+        const early = noCall([handCredited({ handCreditAgo: 14 })]);
+        expect(early.due).toEqual([]);
+        expect(early.nextDueAt).toBe(NOW + MIN);
+    });
+
+    it('waits from the credit time, not the screenshot: a screenshot 5 h old credited 15 min ago alerts', () => {
+        expect(noCall([handCredited({ ago: 300, handCreditAgo: 15 })]).due).toHaveLength(1);
+        // Credited more than an hour ago: no backlog.
+        expect(noCall([handCredited({ ago: 300, handCreditAgo: 61 })]).due).toHaveLength(0);
+    });
+
+    it('₹30 owes a call, ₹29 does not (ladder PAID_MIN)', () => {
+        expect(noCall([handCredited({ amount: 30 })]).due).toHaveLength(1);
+        expect(noCall([handCredited({ amount: 29 })]).due).toHaveLength(0);
+    });
+
+    it('a call that connected after the credit (in-house callProgress) stops it; one before the credit does not', () => {
+        const r = handCredited();
+        const key = `${r.chatId}:${r.profile}`;
+        const after: Stamps = new Map([[key, { callProgress: { v1: { updatedAt: NOW - 10 * MIN } } }]]);
+        const before: Stamps = new Map([[key, { callProgress: { v1: { updatedAt: NOW - 16 * MIN } } }]]);
+        expect(noCall([r], { calls: after }).due).toHaveLength(0);
+        expect(noCall([r], { calls: before }).due).toHaveLength(1);
+    });
+
+    it('a show completed after the credit (callTime, stamped 5 min back) stops it; an older callTime does not', () => {
+        const r = handCredited();
+        const key = `${r.chatId}:${r.profile}`;
+        // Completed 12 min ago, 3 min after the credit: callTime = completion - 5 min = 17 min ago.
+        expect(noCall([r], { calls: new Map([[key, { callTime: NOW - 17 * MIN }]]) }).due).toHaveLength(0);
+        expect(noCall([r], { calls: new Map([[key, { callTime: NOW - 40 * MIN }]]) }).due).toHaveLength(1);
+    });
+
+    it('a connected call waiting to become due sets no wake-up', () => {
+        const r = handCredited({ handCreditAgo: 5 });
+        const calls: Stamps = new Map([[`${r.chatId}:${r.profile}`, { callProgress: { v1: { updatedAt: NOW - MIN } } }]]);
+        expect(noCall([r], { calls })).toEqual({ due: [], nextDueAt: null });
+    });
+
+    it('a call on another persona row of the chat does not count: the credited persona owes it', () => {
+        const r = handCredited({ profile: 'ramya' });
+        const calls: Stamps = new Map([[`${r.chatId}:kavya`, { callProgress: { v1: { updatedAt: NOW - MIN } } }]]);
+        expect(noCall([r], { calls }).due).toHaveLength(1);
+    });
+
+    it('web chats have no Telegram call: never', () => {
+        expect(noCall([handCredited({ chatId: 'web_abc123' })]).due).toHaveLength(0);
+    });
+
+    it('uncredited, stamped fake, chat marked fake or muted: never', () => {
+        expect(noCall([handCredited({ uncredited: { state: 'done' } })]).due).toHaveLength(0);
+        expect(noCall([handCredited({ uncredited: { state: 'pending' } })]).due).toHaveLength(0);
+        expect(noCall([handCredited({ review: { decision: 'fake', at: new Date(NOW - MIN) } as any })]).due).toHaveLength(0);
+        expect(noCall([handCredited()], { marked: new Set(['6660001']) }).due).toHaveLength(0);
+        expect(noCall([handCredited()], { users: [{ chatId: '6660001', profile: 'ramya', fakePaymentAt: new Date(NOW - MIN) }] }).due).toHaveLength(0);
+        expect(noCall([handCredited()], { users: [{ chatId: '6660001', profile: 'kavya', canReply: 0 }] }).due).toHaveLength(0);
+        // Control: a normal row on the chat does not stop it.
+        expect(noCall([handCredited()], { users: [{ chatId: '6660001', profile: 'ramya', canReply: 1 }] }).due).toHaveLength(1);
+    });
+
+    it('only hand credits: a bot credit, a pending or failed hand credit and an uncredited hold never', () => {
+        expect(noCall([row({ chatId: '6660001', ago: 20, amount: 100, outcome: 'credited' })]).due).toHaveLength(0);
+        expect(noCall([row({ chatId: '6660001', ago: 20, amount: 100 })]).due).toHaveLength(0);
+        for (const state of ['pending', 'failed'] as const) {
+            const r = handCredited();
+            r.handCredit = { ...r.handCredit, state };
+            expect(noCall([r]).due).toHaveLength(0);
+        }
+    });
+
+    it('push text has no chat id or name; the tap opens the chat on the review page', () => {
+        const [c] = noCall([handCredited({ chatId: '6660001', clientId: 'ramya1' })]).due;
+        const p = alertPayload(c);
+        expect(p).toEqual({
+            type: 'review-alert', lane: 'nocall', title: 'No call yet ₹100', body: '₹100 credited by hand · ramya1 · no call in 15 min',
+            url: '/review?tab=all&result=credited&chat=6660001', tag: `review:nocall:${c.proofId}`,
+        });
+        expect(`${p.title} ${p.body}`).not.toContain('6660001');
     });
 });

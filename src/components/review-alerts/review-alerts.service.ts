@@ -6,9 +6,10 @@ import { WebPushService } from '../web-push/web-push.service';
 import { isAllowedPushEndpoint, isValidPushKeys } from '../web-push/web-push-crypto';
 import { PaymentProofsService } from '../payment-proofs/payment-proofs.service';
 import { PAYMENT_PROOF_MODEL } from '../payment-proofs/schemas/payment-proof.schema';
+import { PROOF_MAX_AGE_MS } from '../payment-uncredit/payment-uncredit.service';
 import {
-    ALERT_FRESH_MS, AlertCandidate, AlertLane, PushPayload, SUMMARY_WINDOW_MS, alertPayload, pickBlockAlerts, pickCreditAlerts,
-    pickPaidAlerts, pickRefusedAlerts, rankAlerts, splitForSummary, summaryPayload,
+    ALERT_FRESH_MS, AlertCandidate, AlertLane, PushPayload, SUMMARY_WINDOW_MS, alertPayload, callKeyOf, handCreditAt, owedCallCredits,
+    pickBlockAlerts, pickCreditAlerts, pickNoCallAlerts, pickPaidAlerts, pickRefusedAlerts, rankAlerts, splitForSummary, summaryPayload,
 } from './review-alerts.rules';
 import {
     OPERATOR_PUSH_SUBSCRIPTION_MODEL, OperatorPushSubscriptionRow, REVIEW_ALERT_MODEL, ReviewAlertRow,
@@ -32,6 +33,8 @@ export const REVIEW_ALERTS_LEASE_MS = 3 * 60_000;
 export const STALE_CLAIM_MS = 5 * 60_000;
 /** Sends per alert before it is given up (retry each minute, then stop). */
 export const MAX_SEND_ATTEMPTS = 5;
+/** Lanes that always get their own push: never folded into "N to review" nor counted toward it. */
+const OWN_PUSH_LANES: AlertLane[] = ['paid', 'nocall'];
 /** Push TTL (the alert expires after 1 hour) and urgency (wakes a sleeping phone). */
 export const ALERT_PUSH_TTL_SECONDS = 3600;
 
@@ -51,15 +54,17 @@ const str = (v: unknown) => (typeof v === 'string' ? v.trim() : '');
 
 /**
  * Review push alerts to operator phones (docs/design/2026-12-26-review-push-alerts.md): "Credit it?" (held), "Block it?",
- * "Paid" and "Check this payment".
- * runOnce() is the CMS minute job: one cheap subscription check, a lease so one process runs, one newest-screenshot
- * read, and the rules over the cached payment-proofs window only when something is new or due.
+ * "Paid", "Check this payment" and "No call yet".
+ * runOnce() is the CMS minute job: one cheap subscription check, a lease so one process runs, a newest-screenshot and an
+ * unseen-hand-credit read, and the rules over the cached payment-proofs window only when something is new or due.
  */
 @Injectable()
 export class ReviewAlertsService {
     private readonly logger = new Logger(ReviewAlertsService.name);
     private readonly owner = `${process.env.HOSTNAME || 'cms'}:${process.pid}`;
     private seenUpTo = 0;
+    /** Done hand credits of the last ALERT_FRESH_MS the last finished run saw (a new one makes the job look). */
+    private seenHandCredits: unknown[] = [];
     lanes: AlertLane[] = ['block'];
     private nextDueAt: number | null = null;
 
@@ -158,8 +163,16 @@ export class ReviewAlertsService {
     private async tick(now: number): Promise<RunResult> {
         const newest = await this.proofRows.findOne({}, { sort: { createdAt: -1 }, projection: { createdAt: 1 } });
         const newestMs = newest?.createdAt ? new Date(newest.createdAt).getTime() : 0;
+        // A hand credit changes no createdAt: it is found by its own time (createdAt bound: credit refuses older proofs).
+        const newHandCredit = await this.proofRows.findOne(
+            {
+                createdAt: { $gte: new Date(now - PROOF_MAX_AGE_MS) }, 'handCredit.state': 'done',
+                'handCredit.at': { $gte: new Date(now - ALERT_FRESH_MS) }, _id: { $nin: this.seenHandCredits },
+            },
+            { projection: { _id: 1 } },
+        );
         const retryable: { _id: string }[] = await this.alerts.find(this.retryFilter(now), { projection: { _id: 1 } }).toArray();
-        const fresh = newestMs > this.seenUpTo;
+        const fresh = newestMs > this.seenUpTo || !!newHandCredit;
         const due = this.nextDueAt !== null && this.nextDueAt <= now;
         if (!fresh && !due && !retryable.length) return { skipped: 'nothing_new' };
 
@@ -177,10 +190,13 @@ export class ReviewAlertsService {
         }
         const credit = this.lanes.includes('credit') ? pickCreditAlerts(snap.items, snap.users, now, snap.marked) : { due: [], nextDueAt: null };
         const refused = pickRefusedAlerts(snap.items, snap.users, now);
-        const waits = [credit.nextDueAt, refused.nextDueAt].filter((t): t is number => t !== null);
+        const owed = owedCallCredits(snap.items, snap.users, now, snap.marked);
+        const noCall = pickNoCallAlerts(owed, owed.length ? await this.proofs.callStamps(owed.map((x) => ({ chatId: String(x.row.chatId), profile: String(x.row.profile) }))) : new Map(), now);
+        const waits = [credit.nextDueAt, refused.nextDueAt, noCall.nextDueAt].filter((t): t is number => t !== null);
         this.nextDueAt = waits.length ? Math.min(...waits) : null;
+        const seenHandCredits = snap.items.filter((x) => { const at = handCreditAt(x); return at !== null && now - at <= ALERT_FRESH_MS; }).map((x) => x.row._id);
         const picks = rankAlerts([
-            ...credit.due, ...refused.due, ...pickBlockAlerts(snap.check, snap.items, now), ...pickPaidAlerts(snap.items, now),
+            ...credit.due, ...refused.due, ...pickBlockAlerts(snap.check, snap.items, now), ...pickPaidAlerts(snap.items, now), ...noCall.due,
         ]);
 
         const pickKeys = new Set(picks.map((p) => p.key));
@@ -197,20 +213,22 @@ export class ReviewAlertsService {
         const result: RunResult = { picked: picks.length, claimed: claimed.length, sent: 0, failed: 0, summary: 0, dropped };
         if (!claimed.length) {
             this.seenUpTo = seen;
+            this.seenHandCredits = seenHandCredits;
             return result;
         }
 
-        // A payment always gets its own push: it is neither folded into "N to review" nor counted toward it.
-        const paid = claimed.filter((c) => c.lane === 'paid');
-        const toReview = claimed.filter((c) => c.lane !== 'paid');
-        const recentSingles = await this.alerts.countDocuments({ state: 'sent', lane: { $ne: 'paid' }, summary: { $ne: true }, sentAt: { $gte: new Date(now - SUMMARY_WINDOW_MS) } });
+        // A payment (paid, nocall) always gets its own push: it is neither folded into "N to review" nor counted toward it.
+        const own = claimed.filter((c) => OWN_PUSH_LANES.includes(c.lane));
+        const toReview = claimed.filter((c) => !OWN_PUSH_LANES.includes(c.lane));
+        const recentSingles = await this.alerts.countDocuments({ state: 'sent', lane: { $nin: OWN_PUSH_LANES }, summary: { $ne: true }, sentAt: { $gte: new Date(now - SUMMARY_WINDOW_MS) } });
         const { singles, summary } = splitForSummary(toReview, recentSingles);
-        for (const c of [...paid, ...singles]) await this.finish([c], await this.sendToAll(alertPayload(c), vapid, now), token, now, false, result);
+        for (const c of [...own, ...singles]) await this.finish([c], await this.sendToAll(alertPayload(c), vapid, now), token, now, false, result);
         if (summary.length) {
             result.summary = summary.length;
             await this.finish(summary, await this.sendToAll(summaryPayload(summary), vapid, now), token, now, true, result);
         }
         this.seenUpTo = seen;
+        this.seenHandCredits = seenHandCredits;
         return result;
     }
 

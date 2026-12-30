@@ -1,12 +1,13 @@
 import { REVIEW_FAKE_SCORE, ReviewItem, isFakeReason, istDay, normUtr } from '../payment-proofs/payment-proofs.classify';
 import { ChatUser, CheckEntry, NOT_A_MISSED_CREDIT_CODES, isRealFakeReason } from '../payment-proofs/payment-proofs.views';
+import type { CallStamps } from '../payment-proofs/payment-proofs.service';
 
 /**
- * Review push alerts (docs/design/2026-12-26-review-push-alerts.md). Pure: picks the "Credit it?", "Block it?", "Paid"
- * and "Check this payment" alerts from the cached payment-proofs window. No reads, no clock: `now` comes in.
+ * Review push alerts (docs/design/2026-12-26-review-push-alerts.md). Pure: picks the "Credit it?", "Block it?", "Paid",
+ * "Check this payment" and "No call yet" alerts from the cached payment-proofs window. No reads, no clock: `now` comes in.
  */
 
-export type AlertLane = 'credit' | 'block' | 'paid' | 'refused';
+export type AlertLane = 'credit' | 'block' | 'paid' | 'refused' | 'nocall';
 
 const MIN_MS = 60_000;
 /** Credit it: lowest amount. */
@@ -19,6 +20,12 @@ export const CREDIT_WAIT_HIGH_MS = 3 * MIN_MS;
 export const CREDIT_WAIT_LOW_MS = 10 * MIN_MS;
 /** Paid: every credited payment of this amount or more is told, one push each (owner 2026-12-30). */
 export const PAID_MIN_AMOUNT = 200;
+/** No call yet: a hand credit with no connected call this long after the credit (owner 2026-12-30). */
+export const NO_CALL_WAIT_MS = 15 * MIN_MS;
+/** Under this a hand credit owes no call (tg-aut payments/ladder.ts PAID_MIN). */
+export const NO_CALL_MIN_AMOUNT = 30;
+/** tg-aut addVideo stamps callTime this long before the show completed (tg-db user-data.repository addVideo). */
+export const SHOW_STAMP_BACKDATE_MS = 5 * MIN_MS;
 /** Only screenshots from the last hour alert: the first run never sends a backlog. */
 export const ALERT_FRESH_MS = 60 * MIN_MS;
 /** Details asked on ₹300+ is included even with no details sent (design table). */
@@ -27,7 +34,7 @@ export const DETAILS_ASK_CODES: ReadonlySet<string> = new Set(['NO_UTR_VELOCITY'
 export const PAYEE_UNKNOWN = 'PAYEE_UNKNOWN';
 
 export interface AlertCandidate {
-    /** reviewAlerts _id: chatId:lane:day (IST day of the screenshot); a paid alert is per payment, proofId:paid. */
+    /** reviewAlerts _id: chatId:lane:day (IST day of the screenshot); paid and nocall alerts are per payment, proofId:lane. */
     key: string;
     lane: AlertLane;
     chatId: string;
@@ -38,7 +45,7 @@ export interface AlertCandidate {
     reasons: string[];
     /** Short reason for the push body: no name, image or chat id. */
     why: string;
-    /** The screenshot's arrival time (ms). */
+    /** The screenshot's arrival time (ms); for nocall the hand credit's time. */
     at: number;
 }
 
@@ -290,6 +297,63 @@ export function pickPaidAlerts(items: ReviewItem[], now: number): AlertCandidate
     return out;
 }
 
+/** When the screenshot was credited by hand (handCredit 'done'), else null. */
+export function handCreditAt(x: ReviewItem): number | null {
+    const h = x.row.handCredit;
+    const at = h?.state === 'done' && h.at ? new Date(h.at).getTime() : NaN;
+    return Number.isFinite(at) ? at : null;
+}
+
+/** A call connected on the row at or after `since`: an in-house call wrote callProgress, or a show completed (callTime). */
+export function connectedSince(stamps: CallStamps | undefined, since: number): boolean {
+    if (!stamps) return false;
+    if (Number(stamps.callTime) + SHOW_STAMP_BACKDATE_MS >= since) return true;
+    return Object.values(stamps.callProgress ?? {}).some((p) => Number(p?.updatedAt) >= since);
+}
+
+/** The persona row a hand credit owes its call from (callStamps key). */
+export const callKeyOf = (x: ReviewItem) => `${x.row.chatId}:${x.row.profile}`;
+
+/**
+ * Hand credits that owe a call, before looking at calls: credited by hand within ALERT_FRESH_MS (by the credit time, not
+ * the screenshot's), ₹30 or more, a Telegram chat (web chats have no Telegram call), not uncredited or stamped fake, and
+ * the chat not marked fake or muted (canReply 0 on any persona). The job reads callStamps only for these.
+ */
+export function owedCallCredits(items: ReviewItem[], users: Map<string, ChatUser[]>, now: number, marked: ReadonlySet<string> = new Set()): ReviewItem[] {
+    return items.filter((x) => {
+        const at = handCreditAt(x);
+        if (at === null || now - at > ALERT_FRESH_MS) return false;
+        if (x.c.amount === null || x.c.amount < NO_CALL_MIN_AMOUNT) return false;
+        const chat = String(x.row.chatId);
+        if (chat.startsWith('web_') || marked.has(chat)) return false;
+        if (x.row.uncredited || x.row.review?.decision === 'fake') return false;
+        return !(users.get(chat) ?? []).some((u) => !!u.fakePaymentAt || u.canReply === 0);
+    });
+}
+
+/**
+ * No call yet alerts due at `now`: an owed hand credit (owedCallCredits) with no call connected on its persona row since
+ * the credit, NO_CALL_WAIT_MS after the credit. One per payment. `nextDueAt` = the earliest one still waiting.
+ */
+export function pickNoCallAlerts(owed: ReviewItem[], calls: Map<string, CallStamps>, now: number): { due: AlertCandidate[]; nextDueAt: number | null } {
+    const due: AlertCandidate[] = [];
+    let nextDueAt: number | null = null;
+    for (const x of owed) {
+        const at = handCreditAt(x)!;
+        if (connectedSince(calls.get(callKeyOf(x)), at)) continue;
+        const dueAt = at + NO_CALL_WAIT_MS;
+        if (dueAt > now) {
+            nextDueAt = nextDueAt === null ? dueAt : Math.min(nextDueAt, dueAt);
+            continue;
+        }
+        due.push({
+            key: `${x.c.proofId}:nocall`, lane: 'nocall', chatId: String(x.row.chatId), day: istDay(at), clientId: String(x.row.clientId),
+            proofId: x.c.proofId, amount: x.c.amount!, reasons: [], why: '', at,
+        });
+    }
+    return { due, nextDueAt };
+}
+
 /** Rank: ₹ amount, then the newest screenshot (the user is active). */
 export function rankAlerts(xs: AlertCandidate[]): AlertCandidate[] {
     return [...xs].sort((a, b) => b.amount - a.amount || b.at - a.at || (a.key < b.key ? -1 : 1));
@@ -301,6 +365,12 @@ export function alertPayload(c: AlertCandidate): PushPayload {
         return {
             type: 'review-alert', lane: 'paid', title: `Paid ₹${c.amount}`, body: `₹${c.amount} credited · ${c.clientId}`,
             url: `/review?tab=all&result=credited&chat=${chat}`, tag: `review:paid:${c.proofId}`,
+        };
+    }
+    if (c.lane === 'nocall') {
+        return {
+            type: 'review-alert', lane: 'nocall', title: `No call yet ₹${c.amount}`, body: `₹${c.amount} credited by hand · ${c.clientId} · no call in 15 min`,
+            url: `/review?tab=all&result=credited&chat=${chat}`, tag: `review:nocall:${c.proofId}`,
         };
     }
     if (c.lane === 'refused') {

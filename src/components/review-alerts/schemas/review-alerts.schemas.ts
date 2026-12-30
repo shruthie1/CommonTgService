@@ -1,4 +1,5 @@
 import * as mongoose from 'mongoose';
+import type { AlertLane } from '../review-alerts.rules';
 
 /**
  * Review push alerts (docs/design/2026-12-26-review-push-alerts.md). CMS owns both collections. The service writes
@@ -42,7 +43,7 @@ export type ReviewAlertState = 'claimed' | 'sent' | 'failed' | 'dropped';
 export interface ReviewAlertRow {
     _id: string;
     chatId: string;
-    lane: 'credit' | 'block' | 'paid' | 'refused';
+    lane: AlertLane;
     day: string;
     clientId: string;
     proofId: string;

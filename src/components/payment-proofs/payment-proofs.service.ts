@@ -74,8 +74,8 @@ const CLASSIFY_PROJECTION = {
     'verdict.fakeSignals': 1, 'ocr.payerName': 1,
     // views (redesign 2026-11-07): genuine check, fraud-block source, card thumbnails
     'verdict.payee': 1, 'ask.state': 1, 'ask.openedAt': 1, 'ask.closedAt': 1, 'image.stored': 1, 'image.host': 1,
-    // hand credit (owner 2026-12-26): classify() reads it as credited
-    'handCredit.state': 1,
+    // hand credit (owner 2026-12-26): classify() reads it as credited; review alerts time "no call yet" from handCredit.at
+    'handCredit.state': 1, 'handCredit.at': 1, 'uncredited.state': 1,
 } as const;
 /** userData fields the list join and the views read (index chatId_Profile). */
 const CHAT_USER_PROJECTION = {
@@ -169,6 +169,14 @@ export interface AlertSnapshot {
     /** Chats marked fake (userData fakePaymentAt, or a blocked web chat). */
     marked: Set<string>;
     check: CheckEntry[];
+}
+
+/** What says a call connected on one persona row (userData; review alerts "no call after a hand credit"). */
+export interface CallStamps {
+    /** ms; tg-aut addVideo stamps it at show completion, backdated 5 min. */
+    callTime?: number | null;
+    /** tg-aut in-house calls: one entry per video, `updatedAt` (ms) written at connect and every heartbeat. */
+    callProgress?: Record<string, { updatedAt?: number } | null> | null;
 }
 
 /** One whole-window read and what is derived from it (independent of the request's filters, sort and page). */
@@ -347,6 +355,21 @@ export class PaymentProofsService {
         const users = new Map([...w.chats].map(([chatId, e]) => [chatId, [...e.rows.values()]]));
         const marked = new Set([...w.chats].filter(([, e]) => e.marked).map(([chatId]) => chatId));
         return { loadedAt: w.loadedAt, items: w.everything, users, marked, check: w.views.check };
+    }
+
+    /**
+     * callTime + callProgress of these persona rows (chatId + profile, index chatId_Profile), read fresh from the primary:
+     * the review alert job asks only for hand credits still waiting for a call (about 0.4 a day). Key `chatId:profile`.
+     */
+    async callStamps(rows: { chatId: string; profile: string }[]): Promise<Map<string, CallStamps>> {
+        const out = new Map<string, CallStamps>();
+        if (!rows.length) return out;
+        const docs = await this.userDataModel
+            .find({ $or: rows.map((r) => ({ chatId: r.chatId, profile: r.profile })) }, { _id: 0, chatId: 1, profile: 1, callTime: 1, callProgress: 1 })
+            .lean<(CallStamps & { chatId: string; profile: string })[]>()
+            .exec();
+        for (const d of docs) out.set(`${d.chatId}:${d.profile}`, { callTime: d.callTime ?? null, callProgress: d.callProgress ?? null });
+        return out;
     }
 
     /** The shared whole-window data: cached, single-flight, stale-while-revalidate (see DEFAULT_LIST_CACHE_MS). */

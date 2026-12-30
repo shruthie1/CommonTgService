@@ -70,6 +70,8 @@ export interface PaymentProofRow {
     ledgerChatId?: string;
     /** Credited by hand in tg-chats (CMS payment-uncredit credit(), owner 2026-12-26); 'done' = credited. */
     handCredit?: { state?: 'pending' | 'done' | 'failed'; at?: Date; by?: string; amount?: number };
+    /** Uncredit journal (CMS payment-uncredit); any state = the credit is being or was taken back. */
+    uncredited?: { state?: 'pending' | 'done' | 'failed' };
 }
 
 export const PaymentProofSchema = new mongoose.Schema(

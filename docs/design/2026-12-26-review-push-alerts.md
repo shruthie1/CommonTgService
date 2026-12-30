@@ -7,8 +7,8 @@ and tests, but production never runs them. No env flag or route turns Credit on;
 Not built: manual Credit, learning and the widget count (step 4), the ops-channel alert
 when every phone fails (only logged as `review-alert kind=all_failed`), user activity in the rank.
 
-The phone gets a push when a screenshot needs a person: **block it?** (on), **credit it?** (off), **paid** (on) and
-**check this payment** (on).
+The phone gets a push when a screenshot needs a person: **block it?** (on), **credit it?** (off), **paid** (on),
+**check this payment** (on) and **no call yet** (on).
 Expected load: about 9 a day with both lanes (63 in the last 7 days, measured on 2,328 live screenshots); Block alone
 about 1 a day (6 chats in 7 days).
 
@@ -53,6 +53,29 @@ A refused screenshot that may be genuine gets one push so the owner can check th
 - Known gap: a block lands on the screenshot row about 15 min after it arrived. The job looks again only on a new
   screenshot fleet-wide (one every few minutes), so the push can come a few minutes after the block.
 
+## No call yet (on, 2026-12-30)
+
+A payment credited by hand (`paymentProofs.handCredit.state` `done`) with no call connected 15 min after the credit gets
+one push, so the owner can make sure the user is served. Hand credit records money only: tg-aut places no call for it.
+Code: `owedCallCredits`, `pickNoCallAlerts` in `review-alerts.rules.ts`; lane `nocall`, `_id = proofId:nocall`.
+
+- Timed from `handCredit.at`, never the screenshot's `createdAt` (a credit can come hours later). Credits more than
+  1 hour old never alert (no backlog).
+- Call connected = on the credited persona's userData row (`chatId` + `profile`), a `callProgress.<videoId>.updatedAt`
+  at or after the credit (tg-aut in-house calls write it at connect and every 15 s), or `callTime + 5 min` at or after
+  it (tg-aut `addVideo` stamps `callTime` 5 min back at show completion). Read fresh from the primary
+  (`PaymentProofsService.callStamps`), only for credits still owed a call.
+- Never: under ₹30 (tg-aut ladder `PAID_MIN`), web chats (`web_*`, no Telegram call), uncredited (any `uncredited`
+  state), proof stamped `fake`, chat marked fake, `canReply` 0 on any persona.
+- One push per payment, never folded into "N to review" (like Paid). Text: "No call yet ₹100", body "₹100 credited by
+  hand · ramya1 · no call in 15 min". Tap: `/review?tab=all&result=credited&chat=<id>`.
+- Wake-up: a hand credit changes no `createdAt`, so each minute the job also asks for a done hand credit of the last
+  hour it has not seen (`createdAt` within 6 days, the credit's own age limit, keeps it on the `createdAt` index). The
+  15-min end is a `nextDueAt` like the Credit wait. A restart sends nothing again (the claim row exists).
+- Expected about 0.4 a day (earlier measure).
+- Known gap: tg-aut's "too high" drop backdates `callTime` 15 min; if it runs 10 to 15 min after a hand credit it reads
+  as a connected show and the push is skipped. Rare.
+
 ## How it stays smart
 
 0. **Paid** (owner 2026-12-30): every credited payment of ₹200 or more, one push per payment (`_id = proofId:paid`), never
@@ -68,8 +91,8 @@ A refused screenshot that may be genuine gets one push so the owner can check th
 1. tg-aut saves the verdict in `paymentProofs` (no change).
 2. The job runs only in the process with `CMS_SCHEDULER` on. A lease row (`controlPlaneJobRuns` `_id: 'review-alerts'`,
    3 min) lets one run at a time even if another process also has the flag.
-3. Each minute: one read for any subscription (none: stop). Then the newest `paymentProofs.createdAt` and the retry rows.
-   Nothing new and no retry: stop. Otherwise run the rules over the cached 15-day review window (60 s cache, secondary).
+3. Each minute: one read for any subscription (none: stop). Then the newest `paymentProofs.createdAt`, any unseen hand
+   credit of the last hour, and the retry rows. Nothing new, nothing due and no retry: stop. Otherwise run the rules over the cached 15-day review window (60 s cache, secondary).
 4. Claim `reviewAlerts` row `_id = chatId:lane:day` atomically (unique `_id`), then send. Two processes cannot both claim.
 5. Send to every phone at once, high urgency, TTL 1 hour, one 15 s timeout. A 404, 410 or invalid subscription is
    deleted. Other failures count `consecutiveFailures` and the phone stays.
@@ -95,7 +118,8 @@ customer reminders, so it is not used.
 - New collections: `operatorPushSubscriptions` (unique `endpoint`), `reviewAlerts` (TTL 60 days on `createdAt`, index
   `state + createdAt`). Created by autoIndex on each process boot. `paymentProofs` indexes unchanged (autoIndex off).
 - Size: one row per phone, about 1 to 9 alert rows a day.
-- Per minute, with a phone and nothing new: 5 small indexed operations (subscription, lease claim, newest screenshot, retry rows, lease release). A new screenshot adds one 15-day window
+- Per minute, with a phone and nothing new: 6 small indexed operations (subscription, lease claim, newest screenshot,
+  unseen hand credit, retry rows, lease release). A new screenshot adds one 15-day window
   read, shared with the review page cache.
 
 ## Actions
@@ -119,8 +143,9 @@ customer reminders, so it is not used.
 
 ## Checks
 
-- Tests: `TG_IT_MONGO=0 npx jest src/components/review-alerts src/components/payment-proofs --maxWorkers=3`: 13
-  suites, 343 tests pass (2026-12-30). Covered: rule limits, Credit lane held in production, double send, two
-  processes, dead process claim, dead phone, Check this payment (each reason and each never-case).
+- Tests: `TG_IT_MONGO=0 npx jest src/components/review-alerts src/components/payment-proofs --maxWorkers=2`: 13
+  suites, 358 tests pass (2026-12-30). Covered: rule limits, Credit lane held in production, double send, two
+  processes, dead process claim, dead phone, Check this payment (each reason and each never-case), No call yet (14 vs
+  15 min, connected call, credit hours after the screenshot, no new screenshot fleet-wide, restart, each never-case).
 - Real phone (OnePlus, ColorOS): screen off for 1 hour, alert must arrive within 2 min of being due.
 - Alert to the ops channel when a push fails on every phone (not built).
