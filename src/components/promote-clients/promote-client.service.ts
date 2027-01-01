@@ -183,7 +183,7 @@ export class PromoteClientService extends BaseClientService<PromoteClientDocumen
     // ---- Promote-specific: updateUsername (clears username) ----
 
     async updateUsername(doc: PromoteClientDocument, client: Client, failedAttempts: number): Promise<number> {
-        const telegramClient = await connectionManager.getClient(doc.mobile, { autoDisconnect: false, handler: false });
+        const telegramClient = await connectionManager.getClient(doc.mobile, { autoDisconnect: false, handler: false, why: 'warmup' });
         try {
             await performOrganicActivity(telegramClient, 'light');
 

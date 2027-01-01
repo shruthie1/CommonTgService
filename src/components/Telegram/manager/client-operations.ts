@@ -40,7 +40,6 @@ export async function createClient(
             onConstructed?.(createdClient);
             if (shouldAbort?.()) throw new Error(`[Tg Manager]\n${ctx.phoneNumber}: client creation aborted before connect`);
             await client.connect();
-            ctx.logger.info(ctx.phoneNumber, 'Connected Client Succesfully');
         }, {
             timeout: 180000,
             errorMessage: `[Tg Manager]\n${ctx.phoneNumber}: Client Creation TimeOut\n`,

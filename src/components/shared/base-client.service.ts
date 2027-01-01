@@ -60,6 +60,7 @@ import {
 import { canonicalizeMobile, mobilesEqual } from './mobile-utils';
 import { checkParkedSession, describeParkedVerdict, PARKED_SESSION_BUSY, type ParkedGuardDb, type ParkedSessionVerdict } from '../clients/parked-session-guard';
 import { maskMobile } from '../monitor/monitor-util';
+import { ageDays, emitAcctEvent, errorCodeToken, forgetAcct, isoSeconds, rememberAcct } from './acct-event';
 import { accountRoleEventsCollectionOf, classifyRoleEventReason, recordAccountRoleEventSoon, type AccountRoleEventInput } from '../clients/account-role-events';
 import { accountFacetReadCollectionOf, type AccountHealthView } from './account-facet-read';
 import { ACCOUNT_HEALTH_COLLECTION } from './account-health';
@@ -520,6 +521,8 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
     protected dailyJoinDate: string = '';
     /** Tracks per-mobile transient join failures in the current loop. Reset on each refill. */
     protected joinFailureCounts: Map<string, number> = new Map();
+    /** Per mobile while its Telegram warm-up step runs: '-' or the first code handleError saw. processClient empties it. */
+    private readonly stepErrorCodes = new Map<string, string>();
     protected readonly MAX_JOIN_FAILURES_PER_MOBILE = 3;
     /** clientId scope from the HTTP trigger — refill respects this so a client-specific trigger doesn't spill. */
     protected joinScopeClientId: string | null = null;
@@ -797,7 +800,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
     async updateNameAndBio(doc: TDoc, client: Client, failedAttempts: number): Promise<number> {
         const nameBioModel = this.model as unknown as Model<any>; // typing only: lean() results on a generic TDoc
         const poolLastNames = this.clientType === 'buffer' ? client.bufferLastNames : client.promoteLastNames;
-        const telegramClient = await connectionManager.getClient(doc.mobile, { autoDisconnect: false, handler: false });
+        const telegramClient = await connectionManager.getClient(doc.mobile, { autoDisconnect: false, handler: false, why: 'warmup' });
         try {
             await performOrganicActivity(telegramClient, 'medium');
 
@@ -1052,6 +1055,8 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
             let beforeStatus: string | null | undefined;
             const updated = await this.update(mobile, updateData, { onBeforeStatus: (s) => { beforeStatus = s; } });
             this.logger.log(`${Pool} client ${maskMobile(mobile)} status updated to ${status}`);
+            // acct-event kind=lost: only a real change to inactive (a repeat has the same BEFORE status), once.
+            if (status === 'inactive' && beforeStatus !== undefined && beforeStatus !== 'inactive') this.logAcctLost(mobile, updated, message);
             // accountRoleEvents: every deactivateClient / markAsInactive / markAsActive and the expireAccount cascade
             // land here. Fire-and-forget; never throws or delays the status write. Deduped on the atomic write's
             // BEFORE status (batch 5, owner 2026-11-21): a repeat (already inactive / already active) records nothing.
@@ -1245,6 +1250,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
         const joinNotQueued: string[] = [];
 
         for (const { doc, client, warmupAction } of toProcess) {
+            rememberAcct(doc.mobile, this.clientType, (doc as { _id?: unknown })._id);
             const warmupPhase = doc.warmupPhase || WarmupPhase.ENROLLED;
             byPhase[warmupAction.phase] = (byPhase[warmupAction.phase] || 0) + 1;
             const plannedAction = warmupAction.action; // computed once above; reused here
@@ -1743,6 +1749,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
         if (this.joinChannelMap.size >= this.config.maxMapSize) return false;
         this.joinChannelMap.set(doc.mobile, []);
         if (this.isChannelSupplyDoc(doc)) this.supplyMobiles.add(doc.mobile);
+        rememberAcct(doc.mobile, this.clientType, (doc as { _id?: unknown })._id);
         return true;
     }
 
@@ -1773,7 +1780,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
             }
             const phase = current.warmupPhase ?? this.joinCandidatePhase.get(mobile);
             if (phase) this.joinCandidatePhase.set(mobile, phase);
-            client = await connectionManager.getClient(mobile, { autoDisconnect: false, handler: false });
+            client = await connectionManager.getClient(mobile, { autoDisconnect: false, handler: false, why: 'join' });
             const channels = await channelInfo(client.client, true);
             const count = channels.ids.length;
             await this.update(mobile, { channels: count, lastConnectedAt: new Date() });
@@ -2161,7 +2168,60 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
         }
     }
 
+    /** `acct-event kind=lost` from the AFTER doc updateStatus already has. Never throws. */
+    private logAcctLost(mobile: string, doc: unknown, message?: string): void {
+        try {
+            const d = (doc ?? {}) as Record<string, unknown>;
+            const ts = (v: unknown) => ClientHelperUtils.getTimestamp(v as Date) || 0;
+            const lastConnect = Math.max(ts(d.lastConnectedAt), ts(d.lastChecked), ts(d.organicActivityAt));
+            emitAcctEvent({
+                kind: 'lost', mobile, result: 'inactive', pool: this.clientType, acct: d._id,
+                reason: classifyRoleEventReason(message, 'status_change'),
+                fields: [
+                    ['lastConnect', isoSeconds(lastConnect)],
+                    ['lastStep', d.warmupPhase ?? null],
+                    ['lastStepAt', isoSeconds(d.lastUpdateAttempt)],
+                    ['ageDays', ageDays(d.enrolledAt)],
+                ],
+            });
+        } catch { /* log only */ }
+        forgetAcct(mobile);
+    }
+
+    /** `acct-event kind=join` for one join turn. `failed` = a turn error with no join, `partial` = joins then an error. */
+    private logAcctJoin(mobile: string, joined: number, requested: number, failed: number, reason: string | null, supply: boolean): void {
+        try {
+            const result = failed > 0 ? (joined > 0 ? 'partial' : 'failed') : (joined > 0 || requested > 0 ? 'ok' : 'none');
+            emitAcctEvent({
+                kind: 'join', mobile, result, reason, pool: this.clientType,
+                fields: [
+                    ['joined', joined],
+                    ['requested', requested],
+                    ['failed', failed],
+                    ['left', this.joinChannelMap.get(mobile)?.length ?? 0],
+                    ['supply', supply],
+                ],
+            });
+        } catch { /* log only */ }
+    }
+
+    /** `acct-event kind=step` for a warm-up step that ran. Never throws. */
+    private logAcctStep(doc: TDoc, action: string, phase: string, result: 'ok' | 'noop' | 'failed', reason: string | null): void {
+        try {
+            emitAcctEvent({
+                kind: 'step', mobile: doc.mobile, result, reason, pool: this.clientType, acct: (doc as { _id?: unknown })._id,
+                fields: [
+                    ['step', action],
+                    ['phase', phase],
+                    ['ageDays', ageDays(doc.enrolledAt)],
+                    ['try', (doc.failedUpdateAttempts || 0) + 1],
+                ],
+            });
+        } catch { /* log only */ }
+    }
+
     protected handleError(error: unknown, context: string, mobile?: string): ReturnType<typeof parseError> {
+        if (mobile && this.stepErrorCodes.get(mobile) === '-') this.stepErrorCodes.set(mobile, errorCodeToken(error));
         const contextWithMobile = mobile ? `${context}: ${mobile}` : context;
         return parseError(error, contextWithMobile, false);
     }
@@ -2799,6 +2859,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
             // failing does not stay at the head of the updateInfo selection forever.
             await this.update(mobile, { lastHealthCheckAttemptAt: new Date() });
             const poolDoc = await this.findOne(mobile, false);
+            rememberAcct(mobile, this.clientType, (poolDoc as { _id?: unknown } | null)?._id);
             poolSession = typeof poolDoc?.session === 'string' && poolDoc.session.trim() ? poolDoc.session.trim() : undefined;
             if (poolSession) {
                 // Never open a second connection on a key a live process holds (AUTH_KEY_DUPLICATED). Busy or
@@ -2826,6 +2887,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
             telegramClient = await connectionManager.getClient(mobile, {
                 autoDisconnect: false,
                 handler: false,
+                why: 'health',
                 ...(poolSession ? { session: poolSession } : {}),
             });
 
@@ -3143,7 +3205,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
     // ---- Warmup Step Execution ----
 
     protected async updatePrivacySettings(doc: TDoc, client: Client, failedAttempts: number): Promise<number> {
-        const telegramClient = await connectionManager.getClient(doc.mobile, { autoDisconnect: false, handler: false });
+        const telegramClient = await connectionManager.getClient(doc.mobile, { autoDisconnect: false, handler: false, why: 'warmup' });
         try {
             // Organic preamble
             await performOrganicActivity(telegramClient, 'medium');
@@ -3181,7 +3243,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
     }
 
     protected async deleteProfilePhotos(doc: TDoc, client: Client, failedAttempts: number): Promise<number> {
-        const telegramClient = await connectionManager.getClient(doc.mobile, { autoDisconnect: false, handler: false });
+        const telegramClient = await connectionManager.getClient(doc.mobile, { autoDisconnect: false, handler: false, why: 'warmup' });
         try {
             await performOrganicActivity(telegramClient, 'light');
 
@@ -3294,7 +3356,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
     }
 
     protected async updateProfilePhotos(doc: TDoc, client: Client, failedAttempts: number): Promise<number> {
-        const telegramClient = await connectionManager.getClient(doc.mobile, { autoDisconnect: false, handler: false });
+        const telegramClient = await connectionManager.getClient(doc.mobile, { autoDisconnect: false, handler: false, why: 'warmup' });
         try {
             await performOrganicActivity(telegramClient, 'medium');
 
@@ -3383,7 +3445,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
     }
 
     protected async set2fa(doc: TDoc, failedAttempts: number): Promise<number> {
-        const telegramClient = await connectionManager.getClient(doc.mobile, { autoDisconnect: false, handler: false });
+        const telegramClient = await connectionManager.getClient(doc.mobile, { autoDisconnect: false, handler: false, why: 'warmup' });
         try {
             await performOrganicActivity(telegramClient, 'full');
 
@@ -3452,7 +3514,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
      * Wrapped in organic activity to look like a security-conscious user.
      */
     protected async removeExternalLoginSessions(doc: TDoc, failedAttempts: number): Promise<number> {
-        const telegramClient = await connectionManager.getClient(doc.mobile, { autoDisconnect: false, handler: false });
+        const telegramClient = await connectionManager.getClient(doc.mobile, { autoDisconnect: false, handler: false, why: 'warmup' });
         try {
             await performOrganicActivity(telegramClient, 'medium');
 
@@ -3695,7 +3757,31 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
         }
     }
 
+    /**
+     * One warm-up step for one account, plus its `acct-event kind=step` line. The step itself is runWarmupStep; this
+     * wrapper resolves `now` and the action once and logs after it settles. A Telegram step is marked as running in
+     * stepErrorCodes (handleError records the first error code there); a throw clears the entry and propagates.
+     */
     async processClient(doc: TDoc, client: Client, plannedWarmupAction?: WarmupAction): Promise<ProcessClientResult> {
+        const now = Date.now();
+        const warmupAction = plannedWarmupAction || getWarmupPhaseAction(doc, now, { operationalFloor: this.operationalFloor });
+        let result: ProcessClientResult;
+        let stepCode: string | undefined;
+        try {
+            result = await this.runWarmupStep(doc, client, warmupAction, now);
+        } finally {
+            stepCode = this.stepErrorCodes.get(doc.mobile);
+            this.stepErrorCodes.delete(doc.mobile);
+        }
+        if (result.updateSummary === 'advance_to_ready') {
+            this.logAcctStep(doc, 'advance_to_ready', WarmupPhase.READY, 'ok', null);
+        } else if (stepCode !== undefined) {
+            this.logAcctStep(doc, warmupAction.action, warmupAction.phase, ...BaseClientService.stepOutcome(warmupAction.action, result, stepCode));
+        }
+        return result;
+    }
+
+    protected async runWarmupStep(doc: TDoc, client: Client, warmupAction: WarmupAction, now: number): Promise<ProcessClientResult> {
         if (doc.inUse === true) {
             this.logger.debug(`Client ${maskMobile(doc.mobile)} is marked as in use`);
             return { updateCount: 0 };
@@ -3706,7 +3792,6 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
             return { updateCount: 0 };
         }
 
-        const now = Date.now();
         let updateCount = 0;
 
         // ── Phase 1: DB-only checks & action resolution (no TG connection, no sleep) ──
@@ -3747,14 +3832,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
             return { updateCount: 0 };
         }
 
-        const warmupAction = plannedWarmupAction || getWarmupPhaseAction(doc, now, { operationalFloor: this.operationalFloor });
-        this.logger.debug(`Client ${maskMobile(doc.mobile)} warmup: storedPhase=${doc.warmupPhase || 'unset'}, resolvedPhase=${warmupAction.phase}, action=${warmupAction.action}`, {
-            privacyUpdatedAt: doc.privacyUpdatedAt || null,
-            twoFASetAt: doc.twoFASetAt || null,
-            otherAuthsRemovedAt: doc.otherAuthsRemovedAt || null,
-            failedUpdateAttempts: doc.failedUpdateAttempts || 0,
-            lastUpdateFailure: doc.lastUpdateFailure || null,
-        });
+        this.logger.debug(`Client ${maskMobile(doc.mobile)} warmup: storedPhase=${doc.warmupPhase || 'unset'}, resolvedPhase=${warmupAction.phase}, action=${warmupAction.action}`);
 
         let readyRecorded = false;
         if (warmupAction.phase !== doc.warmupPhase) {
@@ -3791,12 +3869,13 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
         }
 
         // ── Phase 2: TG operations — sleep before and after to space out API calls ──
+        this.stepErrorCodes.set(doc.mobile, '-'); // acct-event kind=step: a Telegram step runs (processClient logs it)
         try {
             await sleep(ClientHelperUtils.gaussianRandom(20000, 2500, 15000, 25000));
 
             switch (warmupAction.action) {
                 case 'organic_only': {
-                    const telegramClient = await connectionManager.getClient(doc.mobile, { autoDisconnect: false, handler: false });
+                    const telegramClient = await connectionManager.getClient(doc.mobile, { autoDisconnect: false, handler: false, why: 'warmup' });
                     try {
                         await performOrganicActivity(telegramClient, warmupAction.organicIntensity);
                         await this.update(doc.mobile, { organicActivityAt: new Date(), lastUpdateAttempt: new Date() });
@@ -3908,6 +3987,21 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
         } finally {
             await sleep(ClientHelperUtils.gaussianRandom(20000, 2500, 15000, 25000));
         }
+    }
+
+    /** Warm-up steps that make Telegram changes: 0 updates from one of them is a failed step. */
+    private static readonly TG_WARMUP_STEPS = new Set<string>([
+        'set_privacy', 'delete_photos', 'update_name_bio', 'update_username', 'upload_photo', 'set_2fa',
+        'remove_external_login_sessions', 'rotate_session',
+    ]);
+
+    /** `code` is the first error code handleError recorded while the step ran, or '-'. */
+    private static stepOutcome(action: string, result: ProcessClientResult, code: string): ['ok' | 'noop' | 'failed', string | null] {
+        if (result.updateCount > 0) return ['ok', null];
+        if (code !== '-') return ['failed', code];
+        if (result.updateSummary === 'rotate_session_parked_busy') return ['noop', 'parked_busy'];
+        if (!BaseClientService.TG_WARMUP_STEPS.has(action)) return ['noop', null];
+        return ['failed', null];
     }
 
     // ---- Channel Queue Management ----
@@ -4121,6 +4215,10 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
             this.lastJoinServedAt.set(mobile, Date.now());
             const releaseLane = await this.acquireLane();
             let isSupplyTurn = this.supplyMobiles.has(mobile);
+            // acct-event kind=join: this turn only (round totals stay in join-sweep kind=round).
+            let turnRequested = 0;
+            let turnFailed = 0;
+            let turnReason: string | null = null;
 
             try {
                 // Queued without a list (select is DB only): connect and build it now.
@@ -4186,7 +4284,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
                     // Organic interleaving every 2-3 joins
                     if (joinCount > 0 && joinCount % (2 + Math.floor(Math.random() * 2)) === 0) {
                         try {
-                            const client = await connectionManager.getClient(mobile, { autoDisconnect: false, handler: false });
+                            const client = await connectionManager.getClient(mobile, { autoDisconnect: false, handler: false, why: 'join' });
                             await performOrganicActivity(client, 'light');
                         } catch {
                             // Non-fatal
@@ -4252,6 +4350,11 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
                 );
                 const rawErrorMessage = this.getErrorText(error);
 
+                if (inviteRequestSent) turnRequested++;
+                else {
+                    turnReason = errorCodeToken(error);
+                    if (!isDeadChannelError(error)) turnFailed++;
+                }
                 if (inviteRequestSent) round.requested++;
                 else if (!isDeadChannelError(error)) round.failed++;
                 if (inviteRequestSent) {
@@ -4324,6 +4427,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
                     }
                 }
             } finally {
+                this.logAcctJoin(mobile, joinCount, turnRequested, turnFailed, turnReason, isSupplyTurn);
                 await this.safeUnregisterClient(mobile);
                 releaseLane();
                 if (isSupplyTurn) {
@@ -4444,7 +4548,7 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
                     this.removeFromLeaveMap(mobile);
                 }
 
-                const client = await connectionManager.getClient(mobile, { autoDisconnect: false, handler: false });
+                const client = await connectionManager.getClient(mobile, { autoDisconnect: false, handler: false, why: 'leave' });
                 const leaveResult = await client.leaveChannels(channelsToProcess);
                 // Count every attempted leave (not just successes) so the cap bounds Telegram actions.
                 this.addDailyLeaveCount(mobile, channelsToProcess.length);
@@ -4571,6 +4675,9 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
                 .filter((session): session is string => !!session),
         );
 
+        // acct-event kind=backup: one line per call (created, duplicate = every attempt rejected, failed = threw).
+        const logBackup = (result: 'created' | 'duplicate' | 'failed', reason: string | null, tries: number) =>
+            emitAcctEvent({ kind: 'backup', mobile, result, reason, pool: this.clientType, fields: [['path', path], ['tries', tries]] });
         for (let attempt = 0; attempt < maxAttempts; attempt++) {
             let newSession: string | undefined;
             try {
@@ -4578,16 +4685,19 @@ export abstract class BaseClientService<TDoc extends BaseClientDocument> impleme
                     ? await (timeoutMs !== undefined ? this.createSessionFromClient(mobile, source, timeoutMs) : this.createSessionFromClient(mobile, source))
                     : await this.telegramService.createNewSession(mobile))?.trim();
             } catch (error) {
+                logBackup('failed', errorCodeToken(error), attempt + 1);
                 // createNewSession logs in with OUR password; PASSWORD_HASH_INVALID means the 2FA is foreign.
                 if (isForeign2faError(error)) await this.dropForeign2fa(mobile, path);
                 throw error;
             }
             if (newSession && !forbidden.has(newSession)) {
+                logBackup('created', null, attempt + 1);
                 return newSession;
             }
             this.logger.warn(`Rejected duplicate/empty rotated session for ${maskMobile(mobile)} on attempt ${attempt + 1}`);
         }
 
+        logBackup('duplicate', null, maxAttempts);
         return null;
     }
 

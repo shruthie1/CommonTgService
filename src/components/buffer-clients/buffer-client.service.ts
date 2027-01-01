@@ -341,7 +341,7 @@ export class BufferClientService extends BaseClientService<BufferClientDocument>
             });
             return 1;
         }
-        const telegramClient = await connectionManager.getClient(doc.mobile, { autoDisconnect: false, handler: false });
+        const telegramClient = await connectionManager.getClient(doc.mobile, { autoDisconnect: false, handler: false, why: 'warmup' });
         try {
             await performOrganicActivity(telegramClient, 'light');
 

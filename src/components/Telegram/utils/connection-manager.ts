@@ -10,6 +10,7 @@ import { getBotsServiceInstance } from '../../../utils';
 import { ChannelCategory } from '../../bots/channel-category.enum';
 import isPermanentError from '../../../utils/isPermanentError';
 import type { CmsPoolLease } from '../../shared/cms-pool-lease';
+import { emitAcctEvent, errorCodeToken, type ConnectWhy } from '../../shared/acct-event';
 
 /** Error prefix: a default connect refused because users[0].session is the pool key (never a session verdict). */
 export const POOL_KEY_DEFAULT_CONNECT_REFUSED = 'POOL_KEY_DEFAULT_CONNECT_REFUSED';
@@ -52,6 +53,8 @@ interface GetClientOptions {
      * with default callers: they get CLIENT_BUSY_OTHER_SESSION while it is registered.
      */
     session?: string;
+    /** Why the caller connects: printed on the `acct-event kind=connect` line only (pool and acct come from acct-event). */
+    why?: ConnectWhy;
 }
 
 /** Thrown when a mobile already has a client on a different session. Not permanent: callers retry later. */
@@ -165,7 +168,7 @@ class ConnectionManager {
                     await sleep(3000);
                 }
 
-                return await this.createNewClient(mobile, { autoDisconnect, handler, session: explicitSession });
+                return await this.createNewClient(mobile, { autoDisconnect, handler, session: explicitSession, why: options.why });
             } catch (error) {
                 this.logger.error(mobile, 'getClient error', error);
                 throw error;
@@ -204,12 +207,23 @@ class ConnectionManager {
         return use;
     }
 
-    private async createNewClient(mobile: string, options: { autoDisconnect: boolean; handler: boolean; session?: string }): Promise<TelegramManager> {
+    /** One `acct-event kind=connect` line per build, ok or failed. The log call never throws or changes the result. */
+    private async createNewClient(mobile: string, options: { autoDisconnect: boolean; handler: boolean; session?: string; why?: ConnectWhy }): Promise<TelegramManager> {
+        const why = options.why ?? 'other';
+        try {
+            const manager = await this.buildNewClient(mobile, options);
+            emitAcctEvent({ kind: 'connect', mobile, result: 'ok', fields: [['why', why]] });
+            return manager;
+        } catch (error) {
+            emitAcctEvent({ kind: 'connect', mobile, result: 'failed', reason: errorCodeToken(error), fields: [['why', why]] });
+            throw error;
+        }
+    }
+
+    private async buildNewClient(mobile: string, options: { autoDisconnect: boolean; handler: boolean; session?: string }): Promise<TelegramManager> {
         if (!this.usersService) {
             throw new InternalServerErrorException('UsersService not initialized');
         }
-
-        this.logger.info(mobile, 'Creating new client', { autoDisconnect: options.autoDisconnect, handler: options.handler, explicitSession: !!options.session });
 
         let session: string;
         let sessionMobile: string;
