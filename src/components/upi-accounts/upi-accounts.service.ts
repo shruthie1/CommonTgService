@@ -159,6 +159,8 @@ export class UpiAccountsService {
       moves: moves.map((m: any) => ({
         clientId: m.clientId, from: m.from ?? null, to: m.to, reason: m.reason, at: m.at, pushedAt: m.pushedAt ?? null,
         attempts: m.attempts ?? 0, lastError: m.lastError ?? null,
+        // set = never pushed on purpose: a newer move or a changed qrId replaced it (U9-2)
+        supersededAt: m.supersededAt ?? null,
       })),
       warnings,
     };

@@ -86,6 +86,20 @@ export interface PayerCohort {
   all: { r1: number | null; r3: number | null; r7: number | null };
 }
 
+/**
+ * Newest complete return rate for one window k (U6-1): the cohort days from..to all have d + k closed, pooled
+ * (returned payer-days / payer-days). to = min(range end, yesterday - k); the span has the range's length, at least
+ * 7 days, and never starts before the first loaded credit day. all = null for k = 14 (not a window for all payers).
+ */
+export interface LatestReturn {
+  from: string;
+  to: string;
+  newN: number;
+  new: number | null;
+  allN: number;
+  all: number | null;
+}
+
 export interface PayerClient {
   clientId: string;
   owner: number;
@@ -118,6 +132,8 @@ export interface PayersBlock {
   totals: PayerSlice;
   days: PayerDay[];
   cohorts: PayerCohort[];
+  /** newest closed window per return length; null = no closed cohort day in the loaded credits */
+  latestReturns: { r1: LatestReturn | null; r3: LatestReturn | null; r7: LatestReturn | null; r14: LatestReturn | null };
   clients: PayerClient[];
   sameTimeCut: SameTimeCut | null;
   notes: string[];
@@ -205,10 +221,8 @@ export function payerDays(credits: Credit[], first: FirstDays, range: DateRange,
   });
 }
 
-export function payerCohorts(credits: Credit[], first: FirstDays, range: DateRange, today: string, client: string | null): PayerCohort[] {
-  const yesterday = addDays(today, -1);
-  const days = byDay(credits, client);
-  // chat -> clean payment days (scope)
+/** Chat -> IST days with a clean credit (scope applied), and the return test "paid again 1..k days after d". */
+function returnsOf(days: Map<string, Credit[]>) {
   const chatDays = new Map<string, Set<string>>();
   for (const [d, rows] of days) {
     for (const c of rows) {
@@ -218,18 +232,29 @@ export function payerCohorts(credits: Credit[], first: FirstDays, range: DateRan
       chatDays.set(c.chat, s);
     }
   }
-  const returned = (chat: string, d: string, k: number) => {
+  return (chat: string, d: string, k: number) => {
     const s = chatDays.get(chat);
     if (!s) return false;
     for (let i = 1; i <= k; i++) if (s.has(addDays(d, i))) return true;
     return false;
   };
+}
+
+/** The day's clean payers, and those among them whose first day is that day (new payers). */
+function dayPayers(days: Map<string, Credit[]>, first: FirstDays, date: string) {
+  const payers = [...new Set((days.get(date) ?? []).filter((c) => c.clean).map((c) => c.chat))];
+  return { payers, fresh: payers.filter((c) => (first.get(c) ?? date) >= date) };
+}
+
+export function payerCohorts(credits: Credit[], first: FirstDays, range: DateRange, today: string, client: string | null): PayerCohort[] {
+  const yesterday = addDays(today, -1);
+  const days = byDay(credits, client);
+  const returned = returnsOf(days);
   const rate = (chats: string[], d: string, k: number) =>
     addDays(d, k) > yesterday || !chats.length ? null : ratio(chats.filter((c) => returned(c, d, k)).length, chats.length);
   const out: PayerCohort[] = [];
   for (const date of datesBetween(range.from, range.to > yesterday ? yesterday : range.to)) {
-    const payers = [...new Set((days.get(date) ?? []).filter((c) => c.clean).map((c) => c.chat))];
-    const fresh = payers.filter((c) => (first.get(c) ?? date) >= date);
+    const { payers, fresh } = dayPayers(days, first, date);
     out.push({
       date,
       newN: fresh.length,
@@ -239,6 +264,35 @@ export function payerCohorts(credits: Credit[], first: FirstDays, range: DateRan
     });
   }
   return out;
+}
+
+/** Minimum cohort days pooled by latestReturns (one day alone is too noisy). */
+export const LATEST_RETURN_MIN_DAYS = 7;
+
+/** See LatestReturn. Reads only the credits already loaded (no extra query). */
+export function latestReturns(credits: Credit[], first: FirstDays, range: DateRange, today: string, client: string | null): PayersBlock['latestReturns'] {
+  const yesterday = addDays(today, -1);
+  const days = byDay(credits, client);
+  const returned = returnsOf(days);
+  const loadedFrom = [...days.keys()].sort()[0] ?? null;
+  const span = Math.max(LATEST_RETURN_MIN_DAYS, datesBetween(range.from, range.to).length);
+  const one = (k: number, withAll: boolean): LatestReturn | null => {
+    const lastClosed = addDays(yesterday, -k);
+    const to = range.to < lastClosed ? range.to : lastClosed;
+    let from = addDays(to, -(span - 1));
+    if (loadedFrom === null || to < loadedFrom) return null;
+    if (from < loadedFrom) from = loadedFrom;
+    let newN = 0, newBack = 0, allN = 0, allBack = 0;
+    for (const d of datesBetween(from, to)) {
+      const { payers, fresh } = dayPayers(days, first, d);
+      newN += fresh.length;
+      newBack += fresh.filter((c) => returned(c, d, k)).length;
+      allN += payers.length;
+      allBack += payers.filter((c) => returned(c, d, k)).length;
+    }
+    return { from, to, newN, new: ratio(newBack, newN), allN, all: withAll ? ratio(allBack, allN) : null };
+  };
+  return { r1: one(1, true), r3: one(3, true), r7: one(7, true), r14: one(14, false) };
 }
 
 export function payerClients(credits: Credit[], first: FirstDays, range: DateRange, client: string | null): PayerClient[] {
@@ -310,6 +364,7 @@ export function payersBlock(input: {
     totals: sliceOf(inRange, first, range.from),
     days: payerDays(credits, first, range, today, client),
     cohorts: payerCohorts(credits, first, range, today, client),
+    latestReturns: latestReturns(credits, first, range, today, client),
     clients: payerClients(credits, first, range, client),
     sameTimeCut: range.to === today ? sameTimeCut(credits, first, today, asOf, client) : null,
     notes,

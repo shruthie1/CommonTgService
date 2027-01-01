@@ -326,9 +326,6 @@ export function coverageNotes(c: ParkedCoverage, start: number, moneyDown: strin
   }
   if (!c.swapHistoryFrom) notes.push('No became_main history: swap cohorts are empty.');
   else if (Date.parse(c.swapHistoryFrom) > start) notes.push(`Swap history starts ${c.swapHistoryFrom}: earlier replies stay out of the swap cohorts.`);
-  if (c.rows > c.withNewFields) {
-    notes.push(`${c.rows - c.withNewFields} of ${c.rows} rows predate the 2026-11-15 fields: landing client falls back to the newest userData row.`);
-  }
   if (moneyDown) notes.push(`Money unavailable (Postgres): ${moneyDown}`);
   return notes;
 }

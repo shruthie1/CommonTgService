@@ -290,7 +290,7 @@ describe('MonitorService.parked / parkedChat', () => {
     const res = await svc.parked({ from: '2026-11-14', to: '2026-11-14' }, null);
     expect(res.totals).toMatchObject({ replied: 2, moved: 1, paidChats: 1, paidRs: 150, medianMoveMin: 60 });
     expect(res.coverage).toEqual({ parkedFrom: new Date(NOW - 3 * DAY).toISOString(), swapHistoryFrom: new Date(NOW - 5 * DAY).toISOString(), withNewFields: 1, rows: 2 });
-    expect(res.notes).toEqual(['1 of 2 rows predate the 2026-11-15 fields: landing client falls back to the newest userData row.']);
+    expect(res.notes).toEqual([]); // the 'rows predate the 2026-11-15 fields' note is gone (U6-2): nobody acts on it
     expect(pg.calls[0].sql).toMatch(/^\/\* monitor\.parked_paid \*\//);
     const chat = await svc.parkedChat('111');
     expect(chat.rows).toEqual([

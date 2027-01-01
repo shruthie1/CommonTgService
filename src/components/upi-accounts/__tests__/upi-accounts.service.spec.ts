@@ -77,6 +77,7 @@ describe('reconcile', () => {
     expect(t.moves.docs).toHaveLength(2);
     expect(t.moves.docs[0]).toMatchObject({ clientId: 'c1', from: 'aaa.one@ybl', to: 'aaa.two@ybl', reason: 'id_blocked', attempts: 1, lastError: null });
     expect(t.moves.docs[0].pushedAt).toEqual(new Date(NOW));
+    expect((await t.svc.overview(NOW)).moves[0].supersededAt).toBeNull();
     expect(noticeMock).toHaveBeenCalledTimes(1);
     const text = JSON.stringify(noticeMock.mock.calls[0][1]);
     expect(text).toContain('****.two@ybl');
@@ -188,6 +189,9 @@ describe('reconcile', () => {
     expect(out).toMatchObject({ moved: 0 });
     expect(t.moves.docs[0]).toMatchObject({ lastError: 'client_changed' });
     expect(fetchMock).not.toHaveBeenCalled();
+    // the overview says the move was replaced (U9-2): supersededAt is listed, null for a live move
+    const v = await t.svc.overview(NOW);
+    expect(v.moves[0]).toMatchObject({ clientId: 'c1', pushedAt: null, lastError: 'client_changed', supersededAt: new Date(NOW) });
   });
 
   it('another holder of the lease: the run is skipped; an API write gets 503', async () => {

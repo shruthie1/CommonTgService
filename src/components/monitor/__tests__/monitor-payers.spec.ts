@@ -98,6 +98,40 @@ describe('monitor-payers: new vs repeat payers', () => {
     expect(d21.new.r1).toBeNull(); // empty cohort
   });
 
+  it('latestReturns: newest closed cohort days per window, pooled, with the days named (U6-1)', () => {
+    const c = credits([
+      row('2026-12-05', '10:00', 'D', 50), // earliest loaded day
+      row('2026-12-10', '10:00', 'A', 50),
+      row('2026-12-10', '11:00', 'B', 50),
+      row('2026-12-15', '10:00', 'A', 50), // A back within 7 days of 12-10
+      row('2026-12-16', '10:00', 'C', 50),
+      row('2026-12-19', '10:00', 'D', 50), // D back within 14 days of 12-05
+      row('2026-12-24', '10:00', 'C', 50), // today: never counted
+    ]);
+    const args = { credits: c, before: [], today: TODAY, asOf: asOfToday('12:00'), client: null };
+    // Last 7 days ending yesterday: r7 of every range day is still open
+    const b = payersBlock({ ...args, range: { from: '2026-12-17', to: '2026-12-23' } });
+    expect(b.cohorts.every((x) => x.new.r7 === null)).toBe(true);
+    const r7 = b.latestReturns.r7!;
+    expect([r7.from, r7.to, r7.newN, r7.allN]).toEqual(['2026-12-10', '2026-12-16', 3, 4]);
+    expect(r7.new).toBeCloseTo(1 / 3, 4); // A of A, B, C
+    expect(r7.all).toBe(0.25); // A@12-10 of 4 payer-days
+    expect([b.latestReturns.r1!.from, b.latestReturns.r1!.to]).toEqual(['2026-12-16', '2026-12-22']);
+    expect([b.latestReturns.r3!.from, b.latestReturns.r3!.to]).toEqual(['2026-12-14', '2026-12-20']);
+    // r14: 12-03..12-09 clamped to the first loaded day; all payers have no 14-day window
+    expect(b.latestReturns.r14).toEqual({ from: '2026-12-05', to: '2026-12-09', newN: 1, new: 1, allN: 1, all: null });
+    // a range ending today, or one day long, gives the same newest closed windows (at least 7 days)
+    const today = payersBlock({ ...args, range: { from: TODAY, to: TODAY } });
+    expect(today.latestReturns.r7).toEqual(r7);
+    // an older range: windows end at the range end
+    const old = payersBlock({ ...args, range: { from: '2026-12-10', to: '2026-12-12' } });
+    expect([old.latestReturns.r7!.from, old.latestReturns.r7!.to]).toEqual(['2026-12-06', '2026-12-12']);
+    // no closed day since the first loaded day: null
+    const late = payersBlock({ ...args, credits: c.filter((x) => x.ms >= Date.parse('2026-12-16T00:00:00+05:30')), range: { from: '2026-12-17', to: '2026-12-23' } });
+    expect(late.latestReturns.r7).toEqual({ from: '2026-12-16', to: '2026-12-16', newN: 1, new: 0, allN: 1, all: 0 });
+    expect(late.latestReturns.r14).toBeNull();
+  });
+
   it('today is partial and has no cohort; closed ranges carry no same-time cut', () => {
     const c = credits([row(TODAY, '08:00', 'A', 50)]);
     const open = payersBlock({ credits: c, before: [], range: { from: '2026-12-23', to: TODAY }, today: TODAY, asOf: asOfToday('12:00'), client: null });
