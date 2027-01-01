@@ -30,7 +30,8 @@
  * An id with a start date (upi-labels `since`) takes no guess before it; after it, a client whose current qrId it is
  * uses it first, whatever its receipts of the day before show.
  * Names of an id (idNamesOf): its configured `names` tags on upi-labels, else the majority name read on its confirmed
- * receipts of the loaded 7 days (UPI_ACCOUNT_MIN_READS+ reads and UPI_NAME_MIN_SHARE+ of them).
+ * receipts of the loaded 7 days (UPI_ACCOUNT_MIN_READS+ reads and UPI_NAME_MIN_SHARE+ of them). An id with fewer reads
+ * (new, or back in use) carries the banking name of its label: RG -> Reddy Girl, GC2 -> Girls Community.
  * The receipt text is loaded only to find our id; it is never returned or logged.
  *
  * Owner revenue rules, as the cards apply them (monitor-merge.ts toCredit): voided rows (payment_void, CMS Uncredit) are
@@ -469,6 +470,9 @@ export function bankingTag(name: unknown): string | null {
   return /ravvalaksh(\.\.\.|…)/.test(lower) ? 'RL' : null;
 }
 
+/** Banking tag an owner label stands for: the label without its account number ("GC2" -> "GC"), or null. */
+const labelNameTag = (label: string): string | null => NAME_FORMS.find((f) => f.tag === label.replace(/\d+$/, ''))?.tag ?? null;
+
 /** A receipt of the loaded window as the rules see it: time (servedAt, else createdAt; NaN unknown), confirmed id of
  *  ours (null none), banking tag read (null none) and client. */
 export interface UpiSeenReceipt { t: number; id: string | null; tag: string | null; client: string }
@@ -484,9 +488,10 @@ export function seenReceipts(proofs: UpiProofRow[], known: KnownUpi[]): UpiSeenR
 
 /**
  * Names of each id: its configured tags, else the majority name read on its confirmed receipts (UPI_ACCOUNT_MIN_READS+
- * reads of it and UPI_NAME_MIN_SHARE+ of all its reads). Ids with neither have no name.
+ * reads of it and UPI_NAME_MIN_SHARE+ of all its reads), else, with fewer reads than that, the banking name of its
+ * label. Ids with none of these have no name.
  */
-export function idNamesOf(seen: UpiSeenReceipt[], configured: Map<string, Set<string>>): Map<string, Set<string>> {
+export function idNamesOf(seen: UpiSeenReceipt[], configured: Map<string, Set<string>>, labels: ReadonlyMap<string, string> = new Map()): Map<string, Set<string>> {
   const reads = new Map<string, Map<string, number>>();
   for (const x of seen) {
     if (!x.id || !x.tag) continue;
@@ -495,25 +500,30 @@ export function idNamesOf(seen: UpiSeenReceipt[], configured: Map<string, Set<st
     reads.set(x.id, m);
   }
   const out = new Map<string, Set<string>>(configured);
+  const totalOf = (m: Map<string, number> | undefined) => [...(m?.values() ?? [])].reduce((s, n) => s + n, 0);
   for (const [id, m] of reads) {
     if (out.has(id)) continue;
-    const total = [...m.values()].reduce((s, n) => s + n, 0);
+    const total = totalOf(m);
     const [tag, n] = [...m.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0];
     if (n >= UPI_ACCOUNT_MIN_READS && n / total >= UPI_NAME_MIN_SHARE) out.set(id, new Set([tag]));
+  }
+  for (const [id, label] of labels) {
+    const tag = labelNameTag(label);
+    if (tag && !out.has(id) && totalOf(reads.get(id)) < UPI_ACCOUNT_MIN_READS) out.set(id, new Set([tag]));
   }
   return out;
 }
 
-/** Rule context of one fold: the window's confirmed receipts by client, id names, labelled ids, start dates. */
+/** Rule context of one fold: the window's confirmed receipts by client, id names, owner labels, start dates. */
 export interface UpiRuleContext {
   names: Map<string, Set<string>>;
   byClient: Map<string, UpiSeenReceipt[]>;
   clients: Map<string, UpiClientRow>;
-  labelled: Set<string>;
+  labels: ReadonlyMap<string, string>;
   since: Map<string, number>;
 }
 
-export function upiRuleContext(seen: UpiSeenReceipt[], configured: Map<string, Set<string>>, clients: UpiClientRow[], labelled: Set<string>, since: Map<string, number> = new Map()): UpiRuleContext {
+export function upiRuleContext(seen: UpiSeenReceipt[], configured: Map<string, Set<string>>, clients: UpiClientRow[], labels: ReadonlyMap<string, string>, since: Map<string, number> = new Map()): UpiRuleContext {
   const byClient = new Map<string, UpiSeenReceipt[]>();
   for (const x of seen) {
     if (!x.id || !x.client) continue;
@@ -522,7 +532,7 @@ export function upiRuleContext(seen: UpiSeenReceipt[], configured: Map<string, S
   }
   const byId = new Map<string, UpiClientRow>();
   for (const c of clients) if (c.clientId) byId.set(c.clientId, c);
-  return { names: idNamesOf(seen, configured), byClient, clients: byId, labelled, since };
+  return { names: idNamesOf(seen, configured, labels), byClient, clients: byId, labels, since };
 }
 
 /** The client's QR at time t: the id most read on its own confirmed receipts within UPI_CLIENT_INFER_MS (ties: the
@@ -550,7 +560,7 @@ const idOf = (v: unknown): string | null => (typeof v === 'string' && v.includes
  */
 export function likelyQrId(ctx: UpiRuleContext, tag: string, client: string, t: number): string | null {
   const carries = (id: string | null): id is string =>
-    id !== null && ctx.labelled.has(id) && (ctx.names.get(id)?.has(tag) ?? false) && !(t < (ctx.since.get(id) ?? -Infinity));
+    id !== null && ctx.labels.has(id) && (ctx.names.get(id)?.has(tag) ?? false) && !(t < (ctx.since.get(id) ?? -Infinity));
   const qr = idOf(ctx.clients.get(client)?.qrId);
   // The current QR has a known start and the credit is after it: the receipts of the day before still show the old QR.
   if (qr !== null && t >= (ctx.since.get(qr) ?? Infinity) && carries(qr)) return qr;
@@ -692,7 +702,7 @@ export function foldUpiRevenueWithCredits(input: UpiFoldInput): { fold: UpiReven
   }
   const mainQr = mainQrIds(input.upiDocs, input.clients);
   const labelOf = labelsOfIds(input.labels);
-  const ctx = upiRuleContext(seenReceipts(input.accountProofs ?? input.proofs, known), namesOfIds(input.labels), input.clients, new Set(labelOf.keys()), sinceOfIds(input.labels));
+  const ctx = upiRuleContext(seenReceipts(input.accountProofs ?? input.proofs, known), namesOfIds(input.labels), input.clients, labelOf, sinceOfIds(input.labels));
   const byRule = newRuleSums();
   const excluded = { fakeRupees: 0, fakeCredits: 0, bigRupees: 0, bigCredits: 0, voidedCredits: 0 };
   const acc = new Map<string | null, Acc>();

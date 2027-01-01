@@ -261,6 +261,36 @@ describe('name match: credits with no id read go to an id of the banking name re
     expect(solo.likely).toEqual({ rupees: 0, credits: 0 }); // GC1 read once in the window: no name yet
   });
 
+  describe('an id with fewer than 2 name reads carries the banking name of its label', () => {
+    const NEW = 'paytm.newrgzt2u@pty';
+    const onNew = [{ clientId: 'onNew', qrId: NEW }];
+    const fold = (label: string, payeeName: string, accountProofs: UpiProofRow[] = []) => {
+      const proofs = [p({ chatId: 'n1', clientId: 'onNew', payeeUpiId: null, payeeName, creditAmount: 150 })];
+      return foldUpiRevenue({ proofs, accountProofs: [...accountProofs, ...proofs], fakeChats: new Set(), upiDocs: [{ acc: NEW }], clients: onNew, labels: [{ upiId: NEW, label }] });
+    };
+
+    it('a "Reddy GIRL" receipt with no id counts on the new RG id', () => {
+      const r = fold('RG', 'Reddy GIRL');
+      expect(r.likely).toEqual({ rupees: 150, credits: 1 });
+      expect(r.rows.find((x) => x.key === 'lRG')).toMatchObject({ rupees: 0, likely: { rupees: 150, credits: 1 } });
+      expect(r.total.rupees).toBe(150);
+    });
+
+    it('a numbered label works (GC2 -> Girls Community)', () => {
+      expect(fold('GC2', 'Girls Community').likely.rupees).toBe(150);
+    });
+
+    it('another banking name, or a label that is no banking name, is not placed', () => {
+      expect(fold('RG', 'Girls Community').likely.rupees).toBe(0);
+      expect(fold('XY', 'Reddy Girl').likely.rupees).toBe(0);
+    });
+
+    it('2+ name reads win over the label', () => {
+      expect(fold('RG', 'Reddy Girl', seen(NEW, 'Girls Community', 2)).likely.rupees).toBe(0);
+      expect(fold('RG', 'Girls Community', seen(NEW, 'Girls Community', 2)).likely.rupees).toBe(150);
+    });
+  });
+
   it('the seen cut-off "Ravva Laksh..." counts as RL', () => {
     expect(bankingTag('Mrs Ravva Laksh...')).toBe('RL');
     expect(bankingTag('Ravva Laksh')).toBeNull();
