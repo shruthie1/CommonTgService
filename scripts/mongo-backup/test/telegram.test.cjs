@@ -192,6 +192,14 @@ async function main() {
     assert.equal(r.parts[0].bot, 'two_bot');
   });
 
+  await t('Postgres file: own names, own record next to the Mongo one', async () => {
+    const f = path.join(path.dirname(file), 'tgclients-20270101T150552Z.postgres.sql.gz.gpg');
+    fs.writeFileSync(f, 'pg bytes');
+    const r = await tg.upload(f, [botObj('T3:two')]);
+    assert.equal(r.parts[0].name, 'Payments-backup-2027-01-01-part-1-of-1.gpg');
+    assert.ok(fs.existsSync(path.join(path.dirname(file), 'tgclients-20270101T150552Z.postgres.telegram.json')));
+    assert.match(state.msgs.get(r.manifest_message_id).caption, /Payments and history backup: 1 Jan 2027, 8:35 PM/);
+  });
   await t('summary shows the totals of the real manifest format, and leaves the line out without a manifest', async () => {
     const f = path.join(dir, 'tgclients-20261225T224000Z.archive.gz.gpg');
     fs.writeFileSync(f, crypto.randomBytes(1000));

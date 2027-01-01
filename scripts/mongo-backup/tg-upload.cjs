@@ -1,6 +1,7 @@
 'use strict';
 // Telegram copy of an ENCRYPTED backup file.
-//   node tg-upload.cjs upload <file.archive.gz.gpg> <uriFile>    -> <name>.telegram.json next to the file
+//   node tg-upload.cjs upload <file.gz.gpg> <uriFile>    -> <name>.telegram.json next to the file
+//   (Mongo: NAME.archive.gz.gpg -> NAME.telegram.json; Postgres: NAME.postgres.sql.gz.gpg -> NAME.postgres.telegram.json)
 //   node tg-upload.cjs download <name.telegram.json> <outFile>   (Mongo URI fetched like bk.cjs cfg)
 // Exit 0 ok, 3 no usable bot, 1 any other failure.
 //
@@ -108,12 +109,15 @@ function takenAt(fileName) {
   };
 }
 
-const partName = (fileName, i, n) => `DB-backup-${takenAt(fileName).day}-part-${i}-of-${n}.gpg`;
+const stem = (file) => file.replace(/\.(archive|sql)\.gz\.gpg$/, '');
+const isPostgres = (file) => /\.postgres\.sql\.gz\.gpg$/.test(file);
+const label = (fileName) => (isPostgres(fileName) ? 'Payments-backup' : 'DB-backup');
+const partName = (fileName, i, n) => `${label(fileName)}-${takenAt(fileName).day}-part-${i}-of-${n}.gpg`;
 
 /** Record and collection totals from the manifest next to the backup. Missing manifest: leave the line out. */
 function readCounts(file) {
   try {
-    const m = JSON.parse(fs.readFileSync(file.replace(/\.archive\.gz\.gpg$/, '') + '.manifest.json', 'utf8'));
+    const m = JSON.parse(fs.readFileSync(stem(file) + '.manifest.json', 'utf8'));
     const collections = Object.keys(m.collections).length;
     return collections && Number.isFinite(m.total_docs) ? { records: m.total_docs, collections } : null;
   } catch {
@@ -124,7 +128,7 @@ function readCounts(file) {
 function summaryCaption(record, counts) {
   const n = record.parts.length;
   return [
-    `✅ <b>Database backup: ${takenAt(record.file).text}</b>`,
+    `✅ <b>${isPostgres(record.file) ? 'Payments and history backup' : 'Database backup'}: ${takenAt(record.file).text}</b>`,
     '',
     ...(counts ? [`Saved: ${counts.records.toLocaleString('en-US')} records, ${counts.collections} collections`] : []),
     `Size: ${Math.round(record.bytes / 1e6)} MB, in the ${n} file${n === 1 ? '' : 's'} above`,
@@ -172,11 +176,11 @@ async function upload(file, bots) {
     fd.append('caption', caption);
     fd.append('parse_mode', 'HTML');
     fd.append('disable_notification', 'true');
-    fd.append('document', new Blob([JSON.stringify(record, null, 1)]), `DB-backup-${takenAt(fileName).day}-restore-info.json`);
+    fd.append('document', new Blob([JSON.stringify(record, null, 1)]), `${label(fileName)}-${takenAt(fileName).day}-restore-info.json`);
     return fd;
   }));
   record.manifest_message_id = manifestMsg.message_id;
-  const out = file.replace(/\.archive\.gz\.gpg$/, '') + '.telegram.json';
+  const out = stem(file) + '.telegram.json';
   fs.writeFileSync(out + '.tmp', JSON.stringify(record, null, 1), { mode: 0o600 });
   fs.renameSync(out + '.tmp', out);
   say(`telegram ok: ${n} parts, manifest message ${record.manifest_message_id}, ${path.basename(out)}`);
@@ -243,8 +247,8 @@ async function main() {
   if (cmd === 'upload') {
     await upload(a, await loadBots(fs.readFileSync(b, 'utf8').trim()));
   } else if (cmd === 'download') {
-    const { fetchUri } = require('./bk.cjs');
-    await download(a, b, await loadBots(await fetchUri()));
+    const { fetchConfig } = require('./bk.cjs');
+    await download(a, b, await loadBots((await fetchConfig()).uri));
   } else {
     throw new Error('usage: tg-upload.cjs upload <file> <uriFile> | download <record.json> <outFile>');
   }

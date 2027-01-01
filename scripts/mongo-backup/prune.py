@@ -3,7 +3,8 @@
 
 Usage: prune.py <archives dir> [--protect <UTC stamp>] [--dry-run]
 
-A set is the files tgclients-<UTC stamp>.{archive.gz.gpg,sha256,manifest.json,telegram.json}.
+A set is the files tgclients-<UTC stamp>.{archive.gz.gpg,sha256,manifest.json,telegram.json},
+plus .postgres.sql.gz.gpg and .postgres.telegram.json since 2027-01-01.
 Only real complete sets (archive + manifest) count, and only they are ever deleted.
 A set is real when its stamp is a valid date from 2020 up to 1 day ahead of now, and the
 archive's mtime (receive time) is within 1 day of the stamp. Other sets are left alone and never
@@ -19,7 +20,7 @@ import os
 import re
 import sys
 
-PAT = re.compile(r'^tgclients-(\d{8}T\d{6}Z)\.(archive\.gz\.gpg|sha256|manifest\.json|telegram\.json)$')
+PAT = re.compile(r'^tgclients-(\d{8}T\d{6}Z)\.(archive\.gz\.gpg|postgres\.sql\.gz\.gpg|sha256|manifest\.json|telegram\.json|postgres\.telegram\.json)$')
 DAILY, WEEKLY, MONTHLY = 7, 4, 6
 MAX_DROP = 4  # a nightly run drops 0 to 2 sets
 FLOOR = datetime.datetime(2020, 1, 1)  # older is implausible

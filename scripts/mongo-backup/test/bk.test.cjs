@@ -2,7 +2,7 @@
 // Unit tests for bk.cjs pure parts. Run: node test/bk.test.cjs
 const a = require('assert');
 process.env.UMS_API_KEY = 'test-key';
-const { dumpUri, parseDumpLog, compareCounts, sendAlert, fetchUri } = require('../bk.cjs');
+const { dumpUri, liveCounts, parseDumpLog, compareCounts, sendAlert, fetchConfig, pgService } = require('../bk.cjs');
 let n = 0;
 const queue = [];
 const t = (name, fn) => queue.push([name, fn]);
@@ -31,6 +31,14 @@ t('parseDumpLog reads backquoted names (mongodump 100.20 format)', () => {
 t('parseDumpLog also reads plain names', () => {
   a.deepEqual(parseDumpLog('x\tdone dumping tgclients.users (1000 documents)\n'), { users: 1000 });
 });
+t('liveCounts uses exact counts, not replica metadata (stats2 was 222 low, 2026-12-31)', async () => {
+  const db = {
+    listCollections: () => ({ toArray: async () => [{ name: 'stats2' }, { name: 'system.views' }] }),
+    collection: () => ({ estimatedDocumentCount: async () => 243, countDocuments: async () => 465 }),
+  };
+  a.deepEqual(await liveCounts(db), { stats2: 465 });
+  a.equal(compareCounts({ stats2: 465 }, await liveCounts(db)).ok, true);
+});
 t('compareCounts tolerance max(50, 1%)', () => {
   a.equal(compareCounts({ users: 1000, bots: 1 }, { users: 1040, bots: 1 }).ok, true);
   a.equal(compareCounts({ users: 1000, bots: 1 }, { users: 1100, bots: 1 }).ok, false);
@@ -57,12 +65,20 @@ t('alert: cms keeps answering false, ums true -> delivered via ums', async () =>
 });
 t('config: ums down -> falls back to cms', async () => {
   const calls = []; global.fetch = fakeFetch({ 'ums.paidgirls.site': [[502, 'x']], 'cms.paidgirls.site': [[200, { mongodburi: 'mongodb+srv://u:p@c.x.net/' }]] }, calls);
-  a.equal(await fetchUri(), 'mongodb+srv://u:p@c.x.net/');
+  a.match((await fetchConfig()).uri, /^mongodb\+srv:.*c\.x\.net\/$/);
   a.deepEqual(calls, ['ums.paidgirls.site', 'cms.paidgirls.site']);
 });
 t('config: a localhost URI is refused on every host, and the URI is not in the error', async () => {
   const calls = []; global.fetch = fakeFetch({ 'ums.paidgirls.site': [[200, { mongodburi: 'mongodb://u:secretpw@localhost:27017/x' }]], 'cms.paidgirls.site': [[200, { mongodburi: 'mongodb://u:secretpw@127.0.0.1:27017/x' }]] }, calls);
-  await a.rejects(fetchUri(), (e) => /localhost/.test(e.message) && !/secretpw/.test(e.message));
+  await a.rejects(fetchConfig(), (e) => /localhost/.test(e.message) && !/secretpw/.test(e.message));
+});
+t('pgService decodes the password and asks for TLS; a missing URL throws', () => {
+  const u = new URL('postgresql://db.x.co:5432/postgres?sslmode=disable');
+  u.username = 'me';
+  u.password = 'p@ss#'; // URL stores it percent-encoded
+  a.ok(u.href.includes('p%40ss%23'));
+  a.equal(pgService(u.href), '[backup]\nhost=db.x.co\nport=5432\ndbname=postgres\nuser=me\npassword=p@ss#\nsslmode=require\n');
+  a.throws(() => pgService(undefined));
 });
 (async () => {
   for (const [name, fn] of queue) {

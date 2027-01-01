@@ -17,6 +17,8 @@ mkdir -p "$T/stub" "$T/tools"
 cat > "$T/tools/mongodump" << 'EOF'
 #!/usr/bin/env bash
 [ "${1:-}" = --version ] && { echo "mongodump version: stub"; exit 0; }
+echo x >> "$BASE/calls.dump"
+[ "$(wc -l < "$BASE/calls.dump")" -le "${FLAKY_DUMP:-0}" ] && { echo "Failed: connection reset" >&2; exit 1; }
 grep -q '^uri: ' "${1#--config=}" || exit 9
 for c in users:1000 userData:500 bots:3; do echo "2026-12-25T00:00:00.000+0000	writing \`tgclients.${c%%:*}\` to \`archive on stdout\`" >&2; done
 head -c 3000000 /dev/urandom
@@ -24,6 +26,21 @@ head -c 3000000 /dev/urandom
 [ "${FAKE_DUMP:-ok}" = slow ] && sleep 30
 head -c 2000000 /dev/urandom
 for c in users:1000 userData:500 bots:3; do echo "2026-12-25T00:00:01.000+0000	done dumping \`tgclients.${c%%:*}\` (${c#*:} documents)" >&2; done
+EOF
+cat > "$T/tools/psql" << 'EOF'
+#!/usr/bin/env bash
+echo x >> "$BASE/calls.pg"
+[ "$(wc -l < "$BASE/calls.pg")" -le "${FLAKY_PG:-0}" ] && { echo "connection timed out" >&2; exit 2; }
+grep -q '^password=' "$PGSERVICEFILE" && echo 100
+EOF
+cat > "$T/tools/pg_dump" << 'EOF'
+#!/usr/bin/env bash
+[[ " $* " == *pgpass* ]] && { echo "password on argv" >&2; exit 9; }
+printf 'COPY public.payment_event (id, note) FROM stdin;\n'
+seq "${FAKE_PGROWS:-100}" | sed 's/$/\tx/'
+printf '\\.\n\nCOPY public.daily_client (id) FROM stdin;\n1\n2\n\\.\n'
+[ "${FAKE_PG:-ok}" = fail ] && { echo "server closed the connection" >&2; exit 1; }
+[ "${FAKE_PG:-ok}" = short ] || printf '\n--\n-- PostgreSQL database dump complete\n--\n'
 EOF
 cat > "$T/stub/gpg" << 'EOF'
 #!/usr/bin/env bash
@@ -33,16 +50,21 @@ exec /usr/bin/gpg "$@"
 EOF
 cat > "$T/stub/ssh" << 'EOF'
 #!/usr/bin/env bash
+echo x >> "$BASE/calls.ssh"; calls=$(wc -l < "$BASE/calls.ssh")
+[ "$calls" -le "${FLAKY_SSH:-0}" ] && { cat > /dev/null; echo "ssh: connection timed out" >&2; exit 255; }
 [ "${FAKE_SSH:-ok}" = down ] && { echo "ssh: connect to host 187.127.137.85 port 22: Connection refused" >&2; exit 255; }
 [ "${FAKE_SSH:-ok}" = badok ] && { cat > /dev/null; echo "ok 0000000000000000000000000000000000000000000000000000000000000000"; exit 0; }
 while [ $# -gt 0 ]; do case $1 in -i|-o) shift 2 ;; root@*) shift; break ;; *) shift ;; esac; done
+if [ "${FAKE_SSH:-ok}" = lostreply ] && [ "$calls" = 1 ]; then SSH_ORIGINAL_COMMAND="$*" bash "$TESTROOT/vm3/vm3-recv.sh" > /dev/null; exit 255; fi
 SSH_ORIGINAL_COMMAND="$*" exec bash "$TESTROOT/vm3/vm3-recv.sh"
 EOF
 cat > "$T/stub-bk.cjs" << 'EOF'
 const fs = require('fs'), path = require('path'), { execFileSync } = require('child_process');
 const [cmd, a] = process.argv.slice(2);
 const BASE = process.env.BASE;
-if (cmd === 'cfg') { fs.writeFileSync(path.join(a, 'uri'), 'mongodb+srv://stub', { mode: 0o600 }); fs.writeFileSync(path.join(a, 'dump.yaml'), 'uri: "mongodb+srv://stub"\n', { mode: 0o600 }); }
+fs.appendFileSync(path.join(BASE, 'calls.' + cmd), 'x\n');
+if (fs.readFileSync(path.join(BASE, 'calls.' + cmd), 'utf8').length / 2 <= Number(process.env['FLAKY_' + cmd.toUpperCase()] || 0)) { console.error('stub: ' + cmd + ' failed'); process.exit(1); }
+if (cmd === 'cfg') { fs.writeFileSync(path.join(a, 'uri'), 'mongodb+srv://stub', { mode: 0o600 }); fs.writeFileSync(path.join(a, 'dump.yaml'), 'uri: "mongodb+srv://stub"\n', { mode: 0o600 }); fs.writeFileSync(path.join(a, 'pg_service.conf'), '[backup]\npassword=pgpass\n', { mode: 0o600 }); }
 else if (cmd === 'live') fs.writeFileSync(path.join(a, 'live.json'), process.env.FAKE_LIVE || '{"users":1000,"userData":505,"bots":3}');
 else if (cmd === 'alert') fs.appendFileSync(path.join(BASE, 'alerts.log'), a + '\n');
 else { try { process.stdout.write(execFileSync('node', [path.join(BASE, 'bk-real.cjs'), ...process.argv.slice(2)])); } catch (e) { process.stdout.write(String(e.stdout)); process.exit(1); } }
@@ -53,7 +75,7 @@ if [ "${1:-}" = -t ] && [ "${FAKE_GZT:-ok}" = bad ]; then cat > /dev/null; exit 
 exec /usr/bin/gzip "$@"
 EOF
 printf '%s\n' "process.exit(Number(process.env.FAKE_TG || 3))" > "$T/stub-tg.cjs"
-chmod 700 "$T/tools/mongodump" "$T/stub/gpg" "$T/stub/ssh" "$T/stub/gzip"
+chmod 700 "$T/tools/"* "$T/stub/gpg" "$T/stub/ssh" "$T/stub/gzip"
 # a second, unrelated public key: the backup must refuse to encrypt to it
 mkdir -m 700 "$T/otherkey"
 gpg --batch --homedir "$T/otherkey" --passphrase '' --quick-gen-key "not-the-backup-key" ed25519 cert,sign never 2> /dev/null
@@ -78,10 +100,10 @@ new_env() { # fresh VM1 base + VM3 folder, seeded with 10 old good sets each (VM
     done
   done
 }
-snap() { (cd "$T/$1/archives" && ls -1 | grep -v '^\.' | sort | xargs -r sha256sum) ; }
+snap() { (cd "$T/$1/archives" && ls -1 | grep -v '^\.' | xargs -r sha256sum | sort) ; }
 run() { # run <env assignments...>; sets RC and OUT
   RC=0
-  env BASE="$T/base" TOOLS="$T/tools" TESTROOT="$T" PATH="$T/stub:$PATH" NODE_PATH=/root/clients/node_modules "$@" \
+  env BACKOFF=0 BASE="$T/base" TOOLS="$T/tools" PGTOOLS="$T/tools" TESTROOT="$T" PATH="$T/stub:$PATH" NODE_PATH=/root/clients/node_modules "$@" \
     bash "$T/base/backup.sh" > "$T/out" 2>&1 || RC=$?
 }
 new_files() { comm -13 <(echo "$1") <(snap base) | awk '{print $2}' | grep -c . || true; }
@@ -109,7 +131,10 @@ new_env; mkdir -p "$T/base/state"; echo $(( $(date +%s) - 30 * 3600 )) > "$T/bas
 run
 n=$(ls "$T/base/archives" | grep -E '^tgclients-[0-9]{8}T[0-9]{6}Z\.archive\.gz\.gpg$' | sort | tail -n1)
 base=${n%.archive.gz.gpg}
-if [ "$RC" = 0 ] && [ -s "$T/vm3/archives/$n" ] && cmp -s "$T/base/archives/$n" "$T/vm3/archives/$n" \
+if [ "$RC" = 0 ] && [ -s "$T/vm3/archives/$n" ] && cmp -s "$T/base/archives/$base.postgres.sql.gz.gpg" "$T/vm3/archives/$base.postgres.sql.gz.gpg" \
+   && [ "$(wc -l < "$T/base/archives/$base.sha256")" = 2 ] && grep -q '"public.payment_event": 100' "$T/base/archives/$base.manifest.json" \
+   && [ "$(gpg --list-packets --homedir "$T" < "$T/base/archives/$base.postgres.sql.gz.gpg" 2>&1 | grep -c 'pubkey enc packet')" -ge 1 ] \
+   && cmp -s "$T/base/archives/$n" "$T/vm3/archives/$n" \
    && (cd "$T/base/archives" && sha256sum -c --quiet "$base.sha256") && [ -s "$T/vm3/archives/$base.manifest.json" ] \
    && ! gzip -t < "$T/base/archives/$n" 2> /dev/null && [ "$(gpg --list-packets --homedir "$T" < "$T/base/archives/$n" 2>&1 | grep -c 'pubkey enc packet')" -ge 1 ] \
    && grep -q 'Telegram copy missing' "$T/base/alerts.log" && grep -q 'previous good backup was 30h ago' "$T/base/alerts.log" \
@@ -126,8 +151,44 @@ failcase "dump fails mid-way" "pipe failed" FAKE_DUMP=failmid
 failcase "encryption fails" "pipe failed" FAKE_GPG=fail
 failcase "VM3 unreachable" "copy to VM3 failed" FAKE_SSH=down
 failcase "disk low" "disk low" MIN_FREE_MB=999999999
-failcase "count mismatch" "count check: userData dumped 500 live 900" 'FAKE_LIVE={"users":1000,"userData":900,"bots":3}'
-failcase "collection missing from dump" "newColl missing from dump" 'FAKE_LIVE={"users":1000,"userData":500,"bots":3,"newColl":7}'
+# --- 2b. a finished dump is kept, whatever fails after it ---------------------
+calls() { wc -l < "$T/base/calls.$1" 2> /dev/null || echo 0; }
+keptcase() { # keptcase <name> <alert text> <on VM3: 1|0> <env...>: exit non-zero, one alert, new file kept, nothing old deleted
+  local name=$1 want=$2 on3=$3; shift 3
+  want "$name" || return 0
+  new_env; local b1 b3 a n; b1=$(snap base); b3=$(snap vm3)
+  run "$@"; a=$(cat "$T/base/alerts.log" 2> /dev/null)
+  n=$(comm -13 <(echo "$b1") <(snap base) | awk '{print $2}' | grep 'archive.gz.gpg$')
+  if [ "$RC" -ne 0 ] && [ "$(grep -cE '^(❌|⚠)' <<< "$a")" = 1 ] && grep -q -- "$want" <<< "$a" && grep -q 'is saved on VM1' <<< "$a" \
+     && [ -n "$n" ] && [ -s "$T/base/archives/${n%.archive.gz.gpg}.manifest.json" ] && [ "$([ -s "$T/vm3/archives/$n" ] && echo 1 || echo 0)" = "$on3" ] \
+     && [ -z "$(comm -23 <(echo "$b1") <(snap base))" ] && [ -z "$(comm -23 <(echo "$b3") <(snap vm3))" ] \
+     && [ "$(calls dump)" = 1 ] && grep -q "Telegram copy missing" <<< "$a" && [ ! -e "$T/base/state/last_ok" ]; then
+    ok "$name: kept, 1 dump, Telegram still tried (exit $RC)"
+  else bad "$name (exit $RC, new ${n:-none}, dumps $(calls dump), alert ${a:0:200})"; fi
+}
+keptcase "count mismatch" "count check: userData dumped 500 live 900" 1 'FAKE_LIVE={"users":1000,"userData":900,"bots":3}'
+keptcase "collection missing from dump" "newColl missing from dump" 1 'FAKE_LIVE={"users":1000,"userData":500,"bots":3,"newColl":7}'
+keptcase "live counts never readable" "no live counts" 1 FLAKY_LIVE=99
+keptcase "Postgres dump always fails" "Postgres (payments and history) is not in this backup: pipe failed" 1 FAKE_PG=fail
+keptcase "Postgres dump cut short" "the dump is cut short" 1 FAKE_PG=short
+keptcase "Postgres payments missing" "payments dumped 20 live 100" 1 FAKE_PGROWS=20
+keptcase "VM3 down all night" "copy to VM3 failed" 0 FAKE_SSH=down
+# --- 2c. a passing fault is retried and the run ends good ----------------------
+flaky() { # flaky <name> <stub counted> <want calls> <env...>
+  local name=$1 what=$2 n=$3; shift 3
+  want "$name" || return 0
+  new_env; run "$@"
+  if [ "$RC" = 0 ] && [ "$(calls "$what")" = "$n" ] && [ -s "$T/base/state/last_ok" ] && ! grep -q '^❌' "$T/base/alerts.log"; then ok "$name: recovered (exit 0)"
+  else bad "$name (exit $RC, $what calls $(calls "$what"))"; tail -n 5 "$T/base/logs/backup.log"; fi
+}
+flaky "dump fails twice, then works" dump 3 FLAKY_DUMP=2
+flaky "config fails twice, then works" cfg 3 FLAKY_CFG=2
+flaky "Postgres fails twice, then works" pg 3 FLAKY_PG=2
+flaky "live counts fail once, then work" live 2 FLAKY_LIVE=1
+flaky "VM3 copy fails twice, then works" ssh 7 FLAKY_SSH=2
+flaky "VM3 saved the file but its answer was lost" ssh 6 FAKE_SSH=lostreply
+if want "three tries"; then new_env; run FAKE_DUMP=failmid
+if [ "$RC" -ne 0 ] && [ "$(calls dump)" = 3 ]; then ok "three tries: a dump that always fails stops after 3"; else bad "three tries (exit $RC, dumps $(calls dump))"; fi; fi
 failcase "gzip integrity check fails" "gzip integrity check failed" FAKE_GZT=bad
 failcase "encrypted file empty" "encrypted file is empty" FAKE_GPG=empty
 failcase "VM3 answers a wrong sha" "VM3 answered: ok 0000" FAKE_SSH=badok
@@ -148,7 +209,7 @@ if [ "$RC" = 0 ] && grep -q "upload failed (exit 1)" "$T/base/alerts.log"; then 
 
 # --- 3. cut off mid-run ------------------------------------------------------
 bg() { # start backup.sh in its own process group with a slow dump; echo its pgid
-  env BASE="$T/base" TOOLS="$T/tools" TESTROOT="$T" PATH="$T/stub:$PATH" NODE_PATH=/root/clients/node_modules FAKE_DUMP=slow \
+  env BASE="$T/base" TOOLS="$T/tools" PGTOOLS="$T/tools" TESTROOT="$T" PATH="$T/stub:$PATH" NODE_PATH=/root/clients/node_modules FAKE_DUMP=slow \
     setsid bash "$T/base/backup.sh" > "$T/out" 2>&1 &
   BGPID=$!
 }
@@ -183,9 +244,11 @@ recv() { RC=0; OUT=$(printf '%s' "$3" | SSH_ORIGINAL_COMMAND="$1 $2" bash "$T/vm
 good=$(printf data | sha256sum | cut -d' ' -f1); now=$(date -u +%Y%m%dT%H%M%SZ)
 chk() { [ "$RC" = "$2" ] && grep -q -- "$3" <<< "$OUT" && ok "vm3-recv: $1 -> exit $RC ($OUT)" || bad "vm3-recv: $1 (exit $RC: $OUT)"; }
 recv put "tgclients-$now.sha256 $good" data; chk "good put" 0 "ok $good"
-recv put "tgclients-$now.sha256 $good" data; chk "file already exists" 5 "already exists"
+recv put "tgclients-$now.sha256 $good" data; chk "same file sent again" 0 "ok $good"
+recv put "tgclients-$now.sha256 $(printf other | sha256sum | cut -d' ' -f1)" other; chk "file already exists with other bytes" 5 "already exists"
 recv put "tgclients-$now.manifest.json $(printf other | sha256sum | cut -d' ' -f1)" data; chk "sha mismatch" 4 "sha256 mismatch"
 [ ! -e "$T/vm3/archives/tgclients-$now.manifest.json" ] && [ "$(ls -a "$T/vm3/archives" | grep -c '\.part$')" = 0 ] && ok "vm3-recv: mismatch left no file" || bad "vm3-recv: mismatch left a file"
+recv put "tgclients-$now.postgres.sql.gz.gpg $good" data; chk "good Postgres put" 0 "ok $good"
 recv put "../tgclients-$now.sha256 $good" data; chk "path escape" 2 "bad arguments"
 recv put "tgclients-$now.sh $good" data; chk "name outside the regex" 2 "bad arguments"
 recv put "tgclients-$(date -u -d '+3 day' +%Y%m%dT%H%M%SZ).sha256 $good" data; chk "stamp 3 days ahead" 6 "out of range"

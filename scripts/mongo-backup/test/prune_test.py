@@ -29,6 +29,10 @@ assert not set(files2) & set(extra); ok += 1
 old_incomplete = names(1, start=datetime.datetime(2025, 1, 1), kinds=('archive.gz.gpg',))
 keep3, drop3, inc3, files3 = prune.plan(names(30) + old_incomplete)
 assert not set(files3) & set(old_incomplete) and len(inc3) == 1; ok += 1
+# 3b. the Postgres files of a dropped set go with it; a set without them still counts
+pg = names(30, kinds=('archive.gz.gpg', 'sha256', 'manifest.json', 'postgres.sql.gz.gpg', 'postgres.telegram.json'))
+_, drop3b, _, files3b = prune.plan(pg)
+assert drop3b == prune.plan(names(30))[1] and len(files3b) == 5 * len(drop3b); ok += 1
 # 4. one set only: kept
 keep4, drop4, _, files4 = prune.plan(names(1)); assert len(keep4) == 1 and not files4; ok += 1
 # 5. newest is kept even when it is not complete-older... newest complete set always kept
@@ -84,4 +88,4 @@ with tempfile.TemporaryDirectory() as d:
     try: prune.main(); code = 0
     except SystemExit as e: code = e.code
     assert code == 2 and set(os.listdir(d)) == before; ok += 1
-print(f'{ok}/11 passed')
+print(f'{ok}/12 passed')
